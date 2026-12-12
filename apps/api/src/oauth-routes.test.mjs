@@ -337,6 +337,23 @@ describe("MCP OAuth authorization code flow", () => {
     expect(page.headers.get("referrer-policy")).toBe("same-origin");
   });
 
+  test("the consent page lets the form redirect back to the client's callback origin", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request);
+    const page = await request(`/oauth/authorize?${await authorizeForm(client.client_id)}`);
+    const csp = page.headers.get("content-security-policy");
+    const formAction = csp.split(";").map((part) => part.trim()).find((part) => part.startsWith("form-action"));
+    expect(formAction).toBe(`form-action 'self' ${new URL(CLAUDE_CALLBACK).origin}`);
+    expect(csp).toContain("frame-ancestors 'none'");
+  });
+
+  test("error pages allow form posts only to EdgeEver itself", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const page = await request("/oauth/authorize?response_type=code");
+    const csp = page.headers.get("content-security-policy");
+    expect(csp).toContain("form-action 'self';");
+  });
+
   test("an unregistered redirect URI is never redirected to", async () => {
     const { request } = createApp({ session: ownerSession });
     const { body: client } = await register(request);

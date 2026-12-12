@@ -146,16 +146,22 @@ const escapeHtml = (value: string) => value
   .replace(/"/g, "&quot;")
   .replace(/'/g, "&#39;");
 
+// Browsers also apply CSP form-action to the redirect that follows a form post
+// (Safari/WebKit does), so the consent page must allow the client's callback
+// origin, or the 302 back to Claude is silently dropped.
+const contentSecurityPolicy = (formActionOrigin?: string) =>
+  `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${formActionOrigin ? ` ${formActionOrigin}` : ""}; frame-ancestors 'none'; base-uri 'none'`;
+
 const securityHeaders = {
   "Cache-Control": "no-store",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   "Referrer-Policy": "same-origin",
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
 };
 
-const htmlPage = (context: AppContext, title: string, body: string, status = 200) => {
+const htmlPage = (context: AppContext, title: string, body: string, status = 200, formActionOrigin?: string) => {
   for (const [name, value] of Object.entries(securityHeaders)) context.header(name, value);
+  context.header("Content-Security-Policy", contentSecurityPolicy(formActionOrigin));
   return context.html(
     `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -290,7 +296,7 @@ ${identity}
 <button class="primary" type="submit" name="decision" value="approve">核准</button>
 <button type="submit" name="decision" value="deny" formnovalidate>拒絕</button>
 </div>
-</form>`, status);
+</form>`, status, new URL(params.redirectUri).origin);
 };
 
 const formValues = async (context: AppContext) => {
