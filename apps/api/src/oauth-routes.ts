@@ -149,7 +149,7 @@ const escapeHtml = (value: string) => value
 const securityHeaders = {
   "Cache-Control": "no-store",
   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-  "Referrer-Policy": "no-referrer",
+  "Referrer-Policy": "same-origin",
   "X-Frame-Options": "DENY",
   "X-Content-Type-Options": "nosniff",
 };
@@ -302,9 +302,15 @@ const formValues = async (context: AppContext) => {
   return values;
 };
 
+// Browsers send `Origin: null` on a form post from a page whose Referrer-Policy is
+// `no-referrer` (Safari and the iOS in-app browser do this). In that case trust
+// Sec-Fetch-Site, which pages cannot set: only `same-origin` passes.
 const isSameOriginPost = (context: AppContext) => {
   const origin = context.req.header("Origin");
-  if (!origin || origin === "null") return !origin;
+  const fetchSite = context.req.header("Sec-Fetch-Site");
+  if (fetchSite && fetchSite !== "same-origin") return false;
+  if (!origin) return true;
+  if (origin === "null") return fetchSite === "same-origin";
   try {
     return new URL(origin).origin === issuerFor(context);
   } catch {

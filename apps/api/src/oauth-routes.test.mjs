@@ -288,6 +288,55 @@ describe("MCP OAuth authorization code flow", () => {
     expect(response.status).toBe(403);
   });
 
+  test("a same-origin post with Origin null (Safari, iOS in-app browser) is accepted", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request);
+    const form = await authorizeForm(client.client_id);
+    form.set("decision", "approve");
+    const response = await request("/oauth/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "null", "sec-fetch-site": "same-origin" },
+      body: form,
+    });
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get("location")).searchParams.get("code")).toBeTruthy();
+  });
+
+  test("Origin null without a same-origin fetch marker is refused", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request);
+    const form = await authorizeForm(client.client_id);
+    form.set("decision", "approve");
+    for (const extra of [{}, { "sec-fetch-site": "cross-site" }]) {
+      const response = await request("/oauth/authorize", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", origin: "null", ...extra },
+        body: form,
+      });
+      expect(response.status).toBe(403);
+    }
+  });
+
+  test("a cross-site fetch marker is refused even with a matching Origin", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request);
+    const form = await authorizeForm(client.client_id);
+    form.set("decision", "approve");
+    const response = await request("/oauth/authorize", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, "sec-fetch-site": "cross-site" },
+      body: form,
+    });
+    expect(response.status).toBe(403);
+  });
+
+  test("the consent page keeps its Origin on same-origin posts", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request);
+    const page = await request(`/oauth/authorize?${await authorizeForm(client.client_id)}`);
+    expect(page.headers.get("referrer-policy")).toBe("same-origin");
+  });
+
   test("an unregistered redirect URI is never redirected to", async () => {
     const { request } = createApp({ session: ownerSession });
     const { body: client } = await register(request);
