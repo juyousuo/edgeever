@@ -49,7 +49,7 @@ const createDatabaseAdapter = () => {
   };
 };
 
-const createApp = ({ session = null, login = { status: "invalid" } } = {}) => {
+const createApp = ({ session = null, extraRedirects, login = { status: "invalid" } } = {}) => {
   const { sqlite, adapter } = createDatabaseAdapter();
   const app = new Hono();
   registerOAuthRoutes(app, {
@@ -58,7 +58,7 @@ const createApp = ({ session = null, login = { status: "invalid" } } = {}) => {
     checkLogin: async () => login,
     resolveWorkspace: async () => "ws_owner",
   });
-  const env = { storage: { db: adapter } };
+  const env = { storage: { db: adapter }, EDGE_EVER_OAUTH_REDIRECT_URIS: extraRedirects };
   const request = (path, init) => app.request(`${ORIGIN}${path}`, init, env);
   return { sqlite, request };
 };
@@ -198,6 +198,58 @@ describe("MCP OAuth authorization code flow", () => {
     });
     expect(replay.status).toBe(400);
     expect((await replay.json()).error).toBe("invalid_grant");
+  });
+
+  test("Codync approval finishes on a page with a single explicit, PKCE-bound return link", async () => {
+    const callback = "https://api.codync.dev/v1/oauth/callback";
+    expect(isAllowedRedirectUri(callback, undefined)).toBe(false);
+    const { request, sqlite } = createApp({ session: ownerSession, extraRedirects: callback });
+    const { body: client } = await register(request, [callback]);
+    const state = 'a&b"><test>';
+    const form = await authorizeForm(client.client_id, {
+      redirect_uri: callback, state, decision: "approve", access: "full",
+    });
+    const page = await approve(request, form);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("location")).toBeNull();
+    expect(page.headers.get("cache-control")).toBe("no-store");
+    expect(page.headers.get("x-frame-options")).toBe("DENY");
+    expect(page.headers.get("content-security-policy")).toContain("form-action 'self';");
+    const html = await page.text();
+    expect(html).toContain("回到 Codync");
+    expect(html).not.toContain(state);
+    expect(html).not.toMatch(/<form|<script|http-equiv/i);
+    const links = [...html.matchAll(/<a\b[^>]*href="([^"]+)"/g)];
+    expect(links).toHaveLength(1);
+    const url = new URL(links[0][1].replaceAll("&amp;", "&"));
+    expect(url.origin + url.pathname).toBe(callback);
+    expect(url.searchParams.get("state")).toBe(state);
+    expect(url.searchParams.get("iss")).toBe(ORIGIN);
+    expect(sqlite.query("SELECT count(*) AS n FROM api_tokens").get().n).toBe(0);
+    const fields = {
+      grant_type: "authorization_code", code: url.searchParams.get("code"),
+      redirect_uri: callback, client_id: client.client_id, code_verifier: VERIFIER,
+    };
+    const token = await exchange(request, fields);
+    expect(token.status).toBe(200);
+    expect((await token.json()).scope.split(" ")).toContain("write:memos");
+    expect((await exchange(request, fields)).status).toBe(400);
+  });
+
+  test("OpenAI, loopback and other paths on the Codync host still redirect directly", async () => {
+    const callbacks = [
+      "https://chatgpt.com/connector_platform_oauth_redirect",
+      "http://127.0.0.1:19222/oauth/callback",
+      "https://api.codync.dev/v1/oauth/callback/other",
+    ];
+    const { request } = createApp({ session: ownerSession, extraRedirects: callbacks.join(",") });
+    const { body: client } = await register(request, callbacks);
+    for (const redirect_uri of callbacks) {
+      const form = await authorizeForm(client.client_id, { redirect_uri, decision: "approve" });
+      const response = await approve(request, form);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location").split("?")[0]).toBe(redirect_uri);
+    }
   });
 
   test("read-only approval grants only read scopes", async () => {
