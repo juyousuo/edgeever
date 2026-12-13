@@ -491,11 +491,17 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
       ),
     ]);
 
-    return context.redirect(redirectWith(params.redirectUri, {
-      code,
-      state: params.state,
-      iss: issuer,
-    }), 302);
+    const callback = redirectWith(params.redirectUri, { code, state: params.state, iss: issuer });
+    // Codync's HTTPS callback redirects again to its app scheme. End the form
+    // POST here so the user opens that chain as a new navigation, without
+    // relaxing form-action. Registration and exact redirect validation still apply.
+    if (params.redirectUri === "https://api.codync.dev/v1/oauth/callback") {
+      return htmlPage(context, "回到 Codync", `
+<h1>EdgeEver 已核准授權</h1>
+<p>請按下方按鈕完成連線。若瀏覽器詢問是否開啟 Codync，請選擇「開啟」。</p>
+<p><a href="${escapeHtml(callback)}" rel="noreferrer" style="display:inline-block;padding:12px 20px;border-radius:8px;background:#07130b;color:#fff;text-decoration:none;font-weight:600">回到 Codync</a></p>`);
+    }
+    return context.redirect(callback, 302);
   });
 
   app.post(OAUTH_TOKEN_PATH, async (context) => {
