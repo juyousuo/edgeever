@@ -12,7 +12,6 @@ import {
   type JsonRpcRequest,
 } from "./mcp-json-rpc";
 import { MCP_TOOLS } from "./mcp-tools";
-import { protectedResourceMetadataUrl } from "./oauth-routes";
 import { posterToolImage } from "./poster-tool-output";
 
 const MODERN_MCP_PROTOCOL_VERSION = "2026-07-28" as const;
@@ -342,11 +341,9 @@ export const registerMcpRoutes = (
     if (!result) return new Response(null, { status: 202 });
     if (result.status === 401) {
       // RFC 6750: tell clients whether to ask for a token or replace a rejected one.
-      // RFC 9728: point OAuth-only MCP clients (e.g. Claude connectors) at the
-      // protected resource metadata. API-key clients ignore the extra parameter.
       context.header(
         "WWW-Authenticate",
-        `Bearer realm="EdgeEver MCP", ${hasBearerCredential(context) ? 'error="invalid_token", ' : ""}resource_metadata="${protectedResourceMetadataUrl(context.req.url)}"`,
+        hasBearerCredential(context) ? 'Bearer realm="EdgeEver MCP", error="invalid_token"' : 'Bearer realm="EdgeEver MCP"',
       );
     }
     return context.json(result.body, result.status as 200);

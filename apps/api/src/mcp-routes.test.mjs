@@ -234,9 +234,7 @@ describe("MCP HTTP routes", () => {
     );
 
     expect(response.status).toBe(401);
-    expect(response.headers.get("WWW-Authenticate")).toBe(
-      'Bearer realm="EdgeEver MCP", resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp"',
-    );
+    expect(response.headers.get("WWW-Authenticate")).toBe('Bearer realm="EdgeEver MCP"');
     expect(await response.json()).toMatchObject({
       error: { code: -32001, message: expect.stringContaining("Authorization: Bearer <token>") },
     });
@@ -249,9 +247,7 @@ describe("MCP HTTP routes", () => {
     );
 
     expect(response.status).toBe(401);
-    expect(response.headers.get("WWW-Authenticate")).toBe(
-      'Bearer realm="EdgeEver MCP", error="invalid_token", resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp"',
-    );
+    expect(response.headers.get("WWW-Authenticate")).toBe('Bearer realm="EdgeEver MCP", error="invalid_token"');
     expect(await response.json()).toMatchObject({
       error: { code: -32001, message: expect.stringContaining("Invalid or revoked API token") },
     });

@@ -44,8 +44,6 @@ export type Bindings = {
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
-  /** Extra exact redirect URIs (comma-separated) that OAuth clients may register for MCP. */
-  EDGE_EVER_OAUTH_REDIRECT_URIS?: string;
 };
 
 export type WorkerBindings = Omit<
