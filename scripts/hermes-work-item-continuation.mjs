@@ -71,7 +71,7 @@ export async function continueEnrolledWorkItem({target, receipt, receipts, autho
   } catch {
     return outcome("claim_unconfirmed");
   }
-  if (claimed?.statusOnly === true || claimed?.id !== receipt.id || claimed.taskId !== target.taskId || claimed.version !== target.taskRevision
+  if (claimed?.statusOnly === true || claimed?.mode !== undefined || claimed?.id !== receipt.id || claimed.taskId !== target.taskId || claimed.version !== target.taskRevision
     || claimed.instructionSha !== digest || claimed.decision !== "approve" || claimed.source !== "edgeever-owner"
     || !positiveInt(claimed.decidedAt) || claimed.decidedAt > now() || claimed.decidedAt >= receipt.expiresAt) {
     return outcome("claim_not_authoritative");

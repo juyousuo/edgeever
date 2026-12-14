@@ -8,7 +8,7 @@ import { sha256 } from "./hash-utils";
 import { fetchEdgeEverApp } from "./index";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter";
 import { WORK_ITEM_APPROVAL_PATH as P } from "./work-item-approval-routes";
-import { WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
+import { WORK_ITEM_NATIVE_MODE, WORK_ITEM_NATIVE_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 import { createWorkItemStatusReader } from "../../../scripts/edgeever-work-item-status-stdio.mjs";
 import { checkPilotGate, createPilotReceiptClient, openPilotGate, pilotBinding } from "../../../scripts/edgeever-work-item-pilot-gate.mjs";
 
@@ -252,4 +252,104 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
       expect(db.query("SELECT count(*) AS n FROM work_item_approvals WHERE consumed_at IS NOT NULL").get().n).toBe(1);
     } finally { first.close(); }
   });
+  test("native request receipt is distinct; two views share one real owner decision with one claim", async () => {
+    const native = await freshStatusToken({scopes:[WORK_ITEM_NATIVE_SCOPE]}).then(r => r.json());
+    const observer = await freshStatusToken().then(r => r.json());
+    const pilot = await freshStatusToken({scopes:["workitem:pilot"]}).then(r => r.json());
+    const deadline = Date.now() + 120_000;
+    const base = {...registration,mode:WORK_ITEM_NATIVE_MODE,requesterTokenId:native.apiToken.id,
+      statusTokenId:observer.apiToken.id,nativeDeadlineMs:deadline};
+    const withNative = (opts={}) => ({...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify({...base,...opts})});
+    expect((await call(P,task,native.token)).status).toBe(403);
+    expect((await call(P,task,native.token,withNative({nativeDeadlineMs:Date.now()-1}))).status).toBe(404);
+    expect((await call(P,task,native.token,withNative({nativeDeadlineMs:Date.now()+1_000_000}))).status).toBe(404);
+    env = withNative();
+    expect((await call(P,{...task,instructionSha:"f".repeat(64)},native.token)).status).toBe(403);
+    expect((await call(P,task,pilot.token)).status).toBe(403);
+    expect((await call(P,task,observer.token)).status).toBe(401);
+    const created = await call(P,task,native.token);
+    expect(created.status).toBe(200);
+    const a=await created.json();
+    expect(a).toMatchObject({mode:WORK_ITEM_NATIVE_MODE,expiresAt:deadline,state:"pending"});
+    const views=await Promise.all([1,2].map(()=>request(a.link,{headers:{Cookie:cookie}}).then(r=>r.text())));
+    expect(views[0]).toBe(views[1]);
+    expect(views[0]).toContain("只核准原 Hermes 正在等待的這一筆請求");
+    expect((await call(a.link+"/claim",task,native.token)).status).toBe(409);
+    expect((await choose(a.link,"approve",1,task.instructionSha,otherCookie)).status).toBe(403);
+    expect((await request(a.link,{headers:{Authorization:"Bearer "+observer.token}})).status).toBe(401);
+    expect((await call(a.link+"/claim",task,observer.token)).status).toBe(401);
+    expect((await request("/api/v1/memos",{headers:{Authorization:"Bearer "+native.token}})).status).toBe(401);
+    const decisions=await Promise.all([choose(a.link),choose(a.link)]);
+    expect(decisions.map(r=>r.status).sort()).toEqual([303,409]);
+    const claims=await Promise.all([call(a.link+"/claim",task,native.token),call(a.link+"/claim",task,native.token)]);
+    expect(claims.map(r=>r.status).sort()).toEqual([200,409]);
+    expect(await claims.find(r=>r.status===200).json()).toMatchObject({id:a.id,mode:WORK_ITEM_NATIVE_MODE,
+      ownerId:registration.ownerId,instructionSha:task.instructionSha,source:"edgeever-owner",expiresAt:deadline});
+    const read=await request(a.link+"/status",{headers:{Authorization:"Bearer "+observer.token}});
+    expect(await read.json()).toMatchObject({id:a.id,state:"claimed",statusOnly:true});
+    expect((await freshStatusToken({scopes:[WORK_ITEM_NATIVE_SCOPE,"read:memos"]})).status).toBe(400);
+    expect((await request("/.well-known/oauth-authorization-server").then(r=>r.json())).scopes_supported)
+      .not.toContain(WORK_ITEM_NATIVE_SCOPE);
+  });
+
+  // Runs only when an exact stock Hermes contract source is supplied locally.
+  test.skipIf(!process.env.HERMES_APPROVAL_TRANSPORT_SOURCE)(
+    "same owner URL, real EdgeEver auth/SQLite and the stock Hermes approval callback agree", async () => {
+      const observer = await freshStatusToken().then(r => r.json());
+      const native = await freshStatusToken({scopes:[WORK_ITEM_NATIVE_SCOPE]}).then(r => r.json());
+      const source = process.env.HERMES_APPROVAL_TRANSPORT_SOURCE;
+      const child = Bun.spawn(["python3","-B","tests/fixtures/hermes-exact-owner-stdio.py",source],
+        { stdin:"pipe",stdout:"pipe",stderr:"pipe" });
+      let shared, receipt, completed, requests=[];
+      const reply = data => { child.stdin.write(JSON.stringify(data)+"\n"); child.stdin.flush(); };
+      const lines = (await import("node:readline")).createInterface({
+        input:(await import("node:stream")).Readable.fromWeb(child.stdout), crlfDelay:Infinity,
+      });
+      try {
+        for await (const line of lines) {
+          const detail = JSON.parse(line);
+          if (detail.op === "fixture_enrollment") {
+            expect(detail.digest).toMatch(/^[a-f0-9]{64}$/);
+            env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify({
+              ...registration,instructionSha:detail.digest,mode:WORK_ITEM_NATIVE_MODE,
+              nativeDeadlineMs:Date.now()+12_000,requesterTokenId:native.apiToken.id,statusTokenId:observer.apiToken.id,
+            })};
+            reply({ready:true});
+          } else if (detail.op === "fixture_http") {
+            requests.push([detail.method,detail.path]);
+            const res = detail.method === "GET"
+              ? await request(detail.path,{headers:{Authorization:"Bearer "+native.token}})
+              : await call(detail.path,detail.body,native.token);
+            const body=await res.json();
+            if (detail.path===P && res.status===200) receipt=body;
+            reply({status:res.status,body});
+          } else if (detail.op === "fixture_views") {
+            const headers={Cookie:cookie};
+            const reader=createWorkItemStatusReader({origin,receiptId:receipt.id,taskId:task.taskId,version:1,
+              approvalView:WORK_ITEM_NATIVE_MODE,credential:observer.token}, (url,init)=>request(url.pathname,init));
+            shared=await reader();
+            expect(shared.ownerApprovalUrl).toBe(detail.url);
+            expect(shared.state).toBe("pending");
+            expect((await request(receipt.link,{headers})).status).toBe(200);
+            expect((await choose(receipt.link,"approve",1,detail.digest)).status).toBe(303);
+            reply({presented:true});
+          } else if (detail.op === "fixture_done") {
+            completed=detail;
+            break;
+          } else {
+            throw Error("Unexpected synthetic transport event");
+          }
+        }
+        expect(await child.exited).toBe(0);
+        expect(completed).toMatchObject({choice:"once",continuationMarkers:1});
+        expect(requests.filter(([method,path])=>method==="POST" && path.endsWith("/claim"))).toHaveLength(1);
+        const observerAfter=await request(receipt.link+"/status",{headers:{Authorization:"Bearer "+observer.token}});
+        expect(await observerAfter.json()).toMatchObject({state:"claimed",statusOnly:true,mode:WORK_ITEM_NATIVE_MODE});
+      } finally {
+        lines.close();
+        child.stdin.end();
+        child.kill();
+      }
+    },20_000);
+
 });

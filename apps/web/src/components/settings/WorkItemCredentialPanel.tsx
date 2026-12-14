@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import { formatDateTime } from "@/lib/utils";
 
-const roles = { executor: "workitem:pilot", observer: "workitem:status" } as const;
+const roles = { executor: "workitem:pilot", observer: "workitem:status", nativeOnce: "workitem:hermes-native" } as const;
 type CredentialRole = keyof typeof roles;
 const credentialLifetimeMs = 30 * 60_000;
 
@@ -15,6 +15,7 @@ export const getWorkItemCredentialRole = (scopes: readonly string[]): Credential
   if (scopes.length !== 1) return null;
   if (scopes[0] === roles.executor) return "executor";
   if (scopes[0] === roles.observer) return "observer";
+  if (scopes[0] === roles.nativeOnce) return "nativeOnce";
   return null;
 };
 

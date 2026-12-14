@@ -7,7 +7,7 @@ import {
   claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledStatusObserver, isEnrolledTask, issueApproval,
   parseEnrollment, parseWorkItem, readApproval, validRequestId,
 } from "./work-item-approval";
-import { WORK_ITEM_APPROVAL_PATH } from "./work-item-status-policy";
+import { WORK_ITEM_APPROVAL_PATH, WORK_ITEM_NATIVE_LIFETIME_MS, WORK_ITEM_NATIVE_MODE } from "./work-item-status-policy";
 
 export { WORK_ITEM_APPROVAL_PATH };
 const htmlEscape = (s: string) => s.replace(/[&<>"']/g, c => (
@@ -38,6 +38,12 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     if (!e || isDemoModeEnabled(c.env.EDGE_EVER_DEMO_MODE) || !originEnabled(c.env.EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN, c.req.url)) {
       return { ok:false, response:notFound(c,"Work item approval is disabled.") } as const;
     }
+    if (e.mode === WORK_ITEM_NATIVE_MODE) {
+      const remaining = (e.nativeDeadlineMs ?? 0) - Date.now();
+      if (remaining <= 0 || remaining > WORK_ITEM_NATIVE_LIFETIME_MS) {
+        return { ok:false, response:notFound(c,"The native approval enrollment is not active.") } as const;
+      }
+    }
     const a = c.get("auth");
     const allowed = mode === "owner" ? isEnrolledBrowserOwner(a,e,c.req.raw)
       : isEnrolledRequester(a,e) || (mode === "status" && isEnrolledStatusObserver(a,e));
@@ -61,7 +67,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     if (!isEnrolledTask(t,g.e)) return forbidden(c,"This exact work item revision and scope are not enrolled.");
     const row = await issueApproval(c.env.storage.db,g.e,t,Date.now());
     if (!row) return conflict(c,"approval_scope_conflict","This task revision already has a different immutable request.");
-    return c.json({id:row.id,taskId:row.task_id,version:row.task_revision,link:WORK_ITEM_APPROVAL_PATH+"/"+row.id,state:getTaskState(row),expiresAt:row.expires_at,...(g.e.mode==="workitem-pilot"?{mode:g.e.mode}:{})});
+    return c.json({id:row.id,taskId:row.task_id,version:row.task_revision,link:WORK_ITEM_APPROVAL_PATH+"/"+row.id,state:getTaskState(row),expiresAt:row.expires_at,...(g.e.mode?{mode:g.e.mode}:{})});
   });
 
   app.get(WORK_ITEM_APPROVAL_PATH+"/:id", async c => {
@@ -76,7 +82,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
         + '<input type="hidden" name="digest" value="'+row.instruction_sha+'"><button type="submit" name="decision" value="approve">只核准這一筆</button>'
         + '<button type="submit" name="decision" value="deny">拒絕</button></form>'
       : "<p role=\"status\">"+({claimed:"已核准，工作端已領取回執",denied:"已拒絕",expired:"已逾期，不再放行",approved:"已核准，等待原工作端領取"}[state])+"</p>";
-    return c.html(page("<h1>工作單核准</h1><p>只適用下列工作單及版本，不增加代理人、工具或部署權限。</p>"+(g.e.mode==="workitem-pilot" ? "<p>這是工作單試點，只放行指定流程。Hermes 或 Codync 的原生指令權限仍須在 App 內確認。</p>" : "")+"<dl><dt>工作單</dt><dd>"+htmlEscape(row.task_id)
+    return c.html(page("<h1>工作單核准</h1><p>只適用下列工作單及版本，不增加代理人、工具或部署權限。</p>"+(g.e.mode==="workitem-pilot" ? "<p>這是工作單試點，只放行指定流程。Hermes 或 Codync 的原生指令權限仍須在 App 內確認。</p>" : g.e.mode===WORK_ITEM_NATIVE_MODE ? "<p>只核准原 Hermes 正在等待的這一筆請求，不核准其他指令，也不記住這次權限。</p>" : "")+"<dl><dt>工作單</dt><dd>"+htmlEscape(row.task_id)
       +"｜版本 "+row.task_revision+"</dd><dt>申請動作</dt><dd>"+htmlEscape(row.display_summary)
       +"</dd><dt>既定範圍摘要碼</dt><dd>"+row.instruction_sha
       +"</dd><dt>到期</dt><dd>"+new Date(row.expires_at).toISOString()+"</dd></dl>"+decision));
@@ -103,7 +109,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     if (!g.ok) return g.response;
     const r = await load(c,g.e);
     if (!r) return notFound(c,"Work item approval not found.");
-    return c.json({id:r.id, taskId:r.task_id, version:r.task_revision, state:getTaskState(r), decidedAt:r.decided_at, link:WORK_ITEM_APPROVAL_PATH+"/"+r.id, statusOnly:true,...(g.e.mode==="workitem-pilot"?{mode:g.e.mode}:{})});
+    return c.json({id:r.id, taskId:r.task_id, version:r.task_revision, state:getTaskState(r), decidedAt:r.decided_at, link:WORK_ITEM_APPROVAL_PATH+"/"+r.id, statusOnly:true,...(g.e.mode?{mode:g.e.mode}:{})});
   });
 
   app.post(WORK_ITEM_APPROVAL_PATH+"/:id/claim", smallBody, async c => {
@@ -116,7 +122,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     if (!t) return badRequest(c,"An exact work item, revision and instruction digest are required.");
     const out = await claimApproval(c.env.storage.db,g.e,r.id,t,Date.now());
     return out
-      ? c.json({id:out.id,taskId:out.task_id,version:out.task_revision,instructionSha:out.instruction_sha,decision:"approve",source:"edgeever-owner",decidedAt:out.decided_at,...(g.e.mode==="workitem-pilot"?{mode:g.e.mode,expiresAt:out.expires_at}:{})})
+      ? c.json({id:out.id,taskId:out.task_id,version:out.task_revision,instructionSha:out.instruction_sha,decision:"approve",source:"edgeever-owner",decidedAt:out.decided_at,...(g.e.mode?{mode:g.e.mode,expiresAt:out.expires_at}:{}),...(g.e.mode===WORK_ITEM_NATIVE_MODE?{ownerId:g.e.ownerId}:{})})
       : conflict(c,"approval_not_claimable","No matching unexpired and unclaimed approval.");
   });
 }

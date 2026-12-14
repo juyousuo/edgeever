@@ -12,6 +12,7 @@ export const zhCN = {
     role: "用途",
     executor: "Hermes（JYS）：请求与领取",
     observer: "Codync：仅读取状态",
+    nativeOnce: "Hermes：只领取一笔已登记的原生核准回执",
     issue: "签发凭证",
     issuing: "签发中…",
     oneTime: "只能在此窗口查看凭证；关闭或到期后不再显示。请仅填入指定安全输入框，不要粘贴到聊天或 MCP 配置。",
