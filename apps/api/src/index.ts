@@ -1,3 +1,4 @@
+import { registerApprovalCanaryRoutes } from "./approval-canary-routes";
 import { backfillMemoTitleFeed } from "./memo-title-backfill";
 import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
 import { compactSharedMemo, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
@@ -115,6 +116,14 @@ import { registerConnectorRoutes } from "./connector-routes";
 import { registerWorkspaceExtensionRoutes } from "./workspace-extension-routes";
 import { registerBackupRoutes } from "./backup-routes";
 import { registerMcpRoutes } from "./mcp-routes";
+import { registerOAuthRoutes } from "./oauth-routes";
+import {
+  checkLoginRateLimit,
+  clearLoginAttempts,
+  recordLoginFailure,
+  resolveLoginRateLimitConfig,
+} from "./auth-login-limiter";
+import { getUserTotp, isTotpEnabled } from "./auth-totp";
 import { executeWorkspaceTool } from "./mcp-tool-executor";
 import {
   createMemoEditSession,
@@ -419,6 +428,7 @@ registerSyncRoutes(app, {
   mapMemoDetail: (...args) => mapMemoDetail(...args),
 });
 registerSharedTableRoutes(app);
+registerApprovalCanaryRoutes(app);
 registerImportRoutes(app);
 registerTagRoutes(app);
 registerPosterRenderRoutes(app);
@@ -467,6 +477,42 @@ registerBackupRoutes(app, {
 registerMcpRoutes(app, {
   authenticateRequest: (...args) => authenticateRequest(...args),
   callTool: (...args) => callMcpTool(...args),
+});
+
+registerOAuthRoutes(app, {
+  sha256,
+  authenticateSession: (context) => authenticateSession(context, false),
+  checkLogin: async (context, username, password) => {
+    const keys = await getLoginAttemptKeys(context, username);
+    const config = resolveLoginRateLimitConfig(context.env);
+    const current = await checkLoginRateLimit(context.env.storage.db, keys, config);
+    if (current.retryAfterSeconds > 0) {
+      return { status: "rate_limited", retryAfterSeconds: current.retryAfterSeconds };
+    }
+    const user = await verifyLogin(context.env, username, password);
+    if (!user) {
+      const updated = await recordLoginFailure(context.env.storage.db, keys, config);
+      return updated.retryAfterSeconds > 0
+        ? { status: "rate_limited", retryAfterSeconds: updated.retryAfterSeconds }
+        : { status: "invalid" };
+    }
+    // Two-factor accounts approve through a signed-in session; attempts stay
+    // uncleared so a known password cannot reset the limiter.
+    if (isTotpEnabled(await getUserTotp(context.env.storage.db, user.id))) {
+      return { status: "mfa_required" };
+    }
+    await clearLoginAttempts(context.env.storage.db, keys);
+    return { status: "ok", userId: user.id, username: user.username };
+  },
+  resolveWorkspace: async (context, userId, username) => {
+    const workspace = await ensureUserWorkspace(
+      context.env.storage.db,
+      userId,
+      username,
+      context.req.header("accept-language"),
+    );
+    return workspace.workspaceId;
+  },
 });
 
 
