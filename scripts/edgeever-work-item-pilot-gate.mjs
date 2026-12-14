@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isWorkItemCredential, readLocalWorkItemCredential } from "./edgeever-work-item-local-credential.mjs";
 
 const MODE = "workitem-pilot";
 const PREFIX = "/api/v1/work-item-approvals/";
@@ -50,7 +51,7 @@ async function readJson(response) {
 }
 
 export function createPilotReceiptClient(binding, credential, send = globalThis.fetch) {
-  if (typeof credential !== "string" || !/^eev_[A-Za-z0-9_-]{12,160}$/.test(credential)) throw Error("A dedicated pilot credential is required");
+  if (!isWorkItemCredential(credential)) throw Error("A dedicated pilot credential is required");
   const base = new URL(PREFIX + binding.receiptId, binding.origin);
   const request = async (suffix, body) => {
     const headers = { Accept: "application/json", Authorization: "Bearer " + credential };
@@ -66,10 +67,14 @@ export function createPilotReceiptClient(binding, credential, send = globalThis.
   });
 }
 
-export async function openPilotGate(path, binding, { readOnly = false } = {}) {
+function validateJournalPath(path) {
   if (typeof path !== "string" || !isAbsolute(path) || path.startsWith("\\\\") || path.split(/[\\/]/).includes("..")) {
     throw Error("The pilot gate requires an operator-chosen local journal, not a request path");
   }
+}
+
+export async function openPilotGate(path, binding, { readOnly = false } = {}) {
+  validateJournalPath(path);
   const alt = typeof Bun !== "undefined";
   const { DatabaseSync, Database } = alt ? await import("bun:sqlite") : await import("node:sqlite");
   const db = alt ? new Database(path, { readonly: readOnly, create: !readOnly, strict: true }) : new DatabaseSync(path, { readOnly });
@@ -135,14 +140,27 @@ export async function checkPilotGate({ binding, store, client, clock = Date.now 
 
 async function main() {
   const [op,other] = process.argv.slice(2);
-  if (!["--status","--tick","--watch"].includes(op) || other !== undefined) throw Error("Choose a single pilot gate operation");
+  if (!["--status","--tick","--watch","--prompt-once"].includes(op) || other !== undefined) throw Error("Choose a single pilot gate operation");
   const env = process.env;
   const b = pilotBinding({
     origin:env.EDGE_EVER_PILOT_ORIGIN,receiptId:env.EDGE_EVER_PILOT_RECEIPT_ID,taskId:env.EDGE_EVER_PILOT_TASK_ID,
     version:Number(env.EDGE_EVER_PILOT_VERSION),instructionSha:env.EDGE_EVER_PILOT_INSTRUCTION_SHA,
   });
+  validateJournalPath(env.EDGE_EVER_PILOT_JOURNAL);
   const readOnly = op === "--status";
-  const client = readOnly ? null : createPilotReceiptClient(b,env.EDGE_EVER_PILOT_TOKEN);
+  let client = null;
+  if (op === "--prompt-once") {
+    if (Object.hasOwn(env, "EDGE_EVER_PILOT_TOKEN")) throw Error("Do not supply a preset credential in interactive mode");
+    const entered = await readLocalWorkItemCredential(b);
+    if (!entered) {
+      process.stderr.write("Local credential entry cancelled or invalid; no request was sent.\n");
+      process.exitCode = 2;
+      return;
+    }
+    client = createPilotReceiptClient(b, entered);
+  } else if (!readOnly) {
+    client = createPilotReceiptClient(b,env.EDGE_EVER_PILOT_TOKEN);
+  }
   if (!readOnly && process.platform!=="win32") process.umask(0o077);
   const gate = await openPilotGate(env.EDGE_EVER_PILOT_JOURNAL,b,{readOnly});
   try {
