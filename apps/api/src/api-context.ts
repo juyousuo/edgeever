@@ -42,8 +42,12 @@ export type Bindings = {
   EDGE_EVER_DEMO_RESET_CRON?: string;
   EDGE_EVER_LOCAL_DEMO_SEED?: string;
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
+  /** Exact HTTPS origin that may host the non-executing approval canary. Omit to disable. */
+  EDGE_EVER_APPROVAL_CANARY_ORIGIN?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
+  /** Extra exact redirect URIs (comma-separated) that OAuth clients may register for MCP. */
+  EDGE_EVER_OAUTH_REDIRECT_URIS?: string;
 };
 
 export type WorkerBindings = Omit<
