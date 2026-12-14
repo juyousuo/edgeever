@@ -390,11 +390,18 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     expect(html).not.toContain(native.token);
     expect(html).not.toContain(observer.token);
     expect(html).toContain(native.apiToken.id);
+    expect(html).not.toContain("data-pending-work-item");
     const oldRevision=db.query("SELECT revision FROM work_item_native_pairs").get().revision;
     const a1=work();
     const a=await call(P,a1,native.token).then(r=>r.json());
     expect(a.mode).toBe(WORK_ITEM_NATIVE_MODE);
+    const ownerLanding = () => request(route,{headers:{Cookie:cookie}}).then(r=>r.text());
+    expect(await ownerLanding()).toContain('data-pending-work-item href="'+a.link+'"');
+    expect((await request(route,{headers:{Authorization:"Bearer "+observer.token}})).status).toBe(401);
+    expect((await request(route,{headers:{Cookie:otherCookie}})).status).toBe(403);
+    expect(db.query("SELECT decision FROM work_item_approvals WHERE id=?").get(a.id).decision).toBeNull();
     expect((await choose(a.link,"approve",1,a1.instructionSha)).status).toBe(303);
+    expect(await ownerLanding()).not.toContain("data-pending-work-item");
     const fresh=await freshStatusToken().then(r=>r.json());
     expect((await configure(native.apiToken.id,fresh.apiToken.id)).status).toBe(409);
     expect((await configure(native.apiToken.id,fresh.apiToken.id,oldRevision)).status).toBe(303);
@@ -409,6 +416,13 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     expect(b).toMatchObject({taskId:b1.taskId,state:"pending"});
     const read=await request(b.link+"/status",{headers:{Authorization:"Bearer "+fresh.token}});
     expect(await read.json()).toMatchObject({id:b.id,statusOnly:true,state:"pending"});
+    expect(await ownerLanding()).toContain(b.link);
+    expect(await ownerLanding()).not.toContain(a.link);
+    db.query("UPDATE api_tokens SET is_revoked=1 WHERE id=?").run(native.apiToken.id);
+    expect(await ownerLanding()).not.toContain(b.link);
+    db.query("UPDATE api_tokens SET is_revoked=0 WHERE id=?").run(native.apiToken.id);
+    db.query("UPDATE work_item_approvals SET created_at=?, expires_at=? WHERE id=?").run(Date.now()-60000,Date.now()-1,b.id);
+    expect(await ownerLanding()).not.toContain(b.link);
   });
 
   // Runs only when an exact stock Hermes contract source is supplied locally.

@@ -13,6 +13,7 @@ import {
   buildLocalDevEnvironmentFile,
   configureDemoAssetRouting,
   deployedWorkerSettings,
+  inheritManagedWorkItemLane,
   DEPLOYMENT_TARGETS_PATH,
   findD1DatabaseIdByName,
   normalizeD1MigrationSql,
@@ -248,6 +249,7 @@ let inheritedR2BucketName;
 let inheritedAuthUsername;
 let inheritedCommunityRegistryUrl;
 let deployedSettings = [];
+let inheritedManagedWorkItemLane = {};
 
 if (isDeployCommand) {
   const deployedWorkerName = config.match(/^name\s*=\s*"([^"]+)"/m)?.[1] ?? "edgeever";
@@ -277,7 +279,7 @@ if (isDeployCommand) {
     if (versionIds.length === 0) {
       throw new Error("The existing Worker has no active production version to inspect.");
     }
-    deployedSettings = versionIds.map((versionId) => {
+    const activeVersionMetadata = versionIds.map((versionId) => {
       const versionResult = runWranglerSync(
         [
           "--config",
@@ -296,8 +298,17 @@ if (isDeployCommand) {
           `Could not inspect deployed Worker version ${versionId}: ${(versionResult.stderr ?? "unknown Wrangler error").trim()}`,
         );
       }
-      return deployedWorkerSettings(versionResult.stdout);
+      return versionResult.stdout;
     });
+    deployedSettings = activeVersionMetadata.map(deployedWorkerSettings);
+    // A named Wrangler environment can deploy a different script. Never copy this
+    // Worker’s owner lane into a different environment inferred from CLI arguments.
+    const namedWranglerEnvironment = wranglerArgs.some((arg) => arg === "--env" || arg === "-e" || arg.startsWith("--env=") || /^-e[^-]/.test(arg));
+    if (usesRepositoryConfig && !namedWranglerEnvironment) {
+      inheritedManagedWorkItemLane = inheritManagedWorkItemLane(
+        activeVersionMetadata, envValue("DISABLE_MANAGED_WORK_ITEM_LANE") === "true",
+      );
+    }
     const uniqueValue = (key) => [
       ...new Set(deployedSettings.map((settings) => settings[key]).filter(Boolean)),
     ];
@@ -353,6 +364,7 @@ config = replaceTomlValue(
 );
 
 const runtimeVars = {
+  ...inheritedManagedWorkItemLane,
   // Keep the login identifier explicit in generated online deployments so
   // users can discover and override the default without changing code.
   EDGE_EVER_AUTH_USERNAME: resolvedAuthUsername,
@@ -385,6 +397,16 @@ config = configureDemoAssetRouting(config, demoMode === "true");
 
 const settings = parseToml(config);
 settings.vars = { ...settings.vars, ...Object.fromEntries(Object.entries(runtimeVars).filter(([, value]) => Boolean(value))) };
+if (isDeployCommand && envValue("DISABLE_MANAGED_WORK_ITEM_LANE") === "true") {
+  for (const variables of [settings.vars, ...Object.values(settings.env ?? {}).map(env => env.vars)]) {
+    if (!variables || !Object.hasOwn(variables, "EDGE_EVER_WORK_ITEM_NATIVE_LANE")) continue;
+    delete variables.EDGE_EVER_WORK_ITEM_NATIVE_LANE;
+    if (!Object.hasOwn(variables, "EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT")) {
+      delete variables.EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN;
+    }
+  }
+}
+
 const demoEnabled = vars => String(vars?.EDGE_EVER_DEMO_MODE ?? "").trim().toLowerCase() === "true";
 const addSchedules = (triggers, vars) => {
   const crons = new Set(triggers?.crons ?? []);
