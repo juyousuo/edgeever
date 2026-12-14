@@ -22,6 +22,7 @@ import type { DatabaseAdapter } from "./storage-contract";
 import type { InstanceUserRow } from "./user-routes";
 import { ensureUserWorkspace } from "./workspace-provisioning";
 import { ensureWorkspaceExampleSeed } from "./workspace-example-seed";
+import { canUseDedicatedWorkItemToken, isDedicatedWorkItemScope, WORK_ITEM_STATUS_MAX_LIFETIME_MS } from "./work-item-status-policy";
 
 type SessionRow = {
   id: string;
@@ -327,9 +328,17 @@ const authenticateBearerToken = async (c: AppContext, touch: boolean): Promise<A
     return null;
   }
 
+  const scopes = parseJsonArray(row.scopes_json);
+  const dedicatedWorkItem = scopes.some(isDedicatedWorkItemScope);
+  if (dedicatedWorkItem) {
+    const expiresIn = Date.parse(row.expires_at ?? "") - Date.now();
+    if (!canUseDedicatedWorkItemToken(scopes, c.req.method, c.req.path)
+        || !(expiresIn > 0 && expiresIn <= WORK_ITEM_STATUS_MAX_LIFETIME_MS)) return null;
+  }
+
   const lastUsedAt = row.last_used_at ? Date.parse(row.last_used_at) : Number.NaN;
   if (
-    touch
+    touch && !dedicatedWorkItem
     && (!Number.isFinite(lastUsedAt) || lastUsedAt <= Date.now() - API_TOKEN_LAST_USED_UPDATE_INTERVAL_MS)
   ) {
     const now = isoNow();
@@ -343,9 +352,11 @@ const authenticateBearerToken = async (c: AppContext, touch: boolean): Promise<A
     );
   }
 
-  await ensureWorkspaceExampleSeed(c.env, row.workspace_id).catch((error) => {
-    console.error("EdgeEver example seed failed", error);
-  });
+  if (!dedicatedWorkItem) {
+    await ensureWorkspaceExampleSeed(c.env, row.workspace_id).catch((error) => {
+      console.error("EdgeEver example seed failed", error);
+    });
+  }
 
   return {
     kind: "agent",
@@ -353,7 +364,7 @@ const authenticateBearerToken = async (c: AppContext, touch: boolean): Promise<A
     actorId: row.id,
     username: row.name,
     displayName: row.name,
-    scopes: parseJsonArray(row.scopes_json),
+    scopes,
     workspaceId: row.workspace_id,
     role: "member",
     tokenId: row.id,

@@ -1,6 +1,7 @@
 import type { AppContext, AuditActor, AuthContext } from "./api-context";
 import { AppError } from "./app-error";
 import { forbidden, unauthorized } from "./http-errors";
+import { isDedicatedWorkItemScope, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 export const ALL_TOKEN_SCOPES = [
   "read:notebooks",
@@ -14,7 +15,7 @@ export const ALL_TOKEN_SCOPES = [
   "ai:generate",
 ] as const;
 
-export type TokenScope = (typeof ALL_TOKEN_SCOPES)[number];
+export type TokenScope = (typeof ALL_TOKEN_SCOPES)[number] | typeof WORK_ITEM_STATUS_SCOPE | typeof WORK_ITEM_PILOT_SCOPE;
 
 export const getAuditActor = (c: AppContext): AuditActor => {
   const auth = c.get("auth");
@@ -71,9 +72,10 @@ export const assertScope = (auth: AuthContext, scope: TokenScope) => {
 };
 
 export const isTokenScope = (scope: string): scope is TokenScope =>
-  (ALL_TOKEN_SCOPES as readonly string[]).includes(scope);
+  isDedicatedWorkItemScope(scope) || (ALL_TOKEN_SCOPES as readonly string[]).includes(scope);
 
 export const normalizeTokenScopes = (scopes: string[]) => {
   const normalized = Array.from(new Set(scopes.map((scope) => scope.trim()).filter(Boolean)));
+  if (normalized.some(isDedicatedWorkItemScope) && normalized.length !== 1) return null;
   return normalized.some((scope) => !isTokenScope(scope)) ? null : normalized as TokenScope[];
 };

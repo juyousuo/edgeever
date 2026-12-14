@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { readFileSync } from "node:fs";
 import {
-  claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, issueApproval,
+  claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledStatusObserver, issueApproval,
   parseEnrollment, parseWorkItem, readApproval, validRequestId,
 } from "./work-item-approval";
 const enrolled = { workspaceId: "team", ownerId: "owner", executorId: "work-item-runner", requesterTokenId: "agent-approval", taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64), summary: "Verify the already scoped work item output." };
-const agent = { kind: "agent", actorType: "agent", workspaceId: "team", tokenId: "agent-approval" };
+const agent = { kind: "agent", actorType: "agent", workspaceId: "team", tokenId: "agent-approval", scopes:["read:memos"] };
 const owner = { kind: "user", actorType: "user", workspaceId: "team", actorId: "owner", role: "owner", sessionId: "real-session" };
 const t = { taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64) };
 const now = 1797228000000;
@@ -39,7 +39,17 @@ describe("single-use WorkItem authorization receipt", () => {
     expect(isEnrolledRequester(agent,enrolled)).toBe(true);
     expect(isEnrolledRequester({...agent,tokenId:"other"},enrolled)).toBe(false);
     expect(isEnrolledRequester({...agent,workspaceId:"other"},enrolled)).toBe(false);
+    expect(isEnrolledRequester({...agent,scopes:undefined},enrolled)).toBe(false);
+    expect(isEnrolledRequester({...agent,scopes:["workitem:status"]},enrolled)).toBe(false);
     expect(isEnrolledRequester(owner,enrolled)).toBe(false);
+  });
+  test("only the bound standalone status scope can observe", () => {
+    const withReader={...enrolled,statusTokenId:"status-observer"};
+    const reader={...agent,tokenId:"status-observer",scopes:["workitem:status"]};
+    expect(isEnrolledStatusObserver(reader,withReader)).toBe(true);
+    expect(isEnrolledStatusObserver({...reader,scopes:undefined},withReader)).toBe(false);
+    expect(isEnrolledStatusObserver({...reader,scopes:["read:memos","workitem:status"]},withReader)).toBe(false);
+    expect(isEnrolledStatusObserver({...reader,workspaceId:"other"},withReader)).toBe(false);
   });
   test("other owner, agent, restricted session, header credentials and ambiguous cookies are refused", () => {
     expect(isEnrolledBrowserOwner(owner,enrolled,browser())).toBe(true);

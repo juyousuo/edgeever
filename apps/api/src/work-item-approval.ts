@@ -1,4 +1,5 @@
 import type { AuthContext, Bindings } from "./api-context";
+import { isDedicatedWorkItemScope, validWorkItemReceiptId, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 type Db = Bindings["storage"]["db"];
 
@@ -7,6 +8,8 @@ type Enrollment = {
   ownerId: string;
   executorId: string;
   requesterTokenId: string;
+  statusTokenId?: string;
+  mode?: "workitem-pilot";
   taskId: string;
   taskRevision: number;
   instructionSha: string;
@@ -25,7 +28,7 @@ const sha256 = /^[a-f0-9]{64}$/;
 const cleanDisplay = /^[^\p{C}]+$/u;
 const validSummary = (value: unknown): value is string =>
   typeof value === "string" && value === value.trim() && value.length <= 500 && cleanDisplay.test(value);
-export const validRequestId = (id: string) => /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+export const validRequestId = validWorkItemReceiptId;
 const lifetimeMs = 15 * 60_000;
 
 export function parseWorkItem(value: unknown): WorkItem | null {
@@ -45,15 +48,30 @@ export function parseEnrollment(value: string | undefined): Enrollment | null {
   try {
     const row = JSON.parse(value);
     const names = ["workspaceId", "ownerId", "executorId", "requesterTokenId", "taskId"] as const;
-    if (!row || Object.keys(row).length !== names.length + 3 || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
+    const keys = new Set<string>([...names, "taskRevision", "instructionSha", "summary", "statusTokenId", "mode"]);
+    if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some(k => !keys.has(k))
+      || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
       || !Number.isSafeInteger(row.taskRevision) || row.taskRevision <= 0 || typeof row.instructionSha !== "string" || !sha256.test(row.instructionSha) || !validSummary(row.summary)) return null;
-    return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha, summary: row.summary };
+    if (Object.hasOwn(row, "statusTokenId")
+        && (typeof row.statusTokenId !== "string" || !opaqueId.test(row.statusTokenId) || row.statusTokenId === row.requesterTokenId)) return null;
+    if (Object.hasOwn(row, "mode") && (row.mode !== "workitem-pilot" || !row.statusTokenId)) return null;
+    return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha, summary: row.summary,
+      ...(row.statusTokenId ? { statusTokenId: row.statusTokenId } : {}), ...(row.mode ? { mode: row.mode } : {}) };
   } catch { return null; }
 }
 
 export const isEnrolledRequester = (a: AuthContext | undefined, e: Enrollment) =>
   a?.kind === "agent" && a.actorType === "agent"
-  && a.workspaceId === e.workspaceId && a.tokenId === e.requesterTokenId;
+  && a.workspaceId === e.workspaceId && a.tokenId === e.requesterTokenId
+  && Array.isArray(a.scopes)
+  && (e.mode === "workitem-pilot"
+    ? a.scopes.length === 1 && a.scopes[0] === WORK_ITEM_PILOT_SCOPE
+    : !a.scopes.some(isDedicatedWorkItemScope));
+
+export const isEnrolledStatusObserver = (a: AuthContext | undefined, e: Enrollment) =>
+  a?.kind === "agent" && a.actorType === "agent" && a.workspaceId === e.workspaceId
+  && Boolean(e.statusTokenId) && a.tokenId === e.statusTokenId
+  && Array.isArray(a.scopes) && a.scopes.length === 1 && a.scopes[0] === WORK_ITEM_STATUS_SCOPE;
 
 export function isEnrolledBrowserOwner(a: AuthContext | undefined, e: Enrollment, request: Request): boolean {
   return a?.kind === "user" && a.actorType === "user" && a.role === "owner"
@@ -98,7 +116,8 @@ export function claimApproval(db: Db, e: Enrollment, id: string, t: WorkItem, no
   if (!isEnrolledTask(t,e)) return Promise.resolve(null);
   return db.prepare("UPDATE work_item_approvals SET consumed_at=? WHERE id=? AND workspace_id=? AND owner_id=? AND executor_id=? " +
     "AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND display_summary=? AND expires_at>? AND decision='approve' " +
-    "AND decided_at<=? AND consumed_at IS NULL RETURNING id,task_id,task_revision,instruction_sha,decided_at")
+    "AND decided_at<=? AND consumed_at IS NULL RETURNING id,task_id,task_revision,instruction_sha,decided_at" +
+    (e.mode === "workitem-pilot" ? ",expires_at" : ""))
     .bind(now,id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,e.summary,now,now)
-    .first<{id: string; task_id: string; task_revision: number; instruction_sha: string; decided_at: number}>();
+    .first<{id: string; task_id: string; task_revision: number; instruction_sha: string; decided_at: number; expires_at?: number}>();
 }
