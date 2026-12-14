@@ -96,6 +96,8 @@ Workers Builds 從**當前實際分流的 Worker 版本**保留這兩個既有�
 
 ## JYS Windows 日用裝置配對
 
+從 Muse 或其他外部應用開啟時，使用同一個 EdgeEver 正式站首頁的 `/?open=work-item-approval`。瀏覽器沒有登入時先完成原有登入（含必要的二次驗證），接著才前往本人逐筆核准頁。`/api/v1/work-item-approvals/lane` 仍是受保護的頁面，未登入直開會收到 401；新入口不代核准、不改權限，也不用把 Token 放在網址裡。
+
 本模式不用短效測試 Token 好幾次。每個用戶端各有一把 Ed25519 裝置金鑰：私鑰使用 Windows DPAPI（目前登入使用者）加密放在本機，只匯出公鑰。Hermes 只可建立、查看和領取已由本人核准的那筆；Codync 只能查確切回執和回傳同一個私有入口，不可核准。仍需本人對每筆在 EdgeEver 按一次。簽章涵蓋 HTTPS 網址、方法、內容類型、本文摘要、時間、nonce 和裝置 ID；寫入證明在有效窗內不可重播。撤銷、更換或擁有者失去權限會讓舊裝置不能操作。有新的日用配對後，原本的測試配對不會被復活。未配對時仍維持舊功能。這不是一般用途 OAuth，憑證不能存取 Wiki、MCP 或一般 API。**同一 Windows 使用者下的程序屬同一信任邊界；DPAPI 不隔離彼此。不要把不受信任的 Bot shell 放進同一 Windows 帳號。**
 
 1. 在 JYS 使用已驗證版本，先把套件打包到新的獨立資料夾：`node scripts/package-jys-edgeever-daily.mjs <絕對路徑>/jys-edgeever-daily-staged`。在套件資料夾中，分別執行 `node edgeever-work-item-device-windows.mjs init hermes` 和 `node edgeever-work-item-device-windows.mjs init codync`。重跑只讀回原公鑰、不換私鑰、不自行登記。
