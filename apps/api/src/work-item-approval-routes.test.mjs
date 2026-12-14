@@ -292,6 +292,125 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
       .not.toContain(WORK_ITEM_NATIVE_SCOPE);
   });
 
+  const setupLane = async () => {
+    const native = await freshStatusToken({scopes:[WORK_ITEM_NATIVE_SCOPE]}).then(r => r.json());
+    const observer = await freshStatusToken().then(r => r.json());
+    const lane = {
+      ownerId:registration.ownerId, workspaceId:registration.workspaceId, laneId:"JYS-fixture",
+      requesterTokenId:native.apiToken.id, statusTokenId:observer.apiToken.id,
+    };
+    const fixedConfig = env.EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT;
+    env = {...env, EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:undefined, EDGE_EVER_WORK_ITEM_NATIVE_LANE:JSON.stringify(lane)};
+    const work = (name="A") => ({
+      taskId:"JYS-FIXTURE-"+name,taskRevision:1,instructionSha:"d".repeat(64),
+      summary:"Review one synthetic action: <example>",deadlineMs:Date.now()+90_000,
+    });
+    return {native,observer,lane,fixedConfig,work};
+  };
+  test("native lane receives successive requests without a new deployment; owner alone decides and the observer reads only", async () => {
+    const {native,observer,work}=await setupLane();
+    const a1=work();
+    const posted=await call(P,a1,native.token);
+    expect(posted.status).toBe(200);
+    const a=await posted.json();
+    expect(a).toMatchObject({mode:WORK_ITEM_NATIVE_MODE,expiresAt:a1.deadlineMs,state:"pending"});
+    expect((await call(P,a1,native.token).then(r=>r.json())).id).toBe(a.id);
+    expect((await call(P,{...a1,deadlineMs:a1.deadlineMs+500},native.token)).status).toBe(409);
+    expect((await call(P,{...a1,summary:"Different action"},native.token)).status).toBe(409);
+    const vue={headers:{Authorization:"Bearer "+observer.token}};
+    expect((await request(a.link+"/status",vue).then(r=>r.json())).state).toBe("pending");
+    expect((await request(a.link,vue)).status).toBe(401);
+    expect((await call(a.link+"/claim",a1,observer.token)).status).toBe(401);
+    expect((await choose(a.link,"approve",1,a1.instructionSha,otherCookie)).status).toBe(403);
+    const html=await request(a.link,{headers:{Cookie:cookie}}).then(r=>r.text());
+    expect(html).toContain("&lt;example&gt;");
+    expect(html).toContain("申請端提供的動作摘要");
+    expect((await choose(a.link,"approve",1,a1.instructionSha)).status).toBe(303);
+    // An approved-but-not-yet-claimed request still occupies the slot.
+    const b1=work("B");
+    expect((await call(P,b1,native.token)).status).toBe(409);
+    const exact={taskId:a1.taskId,taskRevision:a1.taskRevision,instructionSha:a1.instructionSha};
+    expect((await call(a.link+"/claim",exact,native.token)).status).toBe(200);
+    expect((await call(a.link+"/claim",exact,native.token)).status).toBe(409);
+    expect((await request(a.link+"/status",vue).then(r=>r.json())).state).toBe("claimed");
+    expect((await call(P,b1,native.token)).status).toBe(409); // per-lane cooldown
+    db.query("UPDATE work_item_approvals SET created_at=created_at-11000 WHERE id=?").run(a.id);
+    const next=await call(P,b1,native.token);
+    expect(next.status).toBe(200);
+    expect(await next.json()).toMatchObject({taskId:b1.taskId,state:"pending"});
+  });
+
+  test("disabled/conflicting native policy, mixed roles and caller identities all fail closed", async () => {
+    const {native,observer,lane,fixedConfig,work}=await setupLane();
+    const a=work();
+    expect((await call(P,a,native.token,{...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:fixedConfig})).status).toBe(404);
+    expect((await call(P,a,native.token,{...env,EDGE_EVER_WORK_ITEM_NATIVE_LANE:JSON.stringify({...lane,statusTokenId:lane.requesterTokenId})})).status).toBe(404);
+    expect((await call(P,a,native.token,{...env,EDGE_EVER_WORK_ITEM_NATIVE_LANE:"{}"})).status).toBe(404);
+    expect((await call(P,a,observer.token)).status).toBe(401);
+    expect((await call(P,a,"fixture-workitem-key")).status).toBe(403);
+    expect((await call(P,{...a,ownerId:"fixture-other"},native.token)).status).toBe(400);
+    expect((await call(P,{...a,summary:"Bearer fixturePrivateValue"},native.token)).status).toBe(400);
+    expect((await call(P,{...a,deadlineMs:Date.now()+900_000},native.token)).status).toBe(409);
+    expect(db.query("SELECT count(*) AS n FROM work_item_approvals").get().n).toBe(0);
+  });
+
+  test("native admission is atomic, expiry cannot revive a receipt, and changing lane denies access", async () => {
+    const {native,observer,lane,work}=await setupLane();
+    const tasks=[work("RACE-A"),work("RACE-B")];
+    const attempts=await Promise.all(tasks.map(t=>call(P,t,native.token)));
+    expect(attempts.map(x=>x.status).sort()).toEqual([200,409]);
+    const winner=await attempts.find(x=>x.status===200).json();
+    const t=tasks.find(t=>t.taskId===winner.taskId);
+    const headers={headers:{Authorization:"Bearer "+observer.token}};
+    expect((await request(winner.link+"/status",headers,{...env,EDGE_EVER_WORK_ITEM_NATIVE_LANE:JSON.stringify({...lane,laneId:"other-lane"})})).status).toBe(404);
+    db.query("UPDATE work_item_approvals SET created_at=?, expires_at=? WHERE id=?").run(Date.now()-60_000,Date.now()-100,winner.id);
+    expect((await choose(winner.link,"approve",1,t.instructionSha)).status).toBe(409);
+    expect((await call(P,{...t,deadlineMs:Date.now()+90_000},native.token)).status).toBe(409);
+    expect((await request(winner.link+"/status",headers).then(x=>x.json())).state).toBe("expired");
+    expect(db.query("SELECT count(*) AS n FROM work_item_approvals").get().n).toBe(1);
+  });
+
+  test("signed owner pairs short-lived roles and rotates them without a deploy; old approvals cannot revive", async () => {
+    const {native,observer,work}=await setupLane();
+    const identity={ownerId:registration.ownerId,workspaceId:registration.workspaceId,laneId:"managed-JYS"};
+    env={...env,EDGE_EVER_WORK_ITEM_NATIVE_LANE:JSON.stringify(identity)};
+    const route=P+"/lane";
+    const configure = (requester,status,revision="",c=cookie,reqOrigin=origin) =>
+      request(route,{method:"POST",headers:{Cookie:c,Origin:reqOrigin,"Sec-Fetch-Site":"same-origin",
+        "Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({requester,status,revision})});
+    expect((await request(route,{headers:{Cookie:otherCookie}})).status).toBe(403);
+    expect((await request(route,{headers:{Authorization:"Bearer "+native.token}})).status).toBe(401);
+    expect((await configure(native.apiToken.id,observer.apiToken.id,"",cookie,"https://other.invalid")).status).toBe(403);
+    expect((await configure(native.apiToken.id,native.apiToken.id)).status).toBe(400);
+    expect((await call(P,work(),native.token)).status).toBe(404);
+    expect((await configure(observer.apiToken.id,native.apiToken.id)).status).toBe(409);
+    expect((await configure(native.apiToken.id,observer.apiToken.id)).status).toBe(303);
+    const firstForm=await request(route,{headers:{Cookie:cookie}});
+    const html=await firstForm.text();
+    expect(html).not.toContain(native.token);
+    expect(html).not.toContain(observer.token);
+    expect(html).toContain(native.apiToken.id);
+    const oldRevision=db.query("SELECT revision FROM work_item_native_pairs").get().revision;
+    const a1=work();
+    const a=await call(P,a1,native.token).then(r=>r.json());
+    expect(a.mode).toBe(WORK_ITEM_NATIVE_MODE);
+    expect((await choose(a.link,"approve",1,a1.instructionSha)).status).toBe(303);
+    const fresh=await freshStatusToken().then(r=>r.json());
+    expect((await configure(native.apiToken.id,fresh.apiToken.id)).status).toBe(409);
+    expect((await configure(native.apiToken.id,fresh.apiToken.id,oldRevision)).status).toBe(303);
+    expect((await configure(native.apiToken.id,observer.apiToken.id,oldRevision)).status).toBe(409);
+    expect((await choose(a.link,"approve",1,a1.instructionSha)).status).toBe(404);
+    const oldClaim={taskId:a1.taskId,taskRevision:1,instructionSha:a1.instructionSha};
+    expect((await call(a.link+"/claim",oldClaim,native.token)).status).toBe(404);
+    expect((await request(a.link+"/status",{headers:{Authorization:"Bearer "+observer.token}})).status).toBe(403);
+    expect((await request(a.link+"/status",{headers:{Authorization:"Bearer "+fresh.token}})).status).toBe(404);
+    const b1=work("AFTER-ROTATION");
+    const b=await call(P,b1,native.token).then(r=>r.json());
+    expect(b).toMatchObject({taskId:b1.taskId,state:"pending"});
+    const read=await request(b.link+"/status",{headers:{Authorization:"Bearer "+fresh.token}});
+    expect(await read.json()).toMatchObject({id:b.id,statusOnly:true,state:"pending"});
+  });
+
   // Runs only when an exact stock Hermes contract source is supplied locally.
   test.skipIf(!process.env.HERMES_APPROVAL_TRANSPORT_SOURCE)(
     "same owner URL, real EdgeEver auth/SQLite and the stock Hermes approval callback agree", async () => {

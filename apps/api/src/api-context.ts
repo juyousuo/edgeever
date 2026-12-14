@@ -45,6 +45,8 @@ export type Bindings = {
   /** Required exact HTTPS origin and narrow enrollment; default is no WorkItem approval routes. */
   EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN?: string;
   EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT?: string;
+  /** Opt-in native queue, mutually exclusive with the fixed pilot enrollment. */
+  EDGE_EVER_WORK_ITEM_NATIVE_LANE?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
   /** Extra exact redirect URIs (comma-separated) that OAuth clients may register for MCP. */

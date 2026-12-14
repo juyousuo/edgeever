@@ -59,3 +59,31 @@ Codync 的隔離唯讀接線可明確設定
 而原 Hermes 任務只留下 1 次測試續跑標記。另驗拒絕、逾期、錯單、重點及
 回應遺失。已領回執不代表已續跑。復原時先核對原請求與回執，再停隔離接線、
 撤登記及撤銷未用憑證；未登記工作仍照原本的 Buzz 流程。
+
+### 原生逐筆接單（選擇啟用，無須逐筆部署）
+
+固定測試登錄和逐筆接單不可同時開啟。保留精確 HTTPS 網址
+`EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN`，移除 `EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT`，
+將 `EDGE_EVER_WORK_ITEM_NATIVE_LANE` 設為只含 `workspaceId`、`ownerId` 和
+`laneId` 的 JSON；都不是 Token。維持 Workers Builds 部署方式，migration 0119
+只新增表和索引。回歸測試和指定實機入口驗證完成前不要開啟。復原時取消設定
+lane 或回到原 Worker 版本，不修改既有 Buzz 路徑。
+
+登入擁有者網頁後，開啟 `/api/v1/work-item-approvals/lane`，把同一工作區內
+兩枚仍有效的 Hermes 原生請求憑證、Codync 唯讀憑證的**公開 ID**配對，不填
+Token 值。憑證輪替不需部署，換綁會讓舊配對的未領取請求失效，不移轉核准。
+過時表單、混用用途、撤銷／過期或有筆記本存取能力的憑證一律拒絕。仍保留
+短效期限。也可不用配對頁，而由維運者額外在 JSON 固定
+`requesterTokenId` 和 `statusTokenId`。
+
+原生端每次提交確切的工作單、版本、摘要碼、已遮蔽的核准說明，以及不超過
+五分鐘的到期時間。同組只允許一張進行中。完全相同的重送回傳同一張回執，
+不延長時間；改範圍、說明或期限不是重送。只有原本站內的擁有者能決定；
+Codync 只能查詢，不能建立、核准或領取。已領取不代表工作已完成，須另驗
+原生端結果。
+
+`NativeLaneTransport` 與 `NativeLaneExchange` 是明示選用的主機端元件。
+只能裝在擁有者管理的獨立 Hermes 設定檔，由宿主限定會話，並從作業系統
+安全儲存載入憑證。不傳任意聊天歷史，Codync 只讀原本那張回執。不可繞開
+原生關卡，或在領取結果不明時換管道重試。Hermes 不支援自訂傳輸的工具類型
+維持原樣；API 與原廠合約測試通過，不代表已接上日用兩端或已部署。

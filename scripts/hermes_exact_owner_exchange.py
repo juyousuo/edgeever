@@ -13,7 +13,10 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from hermes_exact_owner_transport import MAX_SECONDS, OwnerDecision, PURPOSE, _RECEIPT, _match
+if __package__:
+    from .hermes_exact_owner_transport import MAX_SECONDS, OwnerDecision, PURPOSE, _RECEIPT, _match
+else:
+    from hermes_exact_owner_transport import MAX_SECONDS, OwnerDecision, PURPOSE, _RECEIPT, _match
 
 _PATH = "/api/v1/work-item-approvals"
 _MAX_REPLY = 4096
@@ -53,12 +56,17 @@ class NativeOwnerExchange:
         if not _match(_CREDENTIAL, credential):
             return None
         body = {"taskId": challenge.task_id, "taskRevision": challenge.version, "instructionSha": challenge.digest}
-        created = self._request("POST", _PATH, credential, end, body)
+        issue_body = self._issue_body(body, end)
+        if issue_body is None:
+            return None
+        created = self._request("POST", _PATH, credential, end, issue_body)
         rid = created.get("id")
         if not _match(_RECEIPT, rid):
             return None
         path = f"{_PATH}/{rid}"
         if not self._identity(created, challenge, rid) or created.get("link") != path or created.get("state") != "pending":
+            return None
+        if not self._accept_expiry(created, issue_body):
             return None
         # This link is a location, not a credential or a form submission.
         self._deliver(self._origin + path, challenge)
@@ -72,6 +80,12 @@ class NativeOwnerExchange:
                 return None
             self._sleep(min(1.0, max(0, end - self._mono())))
         return None
+
+    def _issue_body(self, body, end):
+        return body
+
+    def _accept_expiry(self, created, issue_body):
+        return True
 
     def _claim(self, path, credential, challenge, rid, end, body):
         result = self._request("POST", path + "/claim", credential, end, body)
@@ -110,3 +124,28 @@ class NativeOwnerExchange:
             return value if isinstance(value, dict) else {}
         finally:
             con.close()
+
+
+class NativeLaneExchange(NativeOwnerExchange):
+    """Use an enabled owner lane; still requires its narrow credential and an exact owner decision."""
+
+    def __init__(self, *, summary, wall=time.time, **kwargs):
+        if (not isinstance(summary, str) or not 0 < len(summary) <= 480
+                or summary != summary.strip() or not summary.isprintable()
+                or re.search(r"\b(?:eev_[\w-]{8,}|bearer\s+[\w-]{8,})", summary, re.IGNORECASE)):
+            raise ValueError("Supply a bounded, already-redacted owner review summary")
+        self._summary = summary
+        self._wall = wall
+        super().__init__(**kwargs)
+
+    def _issue_body(self, body, end):
+        # A clock skew or slow network may reduce the time available; it never gives the owner
+        # a fresh window beyond the initiating host. An earlier local timeout is always decisive.
+        remaining = min(MAX_SECONDS, end - self._mono())
+        if remaining <= 3:
+            return None
+        return {**body, "summary":self._summary, "deadlineMs":int((self._wall() + remaining - 2) * 1000)}
+
+    def _accept_expiry(self, created, issue_body):
+        return (type(created.get("expiresAt")) is int
+                and int(self._wall() * 1000) < created["expiresAt"] == issue_body["deadlineMs"])

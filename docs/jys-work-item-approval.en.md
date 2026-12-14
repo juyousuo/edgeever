@@ -69,3 +69,39 @@ prompt, duplicate taps and lost response in isolation. A claimed receipt alone
 is not proof of continued execution. Roll back by stopping the isolated
 transport and removing enrollment after reconciling the pending request and
 revoking any unused credentials. Leave regular Buzz routing unchanged.
+
+### Per-request native lane (opt-in; no re-deploy per request)
+
+The fixed canary and the per-request lane are mutually exclusive. Keep the exact HTTPS
+`EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN` and unset `EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT`.
+Set `EDGE_EVER_WORK_ITEM_NATIVE_LANE` to a JSON object with exactly `workspaceId`,
+`ownerId`, and `laneId`. None of these values is a token. Workers Builds stays the
+deployment path; migration 0119 is additive. Leave the lane unset until the regression
+checks and the intended host entry point have been verified. To roll back, unset the
+lane or restore the previous Worker version. Do not change the existing Buzz route.
+
+From the signed-in owner browser visit `/api/v1/work-item-approvals/lane`, and pair the
+public IDs of existing short-lived, dedicated native requester and status observer
+credentials in that same workspace. Paste **IDs only**, never token values. A pair can
+be replaced without deploying again. Replacement invalidates old pending/approved but
+unclaimed requests instead of transferring authority. A stale settings form, mixed
+role, revoked/expired key or notebook-capable key fails closed. Retain short credential
+lifetimes. An operator-pinned pair may also be specified by adding exactly
+`requesterTokenId` and `statusTokenId` to the environment object instead of using the
+owner pairing page.
+
+A native client submits one exact task/revision/digest, bounded redacted review summary,
+and a deadline no more than five minutes ahead. Only one request can be in flight for
+a pair. Exact retries reuse the same unextended receipt; changing the scope, summary,
+or deadline is not a retry. The existing same-origin owner form is the only approval
+decision, and the separate observer role cannot create, approve, or claim. Claimed is
+not proof that execution succeeded; verify the native result separately.
+
+`NativeLaneTransport` and `NativeLaneExchange` are opt-in host adapters. Install
+them only under a named, owner-controlled Hermes profile, with a host-supplied session
+allowlist and credentials loaded by the operating system store. The visible command
+is bounded and already redacted by the stock host; do not transmit arbitrary history.
+Keep the observer pinned to the issued receipt ID. Do not bypass the native gate or
+silently retry via another surface. Hermes tool kinds that do not support a selected
+approval transport are unchanged. The API and stock host fixture tests do not by
+themselves verify daily Hermes/Codync wiring or enable this setting in production.
