@@ -46,7 +46,7 @@ export function parseWorkItem(value: unknown): WorkItem | null {
 
 type ApprovalActors = Pick<Enrollment, "workspaceId" | "ownerId" | "executorId" | "requesterTokenId" | "statusTokenId" | "mode">;
 export type ApprovalOwner = Pick<Enrollment,"workspaceId"|"ownerId">;
-export type NativeLaneLease = {workspaceId:string; ownerId:string; laneId:string; revision:string};
+export type NativeLaneLease = {workspaceId:string; ownerId:string; laneId:string; revision:string; device?:boolean};
 export type NativeLaneIdentity = ApprovalOwner & {laneId:string};
 export type NativeLane = ApprovalActors & {mode: typeof WORK_ITEM_NATIVE_MODE; statusTokenId: string; nativeLease?:NativeLaneLease};
 const nativeExecutorPrefix = "native-lane:";
@@ -75,14 +75,22 @@ export function parseNativeLane(value: string | undefined): NativeLane | NativeL
   } catch { return null; }
 }
 
-export function managedNativeLane(identity: NativeLaneIdentity, pair: {requester_token_id:string;status_token_id:string;revision:string}): NativeLane {
+export function managedNativeLane(identity: NativeLaneIdentity, pair: {requester_token_id:string;status_token_id:string;revision:string}, device=false): NativeLane {
   return {workspaceId:identity.workspaceId, ownerId:identity.ownerId, executorId:nativeExecutorPrefix+identity.laneId+":"+pair.revision,
     requesterTokenId:pair.requester_token_id,statusTokenId:pair.status_token_id,mode:WORK_ITEM_NATIVE_MODE,
-    nativeLease:{...identity,revision:pair.revision}};
+    nativeLease:{...identity,revision:pair.revision,device}};
 }
 
-const leaseSql = (lease: NativeLaneLease | undefined) => lease
-  ? " AND EXISTS (SELECT 1 FROM work_item_native_pairs WHERE workspace_id=? AND owner_id=? AND lane_id=? AND revision=?)" : "";
+const leaseSql = (lease: NativeLaneLease | undefined) => {
+  if (!lease) return "";
+  if (!lease.device)
+    return " AND EXISTS (SELECT 1 FROM work_item_native_pairs p WHERE p.workspace_id=? AND p.owner_id=? AND p.lane_id=? AND p.revision=? " +
+      "AND NOT EXISTS (SELECT 1 FROM work_item_native_device_pairs d WHERE d.workspace_id=p.workspace_id AND d.owner_id=p.owner_id AND d.lane_id=p.lane_id))";
+  return " AND EXISTS (SELECT 1 FROM work_item_native_device_pairs d " +
+    "JOIN workspace_members m ON m.workspace_id=d.workspace_id AND m.user_id=d.owner_id " +
+    "JOIN users u ON u.id=d.owner_id WHERE d.workspace_id=? AND d.owner_id=? AND d.lane_id=? AND d.revision=? " +
+    "AND d.revoked_at IS NULL AND m.role='owner' AND u.is_disabled=0)";
+};
 const leaseArgs = (lease: NativeLaneLease | undefined) => lease
   ? [lease.workspaceId,lease.ownerId,lease.laneId,lease.revision] : [];
 
@@ -193,13 +201,13 @@ export async function issueNativeLaneApproval(db: Db, lane: NativeLane, item: Na
 /** Owner's fixed landing page exposes exactly the still-pending, current-pair receipt link. */
 export function readPendingNativeLaneLink(db: Db, lane: NativeLane, now: number, nowIso: string) {
   if (!lane.nativeLease) return Promise.resolve(null);
+  const tokenCheck = lane.nativeLease.device ? "" : " AND EXISTS (SELECT 1 FROM api_tokens WHERE id=? AND workspace_id=? " +
+    "AND scopes_json=? AND is_revoked=0 AND expires_at>?)";
+  const tokenArgs = lane.nativeLease.device ? [] : [lane.requesterTokenId,lane.workspaceId,JSON.stringify([WORK_ITEM_NATIVE_SCOPE]),nowIso];
   return db.prepare("SELECT id FROM work_item_approvals " +
     "WHERE workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=? " +
-    "AND expires_at>? AND decision IS NULL AND consumed_at IS NULL" + leaseSql(lane.nativeLease) +
-    " AND EXISTS (SELECT 1 FROM api_tokens WHERE id=? AND workspace_id=? AND scopes_json=? " +
-    "AND is_revoked=0 AND expires_at>?) LIMIT 1")
-    .bind(lane.workspaceId,lane.ownerId,lane.executorId,lane.requesterTokenId,now,...leaseArgs(lane.nativeLease),
-      lane.requesterTokenId,lane.workspaceId,JSON.stringify([WORK_ITEM_NATIVE_SCOPE]),nowIso)
+    "AND expires_at>? AND decision IS NULL AND consumed_at IS NULL" + leaseSql(lane.nativeLease) + tokenCheck + " LIMIT 1")
+    .bind(lane.workspaceId,lane.ownerId,lane.executorId,lane.requesterTokenId,now,...leaseArgs(lane.nativeLease),...tokenArgs)
     .first<{id:string}>();
 }
 

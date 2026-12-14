@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Hono, MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { AppContext, AppEnv } from "./api-context";
 import { isDemoModeEnabled } from "./demo-mode";
@@ -11,6 +11,7 @@ import {
 } from "./work-item-approval";
 import { loadManagedNativeLane, parsePairForm, readNativePair, setNativePair } from "./work-item-native-pairing";
 import { WORK_ITEM_APPROVAL_PATH, WORK_ITEM_NATIVE_LIFETIME_MS, WORK_ITEM_NATIVE_MODE } from "./work-item-status-policy";
+import { hasFreshDeviceOwnerSession, parseDevicePairForm, readNativeDevicePair, updateNativeDevicePair } from "./work-item-device-auth";
 
 export { WORK_ITEM_APPROVAL_PATH };
 const htmlEscape = (s: string) => s.replace(/[&<>"']/g, c => (
@@ -77,9 +78,17 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
       summary:row.display_summary},row.expires_at);
   const getTaskState = (r: ReceiptRow) =>
     r.consumed_at !== null ? "claimed" : r.decision === "deny" ? "denied" : r.expires_at <= Date.now() ? "expired" : r.decision === "approve" ? "approved" : "pending";
-  const smallBody = bodyLimit({maxSize:4096});
+  const legacyBodyLimit = bodyLimit({maxSize:4096});
+  const smallBody: MiddlewareHandler<AppEnv> = (c,next) =>
+    c.get("workItemDeviceBody")===undefined ? legacyBodyLimit(c,next) : next();
+  async function requestJson(c:AppContext):Promise<unknown> {
+    const verified=c.get("workItemDeviceBody");
+    try { return verified===undefined ? await c.req.json() : JSON.parse(verified); }
+    catch { return null; }
+  }
 
   const laneSettings = WORK_ITEM_APPROVAL_PATH+"/lane";
+  const devicesSettings = laneSettings+"/devices";
   const pairingIdentity = (c: AppContext) => {
     headers(c);
     if (!correctHostedOrigin(c) || c.env.EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT !== undefined) return null;
@@ -90,15 +99,22 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     const identity = pairingIdentity(c);
     if (!identity) return notFound(c,"Manageable native lane is disabled.");
     if (!isEnrolledBrowserOwner(c.get("auth"),identity,c.req.raw)) return forbidden(c,"Only the signed-in owner can pair this lane.");
-    const pair = await readNativePair(c.env.storage.db,identity);
+    const devices = await readNativeDevicePair(c.env.storage.db,identity);
+    const pair = devices ? null : await readNativePair(c.env.storage.db,identity);
+    const managed = devices && devices.revoked_at===null ? managedNativeLane(identity,devices,true) : pair ? managedNativeLane(identity,pair) : null;
     const now = new Date();
-    const pending = pair && await readPendingNativeLaneLink(c.env.storage.db,managedNativeLane(identity,pair),now.getTime(),now.toISOString());
+    const pending = managed && await readPendingNativeLaneLink(c.env.storage.db,managed,now.getTime(),now.toISOString());
     const link = pending && validRequestId(pending.id)
       ? '<p><a data-pending-work-item href="'+WORK_ITEM_APPROVAL_PATH+'/'+pending.id+'">開啟這筆待核准工作單</a></p>'
       : "<p>目前沒有待核准的工作單。</p>";
     const current = pair ? ("<p>目前登錄：Hermes "+htmlEscape(pair.requester_token_id)
       +"；Codync "+htmlEscape(pair.status_token_id)+"。</p>") : "<p>尚未登錄。</p>";
-    return c.html(page("<h1>逐筆核准接線</h1><p>只填兩枚專用憑證的公開 ID（tok_ 開頭），不要貼 Token 值。"
+    const dailyLink = '<p><a href="'+devicesSettings+'">管理 Hermes／Codync 日用裝置</a></p>';
+    if (devices) {
+      return c.html(page("<h1>逐筆核准接線</h1>"+link+dailyLink+
+        (devices.revoked_at!==null ? "<p>日用裝置已撤銷；不會回用舊測試憑證。</p>" : "<p>使用日用裝置；每張單仍須本人核准。</p>")));
+    }
+    return c.html(page("<h1>逐筆核准接線</h1>"+dailyLink+"<p>只填兩枚專用憑證的公開 ID（tok_ 開頭），不要貼 Token 值。"
       +"換綁會撤下舊配對的待辦，每筆指令仍需本人核准。</p>"+link+current
       +'<form method="post" action="'+laneSettings+'"><input type="hidden" name="revision" value="'+htmlEscape(pair?.revision ?? "")
       +'"><label>Hermes（原生核准）憑證 ID <input name="requester" required maxlength="120" autocomplete="off"></label>'
@@ -117,11 +133,45 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
       : conflict(c,"work_item_pair_conflict","The pairing changed, or these are not active dedicated credentials in this workspace.");
   });
 
+  app.get(devicesSettings, async c => {
+    const identity = pairingIdentity(c);
+    if (!identity) return notFound(c,"Manageable native lane is disabled.");
+    if (!isEnrolledBrowserOwner(c.get("auth"),identity,c.req.raw)) return forbidden(c,"Only the signed-in owner can pair this lane.");
+    const pair=await readNativeDevicePair(c.env.storage.db,identity);
+    const revision=htmlEscape(pair?.revision??"");
+    const view=pair && pair.revoked_at===null
+      ? "<p>已配對 Hermes "+htmlEscape(pair.requester_token_id)+"；Codync "+htmlEscape(pair.status_token_id)+"。</p>"
+      : "<p>目前無有效的日用裝置。</p>";
+    const revoke=pair && pair.revoked_at===null
+      ? '<form method="post"><input name="revision" type="hidden" value="'+revision+
+        '"><button name="action" value="revoke">撤銷兩台日用裝置</button></form>' : "";
+    return c.html(page('<h1>日用裝置配對</h1><p>從你管理的兩個裝置複製各自的公開金鑰。不要貼私鑰、密碼或 Token。<br>配對或換綁時，擁有者必須在 10 分鐘內重新登入；撤銷不受此限。<br>Hermes 只能送件和領取本人核准的那張單；Codync 只能讀取確切回執。</p>'+
+      view+'<form method="post"><input name="revision" type="hidden" value="'+revision+
+      '"><label>Hermes 公開金鑰 <input name="requesterKey" required minlength="43" maxlength="43" autocomplete="off"></label>'+
+      '<label>Codync 公開金鑰 <input name="statusKey" required minlength="43" maxlength="43" autocomplete="off"></label>'+
+      '<button name="action" value="pair">由本人配對這組裝置</button></form>'+revoke+
+      '<p><a href="'+laneSettings+'">返回逐筆核准入口</a></p>'));
+  });
+
+  app.post(devicesSettings, smallBody, async c => {
+    const identity = pairingIdentity(c);
+    if (!identity) return notFound(c,"Manageable native lane is disabled.");
+    if (!isEnrolledBrowserOwner(c.get("auth"),identity,c.req.raw) || !formFromSameOrigin(c.req.raw))
+      return forbidden(c,"A same-origin signed-in owner is required to pair or revoke devices.");
+    const data=parseDevicePairForm(new URLSearchParams(await c.req.text()));
+    if (!data) return badRequest(c,"Two distinct public keys and the pairing revision are required.");
+    if (data.action==="pair" && !await hasFreshDeviceOwnerSession(c,identity,Date.now()))
+      return forbidden(c,"Sign in again as owner within ten minutes to enroll or replace devices.");
+    const result=await updateNativeDevicePair(c.env.storage.db,identity,data,new Date().toISOString());
+    return result ? c.redirect(devicesSettings,303)
+      : conflict(c,"work_item_device_pair_conflict","The device configuration changed or the public keys are invalid.");
+  });
+
   app.post(WORK_ITEM_APPROVAL_PATH, smallBody, async c => {
     const g = await gate(c,"worker");
     if (!g.ok) return g.response;
     if (c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json") return badRequest(c,"JSON required.");
-    const body = await c.req.json().catch(() => null);
+    const body = await requestJson(c);
     let row: ReceiptRow | null;
     if (g.kind === "lane") {
       const t = parseNativeLaneWork(body);
@@ -186,7 +236,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     const r = await load(c,g);
     if (!r) return notFound(c,"Work item approval not found.");
     if (c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json") return badRequest(c,"JSON required.");
-    const t = parseWorkItem(await c.req.json().catch(() => null));
+    const t = parseWorkItem(await requestJson(c));
     if (!t) return badRequest(c,"An exact work item, revision and instruction digest are required.");
     const out = await claimApproval(c.env.storage.db,receiptScope(g,r),r.id,t,Date.now());
     return out

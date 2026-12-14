@@ -35,11 +35,14 @@ def _origin(text):
 class NativeOwnerExchange:
     """Create and claim once, and poll only the immutable receipt's status."""
 
-    def __init__(self, *, origin, credential, deliver, ready, connect=HTTPSConnection,
+    def __init__(self, *, origin, credential=None, signed_request=None, deliver, ready, connect=HTTPSConnection,
                  monotonic=time.monotonic, sleep=time.sleep):
         self._host, self._port = _origin(origin)
         self._origin = origin
+        if (callable(credential) == callable(signed_request)):
+            raise ValueError("Configure exactly one protected request mechanism")
         self._credential = credential   # Callable; no read until exact trusted enrollment is ready.
+        self._signed_request = signed_request
         self._deliver = deliver
         self._ready = ready             # Trusted operator enrollment readback; never lets the request enroll itself.
         self._connect = connect
@@ -52,8 +55,8 @@ class NativeOwnerExchange:
         end = self._mono() + timeout
         if self._ready(challenge, timeout) is not True or self._mono() >= end:
             return None
-        credential = self._credential()
-        if not _match(_CREDENTIAL, credential):
+        credential = None if self._signed_request else self._credential()
+        if not self._signed_request and not _match(_CREDENTIAL, credential):
             return None
         body = {"taskId": challenge.task_id, "taskRevision": challenge.version, "instructionSha": challenge.digest}
         issue_body = self._issue_body(body, end)
@@ -106,6 +109,9 @@ class NativeOwnerExchange:
         remaining = end - self._mono()
         if remaining <= 0:
             return {}
+        if self._signed_request:
+            result = self._signed_request(method, path, data, min(remaining, 7.0))
+            return result if isinstance(result, dict) else {}
         con = self._connect(self._host, self._port, timeout=min(remaining, 5.0))
         headers = {"Authorization": f"Bearer {credential}", "Accept": "application/json", "Cache-Control": "no-store"}
         body = None
