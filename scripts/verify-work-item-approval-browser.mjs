@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { resolve, sep } from "node:path";
-import { chromium } from "@playwright/test";
+import { chromium, devices, webkit } from "@playwright/test";
 
 // Exercise the built UI, with disposable Chrome profiles and synthetic local
 // auth only. Real owner authentication and authorization are tested separately
 // in apps/api/src/work-item-approval-routes.test.mjs.
-const root = resolve(process.argv[2] ?? "apps/web/dist");
+const ios = process.argv.includes("--webkit-iphone");
+const root = resolve(process.argv.slice(2).find((arg) => arg !== "--webkit-iphone") ?? "apps/web/dist");
 const target = "/api/v1/work-item-approvals/lane";
 const login = "/api/v1/auth/login";
 const entry = "/?open=work-item-approval";
@@ -46,8 +47,8 @@ const launch = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Resp
 const launchOrigin = `http://localhost:${launch.port}`;
 let browser;
 try {
-  browser = await chromium.launch({ channel: "chrome", headless: true });
-  const c = await browser.newContext({ locale: "en-US", serviceWorkers: "block" });
+  browser = ios ? await webkit.launch({ headless: true }) : await chromium.launch({ channel: "chrome", headless: true });
+  const c = await browser.newContext({ ...(ios ? devices["iPhone 13"] : {}), locale: "en-US", serviceWorkers: "block" });
   await c.route("**/*", (route) => {
     const url = new URL(route.request().url());
     return [origin, launchOrigin].includes(url.origin) ? route.continue() : route.abort();
@@ -76,7 +77,7 @@ try {
   assert.equal((await fresh.request.get(origin + target)).status(), 401);
   await fresh.close();
   await c.close();
-  console.log("Passed: external link opens login, sign-in resumes to the protected page, signed-in second open, no approval writes, bare API remains 401.");
+  console.log(`Passed (${ios ? "WebKit iPhone viewport" : "Chrome"}): external link opens usable login, sign-in resumes to the protected page, signed-in second open, no approval writes, bare API remains 401.`);
 } finally {
   await browser?.close();
   launch.stop(true);

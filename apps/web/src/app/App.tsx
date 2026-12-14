@@ -336,6 +336,8 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
 
 export const App = () => {
   const [noteWindowMemoId] = useState(() => getNoteWindowMemoId());
+  const location = useLocation();
+  const workItemApprovalEntry = isWorkItemApprovalBrowserEntry(location, Boolean(window.edgeeverDesktop?.isAvailable));
   useEffect(() => {
     const bridge = window.edgeeverDesktop;
     const baseUrl = getConfiguredDesktopApiBaseUrl();
@@ -373,7 +375,7 @@ export const App = () => {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         <PwaUpdateNotice />
-        <PwaIosPrompt />
+        {!workItemApprovalEntry && <PwaIosPrompt />}
       </PwaInstallProvider>
     </TooltipProvider>
   );
