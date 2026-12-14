@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { createWorkItemStatusReader, describeWorkItemStatus, statusTool } from "./edgeever-work-item-status-stdio.mjs";
+import { PassThrough, Readable } from "node:stream";
+import { createWorkItemStatusReader, describeWorkItemStatus, serveWorkItemStatus, statusTool } from "./edgeever-work-item-status-stdio.mjs";
 
 const id = "wi-00000000-0000-4000-8000-000000000001", taskId = "STATUS-CANARY";
 const config = { origin: "https://edgeever.example.test", receiptId: id, taskId, version: 3, credential: "eev_synthetic_observer" };
@@ -33,4 +34,31 @@ test("consuming the receipt does not assert a native resume or completion", () =
   expect(describeWorkItemStatus("approved")).toBe("已核准，等待 Hermes 領取回執。");
   expect(describeWorkItemStatus("claimed")).toBe("核准回執已領取；原任務是否續跑待原生回執確認。");
   expect(describeWorkItemStatus("unknown")).toBe("工作單狀態未確認。");
+});
+
+test("Codync live read then late reopen reports lost access, not a changed decision, and never re-approves", async () => {
+  const requests = [];
+  let live = true;
+  const read = createWorkItemStatusReader(config, async (url, init) => {
+    requests.push([String(url), init.method]);
+    return live ? Response.json(state) : new Response("untrusted response text", { status: 401 });
+  });
+  const invoke = async clock => {
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: statusTool.name, arguments: {} } };
+    const output = new PassThrough();
+    let transcript = "";
+    output.setEncoding("utf8").on("data", chunk => { transcript += chunk; });
+    await serveWorkItemStatus({ read, input: Readable.from([JSON.stringify(call) + "\n"]), output, clock });
+    return JSON.parse(transcript).result;
+  };
+  const first = await invoke(() => 1_700_000_000_000);
+  expect(JSON.parse(first.content[0].text)).toEqual({ ...state, observedAt: "2023-11-14T22:13:20.000Z" });
+  live = false;
+  const after = await invoke(() => 1_700_003_600_000);
+  expect(after.isError).toBe(true);
+  expect(after.content[0].text).toContain("The saved decision is unknown");
+  expect(after.content[0].text).toContain("No new approval is requested");
+  expect(JSON.stringify(after)).not.toContain("claimed");
+  expect(JSON.stringify(after)).not.toContain("untrusted response text");
+  expect(requests).toEqual(Array.from({ length: 2 }, () => [config.origin + "/api/v1/work-item-approvals/" + id + "/status", "GET"]));
 });

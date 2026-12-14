@@ -5,6 +5,9 @@ const RECEIPT_ID = /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
 const STATES = new Set(["pending", "approved", "denied", "expired", "claimed"]);
 const TOOL_NAME = "get_enrolled_work_item_status";
+const NO_ACCESS = "WorkItem status access is unavailable: it may have expired or been revoked. The saved decision is unknown to this client. No new approval is requested; no action was attempted.";
+
+class WorkItemStatusAccessError extends Error {}
 
 const readJson = async (response) => {
   if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/json") throw Error("Unexpected status response");
@@ -44,6 +47,7 @@ export function createWorkItemStatusReader(config, fetchStatus = globalThis.fetc
       headers: { Accept: "application/json", Authorization: "Bearer " + credential },
       signal: AbortSignal.timeout(5_000),
     });
+    if ([401, 403, 410].includes(response.status)) throw new WorkItemStatusAccessError(NO_ACCESS);
     if (response.status !== 200) throw Error("The enrolled status is unavailable");
     const value = await readJson(response);
     if (!value || value.id !== receiptId || value.taskId !== taskId || value.version !== version
@@ -74,28 +78,14 @@ export function describeWorkItemStatus(state) {
   }
 }
 
-async function main() {
-  let read;
-  try {
-    read = createWorkItemStatusReader({
-      origin: process.env.EDGE_EVER_WORK_ITEM_STATUS_ORIGIN,
-      receiptId: process.env.EDGE_EVER_WORK_ITEM_STATUS_RECEIPT_ID,
-      taskId: process.env.EDGE_EVER_WORK_ITEM_STATUS_TASK_ID,
-      version: Number(process.env.EDGE_EVER_WORK_ITEM_STATUS_VERSION),
-      credential: process.env.EDGE_EVER_WORK_ITEM_STATUS_TOKEN,
-    });
-  } catch {
-    process.stderr.write("WorkItem status connector requires a private, fixed enrollment.\n");
-    process.exitCode = 2;
-    return;
-  }
-  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+export async function serveWorkItemStatus({ read, input, output, clock = Date.now }) {
+  const lines = createInterface({ input, crlfDelay: Infinity });
   for await (const line of lines) {
     if (line.length > 16_384) continue;
     let packet;
     try { packet = JSON.parse(line); } catch { continue; }
     if (!packet || packet.jsonrpc !== "2.0" || !["string", "number"].includes(typeof packet.id)) continue;
-    const reply = (content) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: packet.id, ...content }) + "\n");
+    const reply = (content) => output.write(JSON.stringify({ jsonrpc: "2.0", id: packet.id, ...content }) + "\n");
     if (packet.method === "initialize") {
       const requested = packet.params?.protocolVersion;
       reply({ result: {
@@ -114,14 +104,33 @@ async function main() {
       }
       try {
         const value = await read();
-        reply({ result: { content: [{ type: "text", text: JSON.stringify(value) }, { type: "text", text: describeWorkItemStatus(value.state) }] } });
-      } catch {
-        reply({ result: { content: [{ type: "text", text: "Enrolled status is unavailable. No action was attempted." }], isError: true } });
+        reply({ result: { content: [{ type: "text", text: JSON.stringify({ ...value, observedAt: new Date(clock()).toISOString() }) }, { type: "text", text: describeWorkItemStatus(value.state) }] } });
+      } catch (error) {
+        const message = error instanceof WorkItemStatusAccessError ? NO_ACCESS : "Enrolled status is unavailable. No action was attempted.";
+        reply({ result: { content: [{ type: "text", text: message }], isError: true } });
       }
     } else {
       reply({ error: { code: -32601, message: "Only WorkItem status reads are supported." } });
     }
   }
+}
+
+async function main() {
+  let read;
+  try {
+    read = createWorkItemStatusReader({
+      origin: process.env.EDGE_EVER_WORK_ITEM_STATUS_ORIGIN,
+      receiptId: process.env.EDGE_EVER_WORK_ITEM_STATUS_RECEIPT_ID,
+      taskId: process.env.EDGE_EVER_WORK_ITEM_STATUS_TASK_ID,
+      version: Number(process.env.EDGE_EVER_WORK_ITEM_STATUS_VERSION),
+      credential: process.env.EDGE_EVER_WORK_ITEM_STATUS_TOKEN,
+    });
+  } catch {
+    process.stderr.write("WorkItem status connector requires a private, fixed enrollment.\n");
+    process.exitCode = 2;
+    return;
+  }
+  await serveWorkItemStatus({ read, input: process.stdin, output: process.stdout });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

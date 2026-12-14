@@ -20,6 +20,8 @@
 - 讓維運者將這支憑證的 ID 登記到同一筆 `EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT.statusTokenId`。ID 必須與 `requesterTokenId` 不同。沒有登記時，普通 OAuth 或其他工作單的憑證都不能替代。
 - `scripts/edgeever-work-item-status-stdio.mjs` 只提供 `get_enrolled_work_item_status`，不收參數。用安全的程序環境設定 `EDGE_EVER_WORK_ITEM_STATUS_ORIGIN`（完整 HTTPS origin）、`..._RECEIPT_ID`、`..._TASK_ID`、`..._VERSION` 與 `..._TOKEN`。它只會 GET 該筆回執的即時狀態，不跟隨轉址、不讀筆記、不領取、不核准、不續跑；Codync 回合中斷後可以重新查。
 - `claimed` 表示回執被領取，並不代表 Hermes 已完成。這條唯讀線路不改 Codync 原生指令批准，也沒有替 Hermes 提供單一會話核准權。正式單筆開關、Buzz 備援與兩端實機驗收條件仍適用。
+- 在 Codync 使用本機 Command 連接器時，只在已確認獨立的試驗 Bot 接入。Codync 新連接器可能預設對所有 Bot 啟用；尚未確認單一 Bot 範圍前，不新增全域連接器、不輸入憑證。正式接線若需由本人輸入，使用 [Codync 官方的加密憑證欄位](https://www.codync.dev/docs/connectors-and-skills#where-credentials-are-kept)，不要放進聊天、指令或明文設定。先用同一張假單驗證。
+- `observedAt` 是該次成功回讀的時間，不是核准、領取或執行時間。唯讀票據逾期或被撤銷後，顯示無法讀取，不可改稱已拒絕或請本人重新核准。JYS 的本機放行紀錄需另行回讀。
 
 ## WorkItem 工作流程試點
 

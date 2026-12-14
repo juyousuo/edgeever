@@ -20,6 +20,8 @@ Rollback: disable enrollment, stop offering its links and reconcile outstanding 
 - The operator binds its ID as the optional `statusTokenId` on the existing enrollment. It must differ from `requesterTokenId`. The status credential cannot issue, claim, or decide a request, or read another receipt, notebook, or generic MCP route.
 - Configure `scripts/edgeever-work-item-status-stdio.mjs` with the trusted origin, receipt ID, task ID, version and dedicated credential via secure process configuration. Its single no-argument tool reads the enrolled status live on every call, with no redirect or action endpoint. An interrupted reader can call it again.
 - `claimed` means EdgeEver receipt consumption, not Hermes execution. This reader does not supply native Hermes approval authority or change Codync's native permission workflow. Keep formal enrollment disabled until the approved first-item acceptance succeeds.
+- Attach a Codync local Command connector only after verifying the isolated test bot is its sole consumer. A newly added connector can be enabled for all bots by default. Do not add it globally or enter a credential before verifying isolation. If owner entry is needed later, use the official [encrypted Codync credential field](https://www.codync.dev/docs/connectors-and-skills#where-credentials-are-kept), not chat, command arguments or plaintext configuration. Verify with one shared synthetic WorkItem first.
+- `observedAt` is when the live read succeeded, not when approval, claim, or execution occurred. After observer access expires or is revoked, report the status as unavailable: do not reinterpret the saved decision as denied or request approval again. Verify JYS workflow release separately.
 
 ## Single WorkItem workflow pilot
 
