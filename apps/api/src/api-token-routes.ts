@@ -189,6 +189,7 @@ export const registerApiTokenRoutes = (
 
       const row = await getApiTokenRow(context.env.storage.db, id, workspaceId);
       if (!row) return notFound(context, "API token not found");
+      if (dedicatedWorkItem) context.header("Cache-Control", "no-store");
       return context.json({ token, apiToken: mapApiToken(row) } satisfies CreatedApiToken, 201);
     },
   );
