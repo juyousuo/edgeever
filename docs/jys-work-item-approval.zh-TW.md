@@ -20,3 +20,9 @@
 - 讓維運者將這支憑證的 ID 登記到同一筆 `EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT.statusTokenId`。ID 必須與 `requesterTokenId` 不同。沒有登記時，普通 OAuth 或其他工作單的憑證都不能替代。
 - `scripts/edgeever-work-item-status-stdio.mjs` 只提供 `get_enrolled_work_item_status`，不收參數。用安全的程序環境設定 `EDGE_EVER_WORK_ITEM_STATUS_ORIGIN`（完整 HTTPS origin）、`..._RECEIPT_ID`、`..._TASK_ID`、`..._VERSION` 與 `..._TOKEN`。它只會 GET 該筆回執的即時狀態，不跟隨轉址、不讀筆記、不領取、不核准、不續跑；Codync 回合中斷後可以重新查。
 - `claimed` 表示回執被領取，並不代表 Hermes 已完成。這條唯讀線路不改 Codync 原生指令批准，也沒有替 Hermes 提供單一會話核准權。正式單筆開關、Buzz 備援與兩端實機驗收條件仍適用。
+
+## WorkItem 工作流程試點
+
+- 這是工作流程放行，不是原生指令核准。登記採 `mode: "workitem-pilot"`，僅含一張單、版本與摘要碼。擁有者分別建立無筆記本權限、最多一小時的 `workitem:pilot`、`workitem:status` 專用憑證，登記不同的 `requesterTokenId`、`statusTokenId`。一般、舊的或 Codync 唯讀憑證不得領取試點；原生 App 指令與 Buzz 備援維持各自的流程。
+- 維運端把 `EDGE_EVER_PILOT_ORIGIN`、`..._RECEIPT_ID`、`..._TASK_ID`、`..._VERSION`、`..._INSTRUCTION_SHA`、`..._JOURNAL`（該筆專用本機 SQLite）及 `..._TOKEN` 放入受保護的程序環境，不傳到對話或日誌。使用支援 `node:sqlite` 的 Node.js 或 Bun 執行 `scripts/edgeever-work-item-pilot-gate.mjs --tick`。也可用 `--watch` 最長十五分鐘，或用不需憑證的 `--status` 唯讀本機狀態。
+- 領取前先以 SQLite 保留該筆，兩個程序競爭只會有一個領取者。只有匹配且未過期的本人回執能將本機關卡改成 `released`。中斷、遺失回覆或不一致時顯示 `needs-reconciliation`，不自動重送。關卡只記狀態，不執行指令、不新增任務、不改 App 權限；Codync 可再查但不能領取。正式試點前應先用一張無業務假單實機驗收並核對回退流程。

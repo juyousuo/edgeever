@@ -10,6 +10,7 @@ import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter";
 import { WORK_ITEM_APPROVAL_PATH as P } from "./work-item-approval-routes";
 import { WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 import { createWorkItemStatusReader } from "../../../scripts/edgeever-work-item-status-stdio.mjs";
+import { checkPilotGate, createPilotReceiptClient, openPilotGate, pilotBinding } from "../../../scripts/edgeever-work-item-pilot-gate.mjs";
 
 const origin = "https://edgeever.test";
 const ctx = { waitUntil() {}, passThroughOnException() {} };
@@ -194,5 +195,46 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify(enrollment)};
     db.query("UPDATE api_tokens SET expires_at=? WHERE id=?").run(new Date(Date.now()-1000).toISOString(),apiToken.id);
     expect((await request(a.link+"/status",viewer)).status).toBe(401);
+  });
+
+  test("one operator-enrolled WorkItem pilot releases only its local workflow, not native Hermes or Codync permissions", async()=>{
+    const runnerCreated=await freshStatusToken({name:"One isolated pilot",scopes:["workitem:pilot"]});
+    const observerCreated=await freshStatusToken();
+    expect(runnerCreated.status).toBe(201);
+    expect(observerCreated.status).toBe(201);
+    const runner=await runnerCreated.json(),observer=await observerCreated.json();
+    expect((await call(P,task,runner.token)).status).toBe(403);
+    expect((await freshStatusToken({scopes:["workitem:pilot","workitem:status"]})).status).toBe(400);
+    env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify({
+      ...registration,mode:"workitem-pilot",requesterTokenId:runner.apiToken.id,statusTokenId:observer.apiToken.id,
+    })};
+    expect((await call(P,task,"fixture-workitem-key")).status).toBe(403);
+    expect((await call(P,{...task,taskRevision:2},runner.token)).status).toBe(403);
+    expect((await request("/api/v1/memos",{headers:{Authorization:"Bearer "+runner.token}})).status).toBe(401);
+    const issued=await call(P,task,runner.token);
+    expect(issued.status).toBe(200);
+    const item=await issued.json();
+    expect(item.mode).toBe("workitem-pilot");
+    expect(await request(item.link,{headers:{Cookie:cookie}}).then(r=>r.text())).toContain("原生指令權限仍須在 App 內確認");
+    const cfg=pilotBinding({origin,receiptId:item.id,taskId:task.taskId,version:1,instructionSha:task.instructionSha});
+    const send=(url,init)=>request(url.pathname,init);
+    const worker=createPilotReceiptClient(cfg,runner.token,send);
+    const reader=createWorkItemStatusReader({origin,receiptId:item.id,taskId:task.taskId,version:1,credential:observer.token},send);
+    const local=join(mkdtempSync(join(tmpdir(),"edgeever-pilot-api-")),"gate.sqlite");
+    const first=await openPilotGate(local,cfg);
+    try {
+      expect((await checkPilotGate({binding:cfg,store:first,client:worker})).state).toBe("pending");
+      expect(await reader()).toMatchObject({state:"pending",statusOnly:true});
+      expect((await call(item.link+"/claim",task,observer.token)).status).toBe(401);
+      expect((await call(item.link+"/decision",task,runner.token)).status).toBe(401);
+      expect((await choose(item.link)).status).toBe(303);
+      expect(await reader()).toMatchObject({state:"approved",statusOnly:true});
+      expect(await checkPilotGate({binding:cfg,store:first,client:worker})).toMatchObject({state:"released",nativeAction:false,receiptId:item.id});
+      expect(await reader()).toMatchObject({state:"claimed",statusOnly:true});
+      const reopened=await openPilotGate(local,cfg,{readOnly:true});
+      try { expect(reopened.state().state).toBe("released"); }
+      finally { reopened.close(); }
+      expect(db.query("SELECT count(*) AS n FROM work_item_approvals WHERE consumed_at IS NOT NULL").get().n).toBe(1);
+    } finally { first.close(); }
   });
 });

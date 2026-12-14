@@ -20,3 +20,9 @@ Rollback: disable enrollment, stop offering its links and reconcile outstanding 
 - The operator binds its ID as the optional `statusTokenId` on the existing enrollment. It must differ from `requesterTokenId`. The status credential cannot issue, claim, or decide a request, or read another receipt, notebook, or generic MCP route.
 - Configure `scripts/edgeever-work-item-status-stdio.mjs` with the trusted origin, receipt ID, task ID, version and dedicated credential via secure process configuration. Its single no-argument tool reads the enrolled status live on every call, with no redirect or action endpoint. An interrupted reader can call it again.
 - `claimed` means EdgeEver receipt consumption, not Hermes execution. This reader does not supply native Hermes approval authority or change Codync's native permission workflow. Keep formal enrollment disabled until the approved first-item acceptance succeeds.
+
+## Single WorkItem workflow pilot
+
+Use `mode: "workitem-pilot"` for one explicitly enrolled task revision and digest. An owner provisions separate short-lived `workitem:pilot` executor and `workitem:status` observer credentials, with no notebook grants. The executor can issue or claim only the enrolled receipt; the observer can never claim. Non-pilot credentials cannot substitute.
+
+Configure `scripts/edgeever-work-item-pilot-gate.mjs` with secure `EDGE_EVER_PILOT_*` process settings and a dedicated local SQLite journal. `--tick` checks once, `--watch` has a fifteen-minute limit, and `--status` only reads the local gate. A durable reservation precedes the remote claim. Ambiguous claims require reconciliation rather than replay. The only state change is release of that fixed local workflow gate, not a tool execution or native permission grant. Verify a first non-business fixture before enabling any formal item.
