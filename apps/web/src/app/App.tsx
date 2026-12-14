@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Navigate, Route, Routes, useNavigate } from "react-router";
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { PwaUpdateNotice } from "@/components/PwaUpdateNotice";
 import { PwaInstallProvider } from "@/components/PwaInstallContext";
@@ -19,6 +19,7 @@ import { classifyLoginError, getLoginProblemMessageKey } from "@/lib/login-error
 import { EVERNOTE_MIGRATION_PATH } from "@/lib/routes";
 import { syncPublishedNoteBodyFont } from "@/lib/published-note-body-font";
 import { getNoteWindowMemoId } from "@/lib/desktop-note-windows";
+import { getWorkItemApprovalBrowserTarget, isWorkItemApprovalBrowserEntry } from "@/lib/work-item-approval-entry";
 import { ApiRequestError, getMfaChallenge } from "@edgeever/client";
 import type { AuthSession, MfaChallenge } from "@edgeever/shared";
 import { twoFactorErrorKey } from "@/components/two-factor/TwoFactorSteps";
@@ -66,6 +67,7 @@ const EvernoteMigrationRoute = () => {
 const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: boolean }) => {
   const queryClient = useQueryClient();
   const { t, i18n } = useTranslation();
+  const location = useLocation();
   const desktopBridge = window.edgeeverDesktop;
   const [desktopScopeReady, setDesktopScopeReady] = useState(() => !desktopBridge?.isAvailable);
   const [desktopScopeError, setDesktopScopeError] = useState<Error | null>(null);
@@ -79,13 +81,20 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
     retry: false,
   });
 
+  const workItemApprovalTarget = sessionQuery.isError ? null
+    : getWorkItemApprovalBrowserTarget(location, sessionQuery.data, Boolean(desktopBridge?.isAvailable));
+  const workItemApprovalEntry = isWorkItemApprovalBrowserEntry(location, Boolean(desktopBridge?.isAvailable));
+  useEffect(() => {
+    if (workItemApprovalTarget) window.location.replace(workItemApprovalTarget);
+  }, [workItemApprovalTarget]);
+
   const desktopAccountId = sessionQuery.data?.authenticated ? sessionQuery.data.user?.id ?? null : null;
   const isDemoSession = sessionQuery.data?.demoMode ?? false;
 
   useEffect(() => {
-    if (!desktopAccountId || isDemoSession) return;
+    if (!desktopAccountId || isDemoSession || workItemApprovalEntry) return;
     void syncPublishedNoteBodyFont();
-  }, [desktopAccountId, isDemoSession]);
+  }, [desktopAccountId, isDemoSession, workItemApprovalEntry]);
 
   useEffect(() => {
     if (!desktopBridge?.isAvailable || sessionQuery.isLoading) return;
@@ -301,6 +310,8 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
       </Suspense>
     );
   }
+
+  if (workItemApprovalTarget) return <AuthLoadingScreen />;
 
   return (
     <>
