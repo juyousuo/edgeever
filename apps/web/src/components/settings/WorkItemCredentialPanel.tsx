@@ -106,48 +106,48 @@ const IssuanceDialog = ({ onClose, onRefresh }: { onClose: () => void; onRefresh
       onInteractOutside={(event) => event.preventDefault()}
     >
       <DialogHeader>
-        <DialogTitle>{t("mcp.workItem.issueTitle")}</DialogTitle>
-        <DialogDescription>{t(issued ? "mcp.workItem.oneTime" : "mcp.workItem.issueDescription")}</DialogDescription>
+        <DialogTitle>{t("workItemCredentials.issueTitle")}</DialogTitle>
+        <DialogDescription>{t(issued ? "workItemCredentials.oneTime" : "workItemCredentials.issueDescription")}</DialogDescription>
       </DialogHeader>
       {issued ? (
         <div className="grid min-w-0 gap-3 text-xs">
           <dl className="grid gap-1">
-            <div><dt className="inline">{t("mcp.workItem.role")} </dt><dd className="inline">{t(`mcp.workItem.${issued.role}`)}</dd></div>
-            <div><dt className="inline">{t("mcp.workItem.id")} </dt><dd className="inline break-all font-mono">{issued.id}</dd></div>
-            <div><dt className="sr-only">{t("mcp.workItem.expiryLabel")}</dt><dd>{t("mcp.workItem.expiry", { time: formatDateTime(issued.expiresAt) })}</dd></div>
+            <div><dt className="inline">{t("workItemCredentials.role")} </dt><dd className="inline">{t(`workItemCredentials.${issued.role}`)}</dd></div>
+            <div><dt className="inline">{t("workItemCredentials.id")} </dt><dd className="inline break-all font-mono">{issued.id}</dd></div>
+            <div><dt className="sr-only">{t("workItemCredentials.expiryLabel")}</dt><dd>{t("workItemCredentials.expiry", { time: formatDateTime(issued.expiresAt) })}</dd></div>
           </dl>
           {revealed && <code className="select-all break-all rounded-md border border-slate-200 p-2">{issued.value}</code>}
           <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" size="sm" variant="outline" onClick={() => setRevealed((before) => !before)}>
-              {t(revealed ? "mcp.workItem.hide" : "mcp.workItem.reveal")}
+              {t(revealed ? "workItemCredentials.hide" : "workItemCredentials.reveal")}
             </Button>
             <Button type="button" size="sm" variant="outline" onClick={() => void copy()}>{t("mcp.copyToken")}</Button>
             <Button type="button" size="sm" variant="solid" onClick={onClose}>{t("common.close")}</Button>
           </div>
-          {copyState && <p role="status">{t(copyState === "copied" ? "common.copied" : "mcp.workItem.copyFailed")}</p>}
+          {copyState && <p role="status">{t(copyState === "copied" ? "common.copied" : "workItemCredentials.copyFailed")}</p>}
         </div>
       ) : failed ? (
         <div className="grid gap-3">
-          <p role="alert" className="text-xs text-red-700">{t("mcp.workItem.issueFailed")}</p>
+          <p role="alert" className="text-xs text-red-700">{t("workItemCredentials.issueFailed")}</p>
           <Button className="justify-self-end" type="button" size="sm" onClick={onClose}>{t("common.close")}</Button>
         </div>
       ) : (
         <form className="grid min-w-0 gap-3" onSubmit={(event) => void issue(event)}>
           <label className="grid gap-1.5 text-xs">
-            {t("mcp.workItem.label")}
+            {t("workItemCredentials.label")}
             <Input value={label} maxLength={80} required autoComplete="off" onChange={(event) => setLabel(event.target.value)} disabled={pending} />
           </label>
           <fieldset className="grid gap-2 text-xs" disabled={pending}>
-            <legend className="mb-1">{t("mcp.workItem.role")}</legend>
+            <legend className="mb-1">{t("workItemCredentials.role")}</legend>
             {(Object.keys(roles) as CredentialRole[]).map((option) => (
               <label key={option} className="flex items-center gap-2">
                 <input type="radio" name="workitem-role" checked={role === option} onChange={() => setRole(option)} required />
-                {t(`mcp.workItem.${option}`)}
+                {t(`workItemCredentials.${option}`)}
               </label>
             ))}
           </fieldset>
           <Button className="justify-self-end" type="submit" size="sm" variant="solid" disabled={pending || !role || !label.trim()}>
-            {t(pending ? "mcp.workItem.issuing" : "mcp.workItem.issue")}
+            {t(pending ? "workItemCredentials.issuing" : "workItemCredentials.issue")}
           </Button>
         </form>
       )}
@@ -176,11 +176,11 @@ export const WorkItemCredentialPanel = ({
     <section className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:p-3.5" aria-labelledby="workitem-credentials-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h3 id="workitem-credentials-title" className="text-sm font-medium">{t("mcp.workItem.title")}</h3>
-          <p className="mt-1 text-xs text-slate-500">{t("mcp.workItem.description")}</p>
+          <h3 id="workitem-credentials-title" className="text-sm font-medium">{t("workItemCredentials.title")}</h3>
+          <p className="mt-1 text-xs text-slate-500">{t("workItemCredentials.description")}</p>
         </div>
         <Dialog open={allowIssuance && open} onOpenChange={setOpen}>
-          <DialogTrigger asChild><Button type="button" size="sm" variant="outline" disabled={!allowIssuance}>{t("mcp.workItem.open")}</Button></DialogTrigger>
+          <DialogTrigger asChild><Button type="button" size="sm" variant="outline" disabled={!allowIssuance}>{t("workItemCredentials.open")}</Button></DialogTrigger>
           {allowIssuance && open && (
             <IssuanceDialog
               onClose={close}
@@ -189,7 +189,7 @@ export const WorkItemCredentialPanel = ({
           )}
         </Dialog>
       </div>
-      {canIssue && !allowIssuance && <p className="text-xs text-slate-500">{t("mcp.workItem.secureContext")}</p>}
+      {canIssue && !allowIssuance && <p className="text-xs text-slate-500">{t("workItemCredentials.secureContext")}</p>}
       {tokens.length > 0 && (
         <ul className="grid gap-2">
           {tokens.map((token) => {
@@ -198,12 +198,12 @@ export const WorkItemCredentialPanel = ({
             return (
               <li key={token.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2 text-xs">
                 <div className="min-w-0">
-                  <p className="break-words">{token.name} · {t(`mcp.workItem.${role}`)}</p>
+                  <p className="break-words">{token.name} · {t(`workItemCredentials.${role}`)}</p>
                   <p className="break-all font-mono text-slate-500">{token.id}</p>
-                  {token.expiresAt && <p className="text-slate-500">{t("mcp.workItem.expiry", { time: formatDateTime(token.expiresAt) })}</p>}
+                  {token.expiresAt && <p className="text-slate-500">{t("workItemCredentials.expiry", { time: formatDateTime(token.expiresAt) })}</p>}
                 </div>
                 <Button type="button" size="sm" variant="outline" disabled={token.isRevoked} onClick={() => onRevoke(token)}>
-                  {t(token.isRevoked ? "mcp.workItem.revoked" : "mcp.workItem.revoke")}
+                  {t(token.isRevoked ? "workItemCredentials.revoked" : "workItemCredentials.revoke")}
                 </Button>
               </li>
             );

@@ -787,9 +787,9 @@ export const McpConfigCard = ({ showWorkItemCredentials }: { showWorkItemCredent
 
       {tokenDeleteConfirmation && (
         <AppConfirmDialog
-          title={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revokeTitle" : "mcp.deleteConfirmTitle", { name: tokenDeleteConfirmation.name })}
-          description={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revokeDescription" : "mcp.deleteConfirmDescription")}
-          confirmLabel={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revoke" : "mcp.deleteConfirmLabel")}
+          title={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "workItemCredentials.revokeTitle" : "mcp.deleteConfirmTitle", { name: tokenDeleteConfirmation.name })}
+          description={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "workItemCredentials.revokeDescription" : "mcp.deleteConfirmDescription")}
+          confirmLabel={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "workItemCredentials.revoke" : "mcp.deleteConfirmLabel")}
           isWorking={deleteTokenMutation.isPending}
           tone="danger"
           onCancel={() => setTokenDeleteConfirmation(null)}
