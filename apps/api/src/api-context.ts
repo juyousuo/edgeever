@@ -94,6 +94,7 @@ export type AuditActor = {
 export type AppEnv = {
   Bindings: Bindings;
   Variables: {
+    workItemDeviceBody?: string;
     auth: AuthContext;
   };
 };

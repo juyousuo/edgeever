@@ -1,4 +1,5 @@
 import { registerWorkItemApprovalRoutes } from "./work-item-approval-routes";
+import { authenticateWorkItemDevice } from "./work-item-device-auth";
 import { backfillMemoTitleFeed } from "./memo-title-backfill";
 import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
 import { compactSharedMemo, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
@@ -383,7 +384,9 @@ app.use("/api/v1/*", async (c, next) => {
     return;
   }
 
-  const auth = await authenticateRequest(c, true, { allowMfaRestricted: true });
+  const auth = c.req.header("signature-input")?.startsWith("workitem=")
+    ? await authenticateWorkItemDevice(c)
+    : await authenticateRequest(c, true, { allowMfaRestricted: true });
 
   if (!auth) {
     return unauthorized(c, "Authentication required.");

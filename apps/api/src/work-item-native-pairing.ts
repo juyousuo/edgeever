@@ -1,6 +1,7 @@
 import type { Bindings } from "./api-context";
 import { managedNativeLane, type NativeLaneIdentity } from "./work-item-approval";
 import { WORK_ITEM_NATIVE_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
+import { readNativeDevicePair } from "./work-item-device-auth";
 
 type Db = Bindings["storage"]["db"];
 type Pair = { requester_token_id:string; status_token_id:string; revision:string; updated_at:string };
@@ -14,6 +15,9 @@ export function readNativePair(db: Db, identity: NativeLaneIdentity) {
 }
 
 export async function loadManagedNativeLane(db: Db, identity: NativeLaneIdentity) {
+  const devices = await readNativeDevicePair(db,identity);
+  // A revoked daily pairing never silently revives an older test pairing.
+  if (devices) return devices.revoked_at===null ? managedNativeLane(identity,devices,true) : null;
   const pair = await readNativePair(db,identity);
   return pair ? managedNativeLane(identity,pair) : null;
 }
@@ -37,12 +41,13 @@ export function setNativePair(db: Db, identity: NativeLaneIdentity,
   return db.prepare("INSERT INTO work_item_native_pairs " +
     "(workspace_id,owner_id,lane_id,revision,requester_token_id,status_token_id,updated_at) " +
     "SELECT ?,?,?,?,?,?,? WHERE " + tokenCheck + " AND " + tokenCheck +
+    " AND NOT EXISTS (SELECT 1 FROM work_item_native_device_pairs WHERE workspace_id=? AND owner_id=? AND lane_id=?)" +
     " AND (?='' OR EXISTS (SELECT 1 FROM work_item_native_pairs WHERE workspace_id=? AND owner_id=? AND lane_id=? AND revision=?))" +
     " ON CONFLICT(workspace_id,owner_id,lane_id) DO UPDATE SET revision=excluded.revision," +
     "requester_token_id=excluded.requester_token_id,status_token_id=excluded.status_token_id,updated_at=excluded.updated_at" +
     " WHERE work_item_native_pairs.revision=? RETURNING revision")
     .bind(workspaceId,ownerId,laneId,crypto.randomUUID(),form.requester,form.status,now,
       form.requester,workspaceId,now,JSON.stringify([WORK_ITEM_NATIVE_SCOPE]),
-      form.status,workspaceId,now,JSON.stringify([WORK_ITEM_STATUS_SCOPE]),
+      form.status,workspaceId,now,JSON.stringify([WORK_ITEM_STATUS_SCOPE]),workspaceId,ownerId,laneId,
       form.expected,workspaceId,ownerId,laneId,form.expected,form.expected).first<{revision:string}>();
 }
