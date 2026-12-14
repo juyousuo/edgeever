@@ -12,6 +12,7 @@ export const enUS = {
     role: "Role",
     executor: "Hermes (JYS): request and claim",
     observer: "Codync: read status only",
+    nativeOnce: "Hermes: claim one enrolled native approval receipt",
     issue: "Issue credential",
     issuing: "Issuing…",
     oneTime: "This value is available only in this dialog until you close it or it expires. Enter it only in the intended secure field. Do not send it in chat or include it in MCP configuration.",

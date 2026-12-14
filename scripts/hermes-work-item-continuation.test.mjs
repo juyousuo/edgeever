@@ -57,7 +57,7 @@ describe("worker preserves the exact native Hermes challenge", () => {
     }
   });
   test("wrong or expired owner receipt and mere status responses never release a task",async()=>{
-    for (const patch of [{instructionSha:"bad"},{decision:"deny"},{source:"buzz"},{decidedAt:1001},{statusOnly:true},{id:"different"}]) {
+    for (const patch of [{instructionSha:"bad"},{decision:"deny"},{source:"buzz"},{decidedAt:1001},{statusOnly:true},{id:"different"},{mode:"workitem-pilot"},{mode:"hermes-native-once"}]) {
       const f=mk();
       Object.assign(f.claim,patch);
       expect(await f.run()).toEqual({state:"claim_not_authoritative"});

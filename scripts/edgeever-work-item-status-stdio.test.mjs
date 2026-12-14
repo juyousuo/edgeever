@@ -62,3 +62,19 @@ test("Codync live read then late reopen reports lost access, not a changed decis
   expect(JSON.stringify(after)).not.toContain("untrusted response text");
   expect(requests).toEqual(Array.from({ length: 2 }, () => [config.origin + "/api/v1/work-item-approvals/" + id + "/status", "GET"]));
 });
+
+test("an explicitly enrolled native view displays the fixed owner URL only while pending, without approving", async () => {
+  const reads = [];
+  let live = { ...state, mode: "hermes-native-once", state: "pending", decidedAt: null, link: "https://untrusted.invalid/" };
+  const observer = createWorkItemStatusReader({ ...config, approvalView: "hermes-native-once" }, async (url, init) => {
+    reads.push([String(url), init.method]);
+    return Response.json(live);
+  });
+  expect(await observer()).toMatchObject({statusOnly:true,state:"pending",
+    ownerApprovalUrl:config.origin+"/api/v1/work-item-approvals/"+id});
+  live = { ...live, state: "claimed" };
+  expect(await observer()).not.toHaveProperty("ownerApprovalUrl");
+  live = { ...live, mode: "workitem-pilot" };
+  await expect(observer()).rejects.toThrow();
+  expect(reads.every(([url, method]) => url.endsWith("/"+id+"/status") && method==="GET")).toBe(true);
+});

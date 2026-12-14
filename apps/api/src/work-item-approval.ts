@@ -1,5 +1,5 @@
 import type { AuthContext, Bindings } from "./api-context";
-import { isDedicatedWorkItemScope, validWorkItemReceiptId, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
+import { isDedicatedWorkItemScope, validWorkItemReceiptId, WORK_ITEM_NATIVE_LIFETIME_MS, WORK_ITEM_NATIVE_MODE, WORK_ITEM_NATIVE_SCOPE, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 type Db = Bindings["storage"]["db"];
 
@@ -9,7 +9,8 @@ type Enrollment = {
   executorId: string;
   requesterTokenId: string;
   statusTokenId?: string;
-  mode?: "workitem-pilot";
+  mode?: "workitem-pilot" | typeof WORK_ITEM_NATIVE_MODE;
+  nativeDeadlineMs?: number;
   taskId: string;
   taskRevision: number;
   instructionSha: string;
@@ -48,15 +49,19 @@ export function parseEnrollment(value: string | undefined): Enrollment | null {
   try {
     const row = JSON.parse(value);
     const names = ["workspaceId", "ownerId", "executorId", "requesterTokenId", "taskId"] as const;
-    const keys = new Set<string>([...names, "taskRevision", "instructionSha", "summary", "statusTokenId", "mode"]);
+    const keys = new Set<string>([...names, "taskRevision", "instructionSha", "summary", "statusTokenId", "mode", "nativeDeadlineMs"]);
     if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some(k => !keys.has(k))
       || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
       || !Number.isSafeInteger(row.taskRevision) || row.taskRevision <= 0 || typeof row.instructionSha !== "string" || !sha256.test(row.instructionSha) || !validSummary(row.summary)) return null;
     if (Object.hasOwn(row, "statusTokenId")
         && (typeof row.statusTokenId !== "string" || !opaqueId.test(row.statusTokenId) || row.statusTokenId === row.requesterTokenId)) return null;
-    if (Object.hasOwn(row, "mode") && (row.mode !== "workitem-pilot" || !row.statusTokenId)) return null;
+    if (Object.hasOwn(row, "mode") && (!["workitem-pilot", WORK_ITEM_NATIVE_MODE].includes(row.mode) || !row.statusTokenId)) return null;
+    if (row.mode === WORK_ITEM_NATIVE_MODE
+      ? !Number.isSafeInteger(row.nativeDeadlineMs) || row.nativeDeadlineMs <= 0
+      : Object.hasOwn(row, "nativeDeadlineMs")) return null;
     return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha, summary: row.summary,
-      ...(row.statusTokenId ? { statusTokenId: row.statusTokenId } : {}), ...(row.mode ? { mode: row.mode } : {}) };
+      ...(row.statusTokenId ? { statusTokenId: row.statusTokenId } : {}), ...(row.mode ? { mode: row.mode } : {}),
+      ...(row.mode === WORK_ITEM_NATIVE_MODE ? { nativeDeadlineMs: row.nativeDeadlineMs } : {}) };
   } catch { return null; }
 }
 
@@ -66,7 +71,9 @@ export const isEnrolledRequester = (a: AuthContext | undefined, e: Enrollment) =
   && Array.isArray(a.scopes)
   && (e.mode === "workitem-pilot"
     ? a.scopes.length === 1 && a.scopes[0] === WORK_ITEM_PILOT_SCOPE
-    : !a.scopes.some(isDedicatedWorkItemScope));
+    : e.mode === WORK_ITEM_NATIVE_MODE
+      ? a.scopes.length === 1 && a.scopes[0] === WORK_ITEM_NATIVE_SCOPE
+      : !a.scopes.some(isDedicatedWorkItemScope));
 
 export const isEnrolledStatusObserver = (a: AuthContext | undefined, e: Enrollment) =>
   a?.kind === "agent" && a.actorType === "agent" && a.workspaceId === e.workspaceId
@@ -87,11 +94,14 @@ export const isEnrolledTask = (t: WorkItem, e: Enrollment) =>
 
 export async function issueApproval(db: Db, e: Enrollment, t: WorkItem, now: number) {
   if (!isEnrolledTask(t,e)) return null;
+  const nativeEnd = e.nativeDeadlineMs ?? 0;
+  if (e.mode === WORK_ITEM_NATIVE_MODE && (nativeEnd <= now || nativeEnd > now + WORK_ITEM_NATIVE_LIFETIME_MS)) return null;
+  const expiresAt = e.mode === WORK_ITEM_NATIVE_MODE ? nativeEnd : now+lifetimeMs;
   const id = "wi-" + crypto.randomUUID();
   await db.prepare("INSERT INTO work_item_approvals " +
     "(id, workspace_id, owner_id, executor_id, requester_token_id, task_id, task_revision, instruction_sha, display_summary, created_at, expires_at) " +
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id,task_id,task_revision) DO NOTHING")
-    .bind(id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,e.summary,now,now+lifetimeMs).run();
+    .bind(id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,e.summary,now,expiresAt).run();
   const row = await db.prepare("SELECT " + columns + " FROM work_item_approvals " +
     "WHERE workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND display_summary=?")
     .bind(e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,e.summary).first<ReceiptRow>();
@@ -117,7 +127,7 @@ export function claimApproval(db: Db, e: Enrollment, id: string, t: WorkItem, no
   return db.prepare("UPDATE work_item_approvals SET consumed_at=? WHERE id=? AND workspace_id=? AND owner_id=? AND executor_id=? " +
     "AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND display_summary=? AND expires_at>? AND decision='approve' " +
     "AND decided_at<=? AND consumed_at IS NULL RETURNING id,task_id,task_revision,instruction_sha,decided_at" +
-    (e.mode === "workitem-pilot" ? ",expires_at" : ""))
+    (e.mode ? ",expires_at" : ""))
     .bind(now,id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,e.summary,now,now)
     .first<{id: string; task_id: string; task_revision: number; instruction_sha: string; decided_at: number; expires_at?: number}>();
 }

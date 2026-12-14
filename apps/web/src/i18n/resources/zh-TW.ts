@@ -12,6 +12,7 @@ export const zhTW = {
     role: "用途",
     executor: "Hermes（JYS）：請求與領取",
     observer: "Codync：僅讀取狀態",
+    nativeOnce: "Hermes：只領取一筆已登記的原生核准回執",
     issue: "簽發憑證",
     issuing: "簽發中…",
     oneTime: "只有此視窗可查看憑證；關閉或到期後不再顯示。請只填入指定安全欄位，不要貼在聊天或 MCP 設定裡。",

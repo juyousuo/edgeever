@@ -2,6 +2,16 @@ import { expect, test, type Page } from "@playwright/test";
 
 const tokenFixture = "SYNTHETIC-LOCAL-TEST-NOT-A-CREDENTIAL";
 test.use({ trace: "off", screenshot: "off", video: "off" });
+test.beforeEach(async ({ page, baseURL }) => {
+  const origin = new URL(baseURL ?? "http://127.0.0.1:5173").origin;
+  // This fixture never calls a real API or leaves the local app origin.
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin) return route.abort();
+    if (url.pathname.startsWith("/api/")) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+});
 
 const openMcp = async (page: Page, role: "owner" | "member", demoMode = false) => {
   // Keep this settings contract independent of public plugin services.
@@ -50,7 +60,7 @@ test("owner issues one scope at a time, then can find the ID but cannot recover 
   await openMcp(page, "owner");
   await expect(page.getByRole("heading", { name: "WorkItem 短效凭证" })).toBeVisible();
   const dialog = page.getByRole("dialog", { name: "签发 WorkItem 凭证" });
-  for (const [i, option] of [/Hermes.*请求与领取/, /Codync.*仅读取状态/].entries()) {
+  for (const [i, option] of [/Hermes.*请求与领取/, /Codync.*仅读取状态/, /Hermes.*已登记的原生核准回执/].entries()) {
     await page.getByRole("button", { name: "新增短效凭证" }).click();
     const issue = dialog.getByRole("button", { name: "签发凭证", exact: true });
     await expect(issue).toBeDisabled();
@@ -66,7 +76,7 @@ test("owner issues one scope at a time, then can find the ID but cannot recover 
     await expect(page.getByText(tokenFixture, { exact: true })).toHaveCount(0);
     await expect(page.getByText(`synthetic-id-${i + 1}`, { exact: true })).toBeVisible();
   }
-  expect(issuedScopes).toEqual([["workitem:pilot"], ["workitem:status"]]);
+  expect(issuedScopes).toEqual([["workitem:pilot"], ["workitem:status"], ["workitem:hermes-native"]]);
   const credentialInStorage = await page.evaluate((marker) =>
     Object.values(localStorage).some((value) => value.includes(marker))
     || Object.values(sessionStorage).some((value) => value.includes(marker)), tokenFixture);

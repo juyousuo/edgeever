@@ -1,7 +1,7 @@
 import type { AppContext, AuditActor, AuthContext } from "./api-context";
 import { AppError } from "./app-error";
 import { forbidden, unauthorized } from "./http-errors";
-import { isDedicatedWorkItemScope, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
+import { isDedicatedWorkItemScope, WORK_ITEM_NATIVE_SCOPE, WORK_ITEM_PILOT_SCOPE, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 export const ALL_TOKEN_SCOPES = [
   "read:notebooks",
@@ -15,7 +15,7 @@ export const ALL_TOKEN_SCOPES = [
   "ai:generate",
 ] as const;
 
-export type TokenScope = (typeof ALL_TOKEN_SCOPES)[number] | typeof WORK_ITEM_STATUS_SCOPE | typeof WORK_ITEM_PILOT_SCOPE;
+export type TokenScope = (typeof ALL_TOKEN_SCOPES)[number] | typeof WORK_ITEM_STATUS_SCOPE | typeof WORK_ITEM_PILOT_SCOPE | typeof WORK_ITEM_NATIVE_SCOPE;
 
 export const getAuditActor = (c: AppContext): AuditActor => {
   const auth = c.get("auth");

@@ -32,3 +32,40 @@ In the authenticated Web settings, open **MCP → WorkItem short-lived credentia
 Configure `scripts/edgeever-work-item-pilot-gate.mjs` with secure `EDGE_EVER_PILOT_*` process settings and a dedicated local SQLite journal. `--tick` checks once, `--watch` has a fifteen-minute limit, and `--status` only reads the local gate. A durable reservation precedes the remote claim. Ambiguous claims require reconciliation rather than replay. The only state change is release of that fixed local workflow gate, not a tool execution or native permission grant. Verify a first non-business fixture before enabling any formal item.
 
 For operator entry on JYS, run the gate directly in a trusted interactive local terminal using `--prompt-once`. Preconfigure only the non-secret binding and journal path for this mode. Check the displayed origin, task ID and version before typing the dedicated executor credential. Entry is hidden, retained only by this process for one check, and never written to a file, the journal, process environment, or logs. Do not pass it as a command, argument, redirected input, or launch this mode inside an agent. Escape, invalid entry, or a one-minute timeout makes no request. This does not set up Codync's separate read-only credential or change native approvals. It is not a boundary against privileged local monitoring.
+
+## Draft: one native Hermes request, shared owner page
+
+Do not enable this alongside a real job until both installed clients pass a
+private synthetic run. This is a separate `hermes-native-once` enrollment, not
+a change to the existing pilot or to Buzz. The owner credential has only
+`workitem:hermes-native`; the Codync credential still has only `workitem:status`.
+Neither the latter, a workflow pilot credential, nor an ordinary API/OAuth
+credential can claim a native receipt. The server refuses an inactive
+enrollment or a deadline more than five minutes away.
+
+The isolated host uses Hermes's documented approval-transport contract.
+`hermes_exact_owner_transport.py` accepts the exact native request identified
+by the host's observer hook, a pre-reviewed action fingerprint, and the
+canonical session. The operator must pin the resulting challenge digest,
+owner, task revision and deadline in the existing enrollment. Only a trusted
+operator may set that enrollment. The `NativeOwnerExchange` in
+`hermes_exact_owner_exchange.py` sends one request to the pinned HTTPS origin,
+offers the same owner URL to both clients, polls read-only, and claims once
+only after a matching decision. It does not install a plugin, grant a native
+gateway ticket or send any command text. Timeouts and uncertain responses
+fail closed without replay or using Buzz for that already offered prompt.
+
+Codync's isolated connector can surface the owner URL when explicitly started
+with `EDGE_EVER_WORK_ITEM_STATUS_APPROVAL_VIEW=hermes-native-once`. This link
+does not confer ownership. Only the owner decides on EdgeEver; Codync never
+posts an approval. The isolated host still needs trusted enrollment readback,
+secure credential entry, and presentation callbacks linked to the two real
+clients. No production profile, bot or service is enrolled by this change.
+
+Acceptance: with one harmless fixture, show the same owner URL in both
+installed apps, approve once as the owner, confirm both see the decision,
+and check one real Hermes continuation marker. Verify deny, expiry, wrong
+prompt, duplicate taps and lost response in isolation. A claimed receipt alone
+is not proof of continued execution. Roll back by stopping the isolated
+transport and removing enrollment after reconciling the pending request and
+revoking any unused credentials. Leave regular Buzz routing unchanged.

@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 const RECEIPT_ID = /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
 const STATES = new Set(["pending", "approved", "denied", "expired", "claimed"]);
+const NATIVE_APPROVAL_VIEW = "hermes-native-once";
 const TOOL_NAME = "get_enrolled_work_item_status";
 const NO_ACCESS = "WorkItem status access is unavailable: it may have expired or been revoked. The saved decision is unknown to this client. No new approval is requested; no action was attempted.";
 
@@ -39,7 +40,8 @@ export function createWorkItemStatusReader(config, fetchStatus = globalThis.fetc
   if (!RECEIPT_ID.test(config.receiptId) || !TASK_ID.test(config.taskId)
     || !Number.isSafeInteger(config.version) || config.version <= 0) throw Error("An exact work item enrollment is required");
   if (typeof config.credential !== "string" || !/^eev_[A-Za-z0-9_-]{12,160}$/.test(config.credential)) throw Error("A dedicated status credential is required");
-  const { receiptId, taskId, version, credential } = config;
+  const { receiptId, taskId, version, credential, approvalView } = config;
+  if (approvalView !== undefined && approvalView !== NATIVE_APPROVAL_VIEW) throw Error("Unsupported approval view");
   const url = new URL("/api/v1/work-item-approvals/" + receiptId + "/status", target.origin);
   return async () => {
     const response = await fetchStatus(url, {
@@ -55,8 +57,13 @@ export function createWorkItemStatusReader(config, fetchStatus = globalThis.fetc
         || (value.decidedAt !== null && (!Number.isSafeInteger(value.decidedAt) || value.decidedAt <= 0))) {
       throw Error("The status does not match the enrolled work item");
     }
+    if (approvalView && value.mode !== approvalView) throw Error("This receipt is not a native approval");
+    // Reconstruct from the trusted enrollment, never an untrusted response URL. Only the owner browser can decide.
+    const approvalUrl = approvalView && value.state === "pending"
+      ? new URL("/api/v1/work-item-approvals/" + receiptId, target.origin).href : undefined;
     // "claimed" is receipt consumption, not proof of native completion.
-    return { id: receiptId, taskId, version, state: value.state, decidedAt: value.decidedAt, statusOnly: true };
+    return { id: receiptId, taskId, version, state: value.state, decidedAt: value.decidedAt, statusOnly: true,
+      ...(approvalUrl ? { ownerApprovalUrl: approvalUrl } : {}) };
   };
 }
 
@@ -124,6 +131,7 @@ async function main() {
       taskId: process.env.EDGE_EVER_WORK_ITEM_STATUS_TASK_ID,
       version: Number(process.env.EDGE_EVER_WORK_ITEM_STATUS_VERSION),
       credential: process.env.EDGE_EVER_WORK_ITEM_STATUS_TOKEN,
+      approvalView: process.env.EDGE_EVER_WORK_ITEM_STATUS_APPROVAL_VIEW,
     });
   } catch {
     process.stderr.write("WorkItem status connector requires a private, fixed enrollment.\n");
