@@ -4,9 +4,9 @@ import type { AppContext, AppEnv } from "./api-context";
 import { isDemoModeEnabled } from "./demo-mode";
 import { badRequest, conflict, forbidden, notFound } from "./http-errors";
 import {
-  bindNativeLane, claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledStatusObserver,
+  bindNativeLane, claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledStatusObserver, managedNativeLane,
   isEnrolledTask, issueApproval, issueNativeLaneApproval, parseEnrollment, parseNativeLane, parseNativeLaneWork,
-  parseWorkItem, readApproval, readNativeLaneApproval, validRequestId,
+  parseWorkItem, readApproval, readNativeLaneApproval, readPendingNativeLaneLink, validRequestId,
   type Enrollment, type NativeLane, type ReceiptRow,
 } from "./work-item-approval";
 import { loadManagedNativeLane, parsePairForm, readNativePair, setNativePair } from "./work-item-native-pairing";
@@ -91,10 +91,15 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     if (!identity) return notFound(c,"Manageable native lane is disabled.");
     if (!isEnrolledBrowserOwner(c.get("auth"),identity,c.req.raw)) return forbidden(c,"Only the signed-in owner can pair this lane.");
     const pair = await readNativePair(c.env.storage.db,identity);
+    const now = new Date();
+    const pending = pair && await readPendingNativeLaneLink(c.env.storage.db,managedNativeLane(identity,pair),now.getTime(),now.toISOString());
+    const link = pending && validRequestId(pending.id)
+      ? '<p><a data-pending-work-item href="'+WORK_ITEM_APPROVAL_PATH+'/'+pending.id+'">開啟這筆待核准工作單</a></p>'
+      : "<p>目前沒有待核准的工作單。</p>";
     const current = pair ? ("<p>目前登錄：Hermes "+htmlEscape(pair.requester_token_id)
       +"；Codync "+htmlEscape(pair.status_token_id)+"。</p>") : "<p>尚未登錄。</p>";
     return c.html(page("<h1>逐筆核准接線</h1><p>只填兩枚專用憑證的公開 ID（tok_ 開頭），不要貼 Token 值。"
-      +"換綁會撤下舊配對的待辦，每筆指令仍需本人核准。</p>"+current
+      +"換綁會撤下舊配對的待辦，每筆指令仍需本人核准。</p>"+link+current
       +'<form method="post" action="'+laneSettings+'"><input type="hidden" name="revision" value="'+htmlEscape(pair?.revision ?? "")
       +'"><label>Hermes（原生核准）憑證 ID <input name="requester" required maxlength="120" autocomplete="off"></label>'
       +'<label>Codync（唯讀）憑證 ID <input name="status" required maxlength="120" autocomplete="off"></label>'

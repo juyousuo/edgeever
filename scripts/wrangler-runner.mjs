@@ -215,6 +215,39 @@ export const deployedWorkerSettings = (json) => {
   };
 };
 
+// Carry forward only the previously active, owner-managed two-variable lane.
+// Never infer permission from an inactive version, fixed pilot, secret, or general binding.
+export function deployedManagedWorkItemLane(json) {
+  const version = parseWranglerObject(json, "the deployed Worker version");
+  const bindings = version.resources?.bindings;
+  if (!Array.isArray(bindings)) throw new Error("Missing active Worker bindings.");
+  const laneName = "EDGE_EVER_WORK_ITEM_NATIVE_LANE";
+  const originName = "EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN";
+  const origins = bindings.filter(b => b?.name === originName);
+  const lanes = bindings.filter(b => b?.name === laneName);
+  if (!lanes.length) return null;
+  if (origins.length !== 1 || lanes.length !== 1 || bindings.some(b => b?.name === "EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT")
+      || [origins[0],lanes[0]].some(b=> b.type !== "plain_text" || typeof b.text !== "string"))
+    throw new Error("Unexpected active owner lane configuration. Review the Worker bindings before deploying.");
+  let url, lane;
+  try { url = new URL(origins[0].text); lane = JSON.parse(lanes[0].text); }
+  catch { throw new Error("Invalid active owner lane configuration."); }
+  const id = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
+  const fields = ["workspaceId","ownerId","laneId"];
+  if (url.protocol !== "https:" || url.origin !== origins[0].text || !lane || typeof lane !== "object"
+      || Object.keys(lane).length !== fields.length
+      || fields.some(k=>typeof lane[k] !== "string" || !id.test(lane[k])) || lane.laneId.length > 64)
+    throw new Error("Only an active owner-managed lane with public scope IDs can carry forward.");
+  return {[originName]:url.origin,[laneName]:JSON.stringify(Object.fromEntries(fields.map(k=>[k,lane[k]])))};
+}
+
+export function inheritManagedWorkItemLane(activeVersions, disable = false) {
+  if (disable) return {};
+  const values = activeVersions.map(v=>JSON.stringify(deployedManagedWorkItemLane(v)));
+  if (new Set(values).size > 1) throw new Error("Active Worker versions disagree on the owner lane; complete the rollout first.");
+  return values.length ? JSON.parse(values[0]) ?? {} : {};
+}
+
 export const resolveDeploymentAuth = ({ deployedSettings, secrets, sessionTtlDays, updateAuthSecret, updateSessionTtl }) => {
   const existing = deployedSettings.length > 0;
   const hasAuthSecret = existing && deployedSettings.every((settings) => settings.authSecretNames.length > 0);

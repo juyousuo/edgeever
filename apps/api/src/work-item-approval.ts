@@ -190,6 +190,19 @@ export async function issueNativeLaneApproval(db: Db, lane: NativeLane, item: Na
       item.taskId,item.taskRevision,item.instructionSha,row.summary,deadline,now,...leaseArgs(lane.nativeLease)).first<ReceiptRow>();
 }
 
+/** Owner's fixed landing page exposes exactly the still-pending, current-pair receipt link. */
+export function readPendingNativeLaneLink(db: Db, lane: NativeLane, now: number, nowIso: string) {
+  if (!lane.nativeLease) return Promise.resolve(null);
+  return db.prepare("SELECT id FROM work_item_approvals " +
+    "WHERE workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=? " +
+    "AND expires_at>? AND decision IS NULL AND consumed_at IS NULL" + leaseSql(lane.nativeLease) +
+    " AND EXISTS (SELECT 1 FROM api_tokens WHERE id=? AND workspace_id=? AND scopes_json=? " +
+    "AND is_revoked=0 AND expires_at>?) LIMIT 1")
+    .bind(lane.workspaceId,lane.ownerId,lane.executorId,lane.requesterTokenId,now,...leaseArgs(lane.nativeLease),
+      lane.requesterTokenId,lane.workspaceId,JSON.stringify([WORK_ITEM_NATIVE_SCOPE]),nowIso)
+    .first<{id:string}>();
+}
+
 export function readNativeLaneApproval(db: Db, lane: NativeLane, id: string) {
   return db.prepare("SELECT " + columns + " FROM work_item_approvals " +
     "WHERE id=? AND workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=?" + leaseSql(lane.nativeLease))
