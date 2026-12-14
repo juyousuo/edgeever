@@ -11,7 +11,7 @@ import { auditStatement } from "./audit";
 import type { AppContext, AppEnv } from "./api-context";
 import { randomToken } from "./auth-crypto";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
-import { apiError, badRequest, notFound } from "./http-errors";
+import { apiError, badRequest, forbidden, notFound } from "./http-errors";
 import { notebookIdsBind, parseNotebookAccessJson, parseNotebookAccessLevel } from "./token-notebook-access";
 import {
   ALL_TOKEN_SCOPES,
@@ -21,9 +21,14 @@ import {
   requireUser,
 } from "./request-auth";
 import type { DatabaseAdapter } from "./storage-contract";
+import { WORK_ITEM_STATUS_MAX_LIFETIME_MS, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 const API_TOKEN_BYTES = 32;
 const API_TOKEN_PREFIX = "eev";
+const isWorkItemStatusOwner = (context: AppContext) => {
+  const auth = context.get("auth");
+  return auth?.kind === "user" && auth.role === "owner" && Boolean(auth.actorId && auth.sessionId) && !auth.mfaRestricted;
+};
 
 export type ApiTokenRow = {
   id: string;
@@ -112,7 +117,7 @@ export const registerApiTokenRoutes = (
     ).bind(getWorkspaceId(context)).all<ApiTokenRow>();
 
     return context.json({
-      apiTokens: rows.results.map(mapApiToken),
+      apiTokens: rows.results.filter((row) => isWorkItemStatusOwner(context) || !parseJsonArray(row.scopes_json).includes(WORK_ITEM_STATUS_SCOPE)).map(mapApiToken),
       availableScopes: ALL_TOKEN_SCOPES,
     });
   });
@@ -127,6 +132,15 @@ export const registerApiTokenRoutes = (
       const input = context.req.valid("json");
       const scopes = normalizeTokenScopes(input.scopes);
       if (!scopes) return badRequest(context, "Token scope is not supported.");
+      const workItemStatusOnly = scopes.includes(WORK_ITEM_STATUS_SCOPE);
+      if (workItemStatusOnly) {
+        if (!isWorkItemStatusOwner(context)) return forbidden(context, "A signed-in owner must issue a WorkItem status credential.");
+        const expiresIn = Date.parse(input.expiresAt ?? "") - Date.now();
+        if (!(expiresIn > 0 && expiresIn <= WORK_ITEM_STATUS_MAX_LIFETIME_MS)
+            || input.notebookAccess === null || (input.notebookAccess?.length ?? 0) !== 0 || input.notebookAccessLevel !== undefined) {
+          return badRequest(context, "A WorkItem status credential must be short-lived (up to one hour) and cannot grant notebook access.");
+        }
+      }
 
       // New tokens default to no access: an omitted whitelist means an empty
       // one (restricted, zero access). An explicit `null` creates an
@@ -155,7 +169,7 @@ export const registerApiTokenRoutes = (
           workspaceId,
           input.name,
           await dependencies.sha256(token),
-          token,
+          workItemStatusOnly ? null : token,
           JSON.stringify(scopes),
           notebookAccessJson,
           input.notebookAccessLevel ?? null,
@@ -192,6 +206,13 @@ export const registerApiTokenRoutes = (
       if (!current) return notFound(context, "API token not found");
 
       const input = context.req.valid("json");
+      if (parseJsonArray(current.scopes_json).includes(WORK_ITEM_STATUS_SCOPE)) {
+        if (!isWorkItemStatusOwner(context)) return notFound(context, "API token not found");
+        return badRequest(context, "WorkItem status credentials are immutable. Revoke and reissue instead.");
+      }
+      if (input.scopes?.includes(WORK_ITEM_STATUS_SCOPE)) {
+        return badRequest(context, "WorkItem status credentials can only be issued as new credentials.");
+      }
       // Only the fields the request explicitly changes are updated, so a
       // metadata-only PATCH can never overwrite a concurrent permission
       // change, and unchanged grants referencing deleted notebooks are not
@@ -301,6 +322,10 @@ export const registerApiTokenRoutes = (
     if (userOnly) return userOnly;
 
     const id = context.req.param("id");
+    const current = await getApiTokenRow(context.env.storage.db, id, getWorkspaceId(context));
+    if (current && parseJsonArray(current.scopes_json).includes(WORK_ITEM_STATUS_SCOPE) && !isWorkItemStatusOwner(context)) {
+      return notFound(context, "API token not found");
+    }
     const actor = getAuditActor(context);
     await context.env.storage.db.batch([
       context.env.storage.db.prepare(

@@ -1,0 +1,14 @@
+// Deliberately not a default API or OAuth grant. An owner must mint it explicitly.
+export const WORK_ITEM_STATUS_SCOPE = "workitem:status";
+export const WORK_ITEM_APPROVAL_PATH = "/api/v1/work-item-approvals";
+export const WORK_ITEM_STATUS_MAX_LIFETIME_MS = 60 * 60_000;
+
+const workItemId = /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export const validWorkItemReceiptId = (id: string) => workItemId.test(id);
+
+export const isWorkItemStatusRequest = (method: string, path: string) =>
+  method === "GET" && path.startsWith(WORK_ITEM_APPROVAL_PATH + "/") && path.endsWith("/status")
+  && validWorkItemReceiptId(path.slice(WORK_ITEM_APPROVAL_PATH.length + 1, -"/status".length));
+
+export const canUseWorkItemStatusToken = (scopes: string[], method: string, path: string) =>
+  scopes.length === 1 && scopes[0] === WORK_ITEM_STATUS_SCOPE && isWorkItemStatusRequest(method, path);

@@ -4,11 +4,12 @@ import type { AppContext, AppEnv } from "./api-context";
 import { isDemoModeEnabled } from "./demo-mode";
 import { badRequest, conflict, forbidden, notFound } from "./http-errors";
 import {
-  claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledTask, issueApproval,
+  claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, isEnrolledStatusObserver, isEnrolledTask, issueApproval,
   parseEnrollment, parseWorkItem, readApproval, validRequestId,
 } from "./work-item-approval";
+import { WORK_ITEM_APPROVAL_PATH } from "./work-item-status-policy";
 
-export const WORK_ITEM_APPROVAL_PATH = "/api/v1/work-item-approvals";
+export { WORK_ITEM_APPROVAL_PATH };
 const htmlEscape = (s: string) => s.replace(/[&<>"']/g, c => (
   { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" } as const
 )[c as "&" | "<" | ">" | '"' | "'"]);
@@ -26,7 +27,7 @@ const formFromSameOrigin = (r: Request) => r.headers.get("origin") === new URL(r
   && ["same-origin",null].includes(r.headers.get("sec-fetch-site"))
   && r.headers.get("content-type")?.split(";")[0]?.trim() === "application/x-www-form-urlencoded";
 
-type Mode = "owner" | "worker";
+type Mode = "owner" | "worker" | "status";
 export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
   const gate = (c: AppContext, mode: Mode) => {
     c.header("Cache-Control", "no-store");
@@ -38,7 +39,8 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
       return { ok:false, response:notFound(c,"Work item approval is disabled.") } as const;
     }
     const a = c.get("auth");
-    const allowed = mode === "owner" ? isEnrolledBrowserOwner(a,e,c.req.raw) : isEnrolledRequester(a,e);
+    const allowed = mode === "owner" ? isEnrolledBrowserOwner(a,e,c.req.raw)
+      : isEnrolledRequester(a,e) || (mode === "status" && isEnrolledStatusObserver(a,e));
     if (!allowed) return { ok:false, response:forbidden(c,"This surface is not authorized for the requested action.") } as const;
     return {ok:true,e} as const;
   };
@@ -97,7 +99,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
   });
 
   app.get(WORK_ITEM_APPROVAL_PATH+"/:id/status", async c => {
-    const g = gate(c,"worker");
+    const g = gate(c,"status");
     if (!g.ok) return g.response;
     const r = await load(c,g.e);
     if (!r) return notFound(c,"Work item approval not found.");

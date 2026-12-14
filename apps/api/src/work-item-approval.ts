@@ -1,4 +1,5 @@
 import type { AuthContext, Bindings } from "./api-context";
+import { validWorkItemReceiptId, WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
 
 type Db = Bindings["storage"]["db"];
 
@@ -7,6 +8,7 @@ type Enrollment = {
   ownerId: string;
   executorId: string;
   requesterTokenId: string;
+  statusTokenId?: string;
   taskId: string;
   taskRevision: number;
   instructionSha: string;
@@ -25,7 +27,7 @@ const sha256 = /^[a-f0-9]{64}$/;
 const cleanDisplay = /^[^\p{C}]+$/u;
 const validSummary = (value: unknown): value is string =>
   typeof value === "string" && value === value.trim() && value.length <= 500 && cleanDisplay.test(value);
-export const validRequestId = (id: string) => /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+export const validRequestId = validWorkItemReceiptId;
 const lifetimeMs = 15 * 60_000;
 
 export function parseWorkItem(value: unknown): WorkItem | null {
@@ -45,15 +47,26 @@ export function parseEnrollment(value: string | undefined): Enrollment | null {
   try {
     const row = JSON.parse(value);
     const names = ["workspaceId", "ownerId", "executorId", "requesterTokenId", "taskId"] as const;
-    if (!row || Object.keys(row).length !== names.length + 3 || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
+    const keys = new Set<string>([...names, "taskRevision", "instructionSha", "summary", "statusTokenId"]);
+    if (!row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).some(k => !keys.has(k))
+      || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
       || !Number.isSafeInteger(row.taskRevision) || row.taskRevision <= 0 || typeof row.instructionSha !== "string" || !sha256.test(row.instructionSha) || !validSummary(row.summary)) return null;
-    return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha, summary: row.summary };
+    if (Object.hasOwn(row, "statusTokenId")
+        && (typeof row.statusTokenId !== "string" || !opaqueId.test(row.statusTokenId) || row.statusTokenId === row.requesterTokenId)) return null;
+    return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha, summary: row.summary,
+      ...(row.statusTokenId ? { statusTokenId: row.statusTokenId } : {}) };
   } catch { return null; }
 }
 
 export const isEnrolledRequester = (a: AuthContext | undefined, e: Enrollment) =>
   a?.kind === "agent" && a.actorType === "agent"
-  && a.workspaceId === e.workspaceId && a.tokenId === e.requesterTokenId;
+  && a.workspaceId === e.workspaceId && a.tokenId === e.requesterTokenId
+  && Array.isArray(a.scopes) && !a.scopes.includes(WORK_ITEM_STATUS_SCOPE);
+
+export const isEnrolledStatusObserver = (a: AuthContext | undefined, e: Enrollment) =>
+  a?.kind === "agent" && a.actorType === "agent" && a.workspaceId === e.workspaceId
+  && Boolean(e.statusTokenId) && a.tokenId === e.statusTokenId
+  && Array.isArray(a.scopes) && a.scopes.length === 1 && a.scopes[0] === WORK_ITEM_STATUS_SCOPE;
 
 export function isEnrolledBrowserOwner(a: AuthContext | undefined, e: Enrollment, request: Request): boolean {
   return a?.kind === "user" && a.actorType === "user" && a.role === "owner"

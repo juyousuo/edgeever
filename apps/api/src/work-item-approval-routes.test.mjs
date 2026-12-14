@@ -8,6 +8,8 @@ import { sha256 } from "./hash-utils";
 import { fetchEdgeEverApp } from "./index";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter";
 import { WORK_ITEM_APPROVAL_PATH as P } from "./work-item-approval-routes";
+import { WORK_ITEM_STATUS_SCOPE } from "./work-item-status-policy";
+import { createWorkItemStatusReader } from "../../../scripts/edgeever-work-item-status-stdio.mjs";
 
 const origin = "https://edgeever.test";
 const ctx = { waitUntil() {}, passThroughOnException() {} };
@@ -116,5 +118,81 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     expect((await call(a.link+"/claim",claimPayload)).status).toBe(409);
     const status=await request(a.link+"/status",{headers:{Authorization:"Bearer fixture-workitem-key"}});
     expect(await status.json()).toMatchObject({state:"denied",statusOnly:true});
+  });
+
+  const tokenPath = "/api/v1/api-tokens";
+  const freshStatusToken = (body={}, owner=cookie) => request(tokenPath, {
+    method:"POST", headers:{Cookie:owner,"Content-Type":"application/json"},
+    body:JSON.stringify({name:"WorkItem viewer fixture",scopes:[WORK_ITEM_STATUS_SCOPE],
+      expiresAt:new Date(Date.now()+600_000).toISOString(),...body}),
+  });
+
+  test("status credentials are owner-only, short-lived, immutable and not part of a default grant", async ()=>{
+    expect((await freshStatusToken({scopes:[WORK_ITEM_STATUS_SCOPE,"read:memos"]})).status).toBe(400);
+    expect((await freshStatusToken({expiresAt:null})).status).toBe(400);
+    expect((await freshStatusToken({expiresAt:new Date(Date.now()+7_200_000).toISOString()})).status).toBe(400);
+    expect((await freshStatusToken({notebookAccess:null})).status).toBe(400);
+    db.query("UPDATE workspace_members SET role='member' WHERE user_id='fixture-other'").run();
+    expect((await freshStatusToken({},otherCookie)).status).toBe(403);
+    const response=await freshStatusToken();
+    expect(response.status).toBe(201);
+    const {apiToken,token}=await response.json();
+    expect(apiToken.scopes).toEqual([WORK_ITEM_STATUS_SCOPE]);
+    expect(JSON.stringify(apiToken)).not.toContain(token);
+    expect(db.query("SELECT token_value FROM api_tokens WHERE id=?").get(apiToken.id).token_value).toBeNull();
+    const listed=await request(tokenPath,{headers:{Cookie:cookie}}).then(r=>r.json());
+    expect(listed.availableScopes).not.toContain(WORK_ITEM_STATUS_SCOPE);
+    expect(JSON.stringify(listed)).not.toContain(token);
+    const discovered=await request("/.well-known/oauth-authorization-server").then(r=>r.json());
+    expect(discovered.scopes_supported).not.toContain(WORK_ITEM_STATUS_SCOPE);
+    const patch=(id,body)=>request(tokenPath+"/"+id,{method:"PATCH",headers:{Cookie:cookie,"Content-Type":"application/json"},body:JSON.stringify(body)});
+    expect((await patch(apiToken.id,{scopes:["read:memos"]})).status).toBe(400);
+    expect((await patch("fixture-worker",{scopes:[WORK_ITEM_STATUS_SCOPE]})).status).toBe(400);
+  });
+
+  test("live Codync reader cannot issue, claim, approve, or open a different receipt", async ()=>{
+    const created = await freshStatusToken();
+    expect(created.status).toBe(201);
+    const {apiToken,token}=await created.json();
+    const a=await create();
+    const viewer = { headers:{Authorization:"Bearer "+token} };
+    expect((await request(a.link+"/status",viewer)).status).toBe(403);
+    env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify({...registration,statusTokenId:apiToken.id})};
+    const read=createWorkItemStatusReader({origin,receiptId:a.id,taskId:task.taskId,version:1,credential:token},
+      (url,init)=>request(url.pathname,init));
+    expect(await read()).toMatchObject({id:a.id,state:"pending",statusOnly:true});
+    expect((await call(P,task,token)).status).toBe(401);
+    expect((await call(a.link+"/claim",task,token)).status).toBe(401);
+    expect((await request(a.link+"/decision",{...viewer,method:"POST"})).status).toBe(401);
+    expect((await request(a.link,viewer)).status).toBe(401);
+    expect((await request("/api/v1/memos",viewer)).status).toBe(401);
+    expect((await request(P+"/wi-00000000-0000-4000-8000-000000000001/status",viewer)).status).toBe(404);
+    const before=await read();
+    expect(before.decidedAt).toBeNull();
+    expect((await choose(a.link)).status).toBe(303);
+    const decision=await read();
+    expect(decision).toMatchObject({id:a.id,state:"approved",statusOnly:true,version:1});
+    expect(decision.decidedAt).toBeGreaterThan(0);
+    expect((await call(a.link+"/claim",task)).status).toBe(200);
+    expect(await read()).toMatchObject({id:a.id,state:"claimed",statusOnly:true});
+    expect(db.query("SELECT last_used_at FROM api_tokens WHERE id=?").get(apiToken.id).last_used_at).toBeNull();
+    expect(db.query("select count(*) AS n from work_item_approvals where consumed_at is not null").get().n).toBe(1);
+    const revoked=await request(tokenPath+"/"+apiToken.id,{method:"DELETE",headers:{Cookie:cookie}});
+    expect(revoked.status).toBe(200);
+    expect((await request(a.link+"/status",viewer)).status).toBe(401);
+  });
+
+  test("an expired observer or a viewer identifier reused as the executor fails closed",async()=>{
+    const a=await create(),created=await freshStatusToken();
+    const {apiToken,token}=await created.json();
+    const viewer = { headers:{Authorization:"Bearer "+token} };
+    const enrollment={...registration,statusTokenId:apiToken.id};
+    env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify(enrollment)};
+    expect((await request(a.link+"/status",viewer)).status).toBe(200);
+    env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify({...enrollment,requesterTokenId:apiToken.id})};
+    expect((await request(a.link+"/status",viewer)).status).toBe(404);
+    env={...env,EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT:JSON.stringify(enrollment)};
+    db.query("UPDATE api_tokens SET expires_at=? WHERE id=?").run(new Date(Date.now()-1000).toISOString(),apiToken.id);
+    expect((await request(a.link+"/status",viewer)).status).toBe(401);
   });
 });

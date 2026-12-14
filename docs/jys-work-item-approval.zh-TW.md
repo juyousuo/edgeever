@@ -13,3 +13,10 @@
 接續模組不註冊主機、不取憑證、不執行工作、不發通知。native_approval_confirmed 代表原生核准已結算，不代表業務工作完成。回執有歧義就查原生事件及持久紀錄，不自動重送。
 
 復原：停用登記、停止提供連結、逐筆核對未確認的回執與原請求。已領取的回執不能改經 Buzz 使用。保留紀錄，確認該筆已不能經 EdgeEver 核准後，才依原有規則回到 Buzz。
+
+## Codync：單筆、唯讀、即時查回執
+
+- 擁有者從已登入的 EdgeEver 安全環境，明確建立只含 `workitem:status` 的新憑證，有效時間不得超過一小時，不授予筆記本權限。舊憑證不能轉成這個類型；專用憑證不接受編輯，需撤銷後重新簽發。原值只在建立時回傳一次。不要向聊天或紀錄貼憑證；一般 MCP／OAuth 權限不包含此範圍。
+- 讓維運者將這支憑證的 ID 登記到同一筆 `EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT.statusTokenId`。ID 必須與 `requesterTokenId` 不同。沒有登記時，普通 OAuth 或其他工作單的憑證都不能替代。
+- `scripts/edgeever-work-item-status-stdio.mjs` 只提供 `get_enrolled_work_item_status`，不收參數。用安全的程序環境設定 `EDGE_EVER_WORK_ITEM_STATUS_ORIGIN`（完整 HTTPS origin）、`..._RECEIPT_ID`、`..._TASK_ID`、`..._VERSION` 與 `..._TOKEN`。它只會 GET 該筆回執的即時狀態，不跟隨轉址、不讀筆記、不領取、不核准、不續跑；Codync 回合中斷後可以重新查。
+- `claimed` 表示回執被領取，並不代表 Hermes 已完成。這條唯讀線路不改 Codync 原生指令批准，也沒有替 Hermes 提供單一會話核准權。正式單筆開關、Buzz 備援與兩端實機驗收條件仍適用。

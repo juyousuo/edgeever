@@ -13,3 +13,10 @@ The installed JYS bootstrap exposes profile/host interactive access with submit/
 The continuation module does not register a host, retrieve credentials, perform work or notify anyone. Its native_approval_confirmed result covers approval settlement, not business completion. Reconcile ambiguous responses against native events and the durable journal, without replay.
 
 Rollback: disable enrollment, stop offering its links and reconcile outstanding receipts against their original prompts. Never use a claimed receipt through Buzz. Preserve audit records and use the original policy only once that prompt can no longer be approved through EdgeEver.
+
+## Codync: one live, read-only receipt
+
+- An authenticated owner can explicitly issue a new credential with only `workitem:status`, no notebook access, and an expiry within one hour. It is immutable and its value is shown only at issuance. It is not part of a general API or OAuth grant.
+- The operator binds its ID as the optional `statusTokenId` on the existing enrollment. It must differ from `requesterTokenId`. The status credential cannot issue, claim, or decide a request, or read another receipt, notebook, or generic MCP route.
+- Configure `scripts/edgeever-work-item-status-stdio.mjs` with the trusted origin, receipt ID, task ID, version and dedicated credential via secure process configuration. Its single no-argument tool reads the enrolled status live on every call, with no redirect or action endpoint. An interrupted reader can call it again.
+- `claimed` means EdgeEver receipt consumption, not Hermes execution. This reader does not supply native Hermes approval authority or change Codync's native permission workflow. Keep formal enrollment disabled until the approved first-item acceptance succeeds.
