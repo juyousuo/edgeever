@@ -8,6 +8,8 @@ This page is not a way to approve arbitrary Hermes commands. It is disabled exce
 4. Before enabling business work, both installed clients must show one non-business fixture; the owner decides and the original JYS task writes one harmless marker. Test denial, stale generation, lost reply and wrong prompt. A browser receipt or successful mock alone is not acceptance.
 5. Buzz retains the existing fallback for unenrolled jobs. An outcome mirror must never emit a Buzz approval command. Do not run two authorization paths for the same enrolled prompt or change Buzz core, global Hermes transport, or upstream synchronization.
 
+The installed JYS bootstrap exposes profile/host interactive access with submit/control capabilities, not a single-session read-and-approve connection. The adapter refuses those tickets. An operator-authenticated scoped connection is an explicit prerequisite and is not provisioned by this change.
+
 The continuation module does not register a host, retrieve credentials, perform work or notify anyone. Its native_approval_confirmed result covers approval settlement, not business completion. Reconcile ambiguous responses against native events and the durable journal, without replay.
 
 Rollback: disable enrollment, stop offering its links and reconcile outstanding receipts against their original prompts. Never use a claimed receipt through Buzz. Preserve audit records and use the original policy only once that prompt can no longer be approved through EdgeEver.
