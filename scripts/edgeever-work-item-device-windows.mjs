@@ -32,7 +32,7 @@ function protect(op, role, bytes) {
   const encoded=Buffer.from(bytes.toString("base64"),"ascii");
   try {
     const command="$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; " +
-      "$a=[Convert]::FromBase64String([Console]::ReadToEnd()); " +
+      "$a=[Convert]::FromBase64String([Console]::In.ReadToEnd()); " +
       "$e=[Text.Encoding]::UTF8.GetBytes('"+entropyPrefix+role+"'); " +
       "try {$b=[Security.Cryptography.ProtectedData]::"+op+"($a,$e,[Security.Cryptography.DataProtectionScope]::CurrentUser); " +
       "[Console]::Write([Convert]::ToBase64String($b))} finally { [Array]::Clear($a,0,$a.Length); " +
