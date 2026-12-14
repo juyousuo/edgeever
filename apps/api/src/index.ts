@@ -1,3 +1,4 @@
+import { registerWorkItemApprovalRoutes } from "./work-item-approval-routes";
 import { backfillMemoTitleFeed } from "./memo-title-backfill";
 import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
 import { compactSharedMemo, readActiveTableStorage, readSharedMemoMarkdown } from "./table-memo-storage";
@@ -427,6 +428,7 @@ registerSyncRoutes(app, {
   mapMemoDetail: (...args) => mapMemoDetail(...args),
 });
 registerSharedTableRoutes(app);
+registerWorkItemApprovalRoutes(app);
 registerImportRoutes(app);
 registerTagRoutes(app);
 registerPosterRenderRoutes(app);
