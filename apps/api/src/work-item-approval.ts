@@ -1,0 +1,102 @@
+import type { AuthContext, Bindings } from "./api-context";
+
+type Db = Bindings["storage"]["db"];
+
+type Enrollment = {
+  workspaceId: string;
+  ownerId: string;
+  executorId: string;
+  requesterTokenId: string;
+  taskId: string;
+  taskRevision: number;
+  instructionSha: string;
+};
+type WorkItem = { taskId: string; taskRevision: number; instructionSha: string; summary: string };
+export type Decision = "approve" | "deny";
+type ReceiptRow = {
+  id: string; task_id: string; task_revision: number; instruction_sha: string;
+  display_summary: string; expires_at: number;
+  decision: Decision | null; decided_at: number | null; consumed_at: number | null;
+};
+
+const opaqueId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,119}$/;
+const sha256 = /^[a-f0-9]{64}$/;
+const cleanDisplay = /^[^\p{C}]+$/u;
+export const validRequestId = (id: string) => /^wi-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+const lifetimeMs = 15 * 60_000;
+
+export function parseWorkItem(value: unknown): WorkItem | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const { taskId, taskRevision, instructionSha, summary } = row;
+  if (Object.keys(row).some(k => !["taskId","taskRevision","instructionSha","summary"].includes(k))
+    || typeof taskId !== "string" || !opaqueId.test(taskId)
+    || typeof taskRevision !== "number" || !Number.isSafeInteger(taskRevision) || taskRevision <= 0
+    || typeof instructionSha !== "string" || !sha256.test(instructionSha)
+    || typeof summary !== "string" || summary !== summary.trim() || summary.length > 500 || !cleanDisplay.test(summary)) return null;
+  return { taskId, taskRevision, instructionSha, summary };
+}
+
+/** Registration is managed by the service operator, not by request payloads or shared Wiki content. */
+export function parseEnrollment(value: string | undefined): Enrollment | null {
+  if (!value || value.length > 800) return null;
+  try {
+    const row = JSON.parse(value);
+    const names = ["workspaceId", "ownerId", "executorId", "requesterTokenId", "taskId"] as const;
+    if (!row || Object.keys(row).length !== names.length + 2 || names.some(k => typeof row[k] !== "string" || !opaqueId.test(row[k]))
+      || !Number.isSafeInteger(row.taskRevision) || row.taskRevision <= 0 || typeof row.instructionSha !== "string" || !sha256.test(row.instructionSha)) return null;
+    return { workspaceId: row.workspaceId, ownerId: row.ownerId, executorId: row.executorId, requesterTokenId: row.requesterTokenId, taskId: row.taskId, taskRevision: row.taskRevision, instructionSha: row.instructionSha };
+  } catch { return null; }
+}
+
+export const isEnrolledRequester = (a: AuthContext | undefined, e: Enrollment) =>
+  a?.kind === "agent" && a.actorType === "agent"
+  && a.workspaceId === e.workspaceId && a.tokenId === e.requesterTokenId;
+
+export function isEnrolledBrowserOwner(a: AuthContext | undefined, e: Enrollment, request: Request): boolean {
+  return a?.kind === "user" && a.actorType === "user" && a.role === "owner"
+    && a.workspaceId === e.workspaceId && a.actorId === e.ownerId && !!a.sessionId && !a.mfaRestricted
+    && !request.headers.has("authorization")
+    && (request.headers.get("cookie")?.split(";").filter(part => /^edgeever_session=[^\s=][^;]*$/.test(part.trim())).length === 1);
+}
+
+const columns = "id,task_id,task_revision,instruction_sha,display_summary,expires_at,decision,decided_at,consumed_at";
+
+export const isEnrolledTask = (t: Pick<WorkItem,"taskId" | "taskRevision" | "instructionSha">, e: Enrollment) =>
+  t.taskId === e.taskId && t.taskRevision === e.taskRevision && t.instructionSha === e.instructionSha;
+
+export async function issueApproval(db: Db, e: Enrollment, t: WorkItem, now: number) {
+  if (!isEnrolledTask(t,e)) return null;
+  const id = "wi-" + crypto.randomUUID();
+  await db.prepare("INSERT INTO work_item_approvals " +
+    "(id, workspace_id, owner_id, executor_id, requester_token_id, task_id, task_revision, instruction_sha, display_summary, created_at, expires_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (workspace_id,task_id,task_revision) DO NOTHING")
+    .bind(id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,t.summary,now,now+lifetimeMs).run();
+  const row = await db.prepare("SELECT " + columns + " FROM work_item_approvals " +
+    "WHERE workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND display_summary=?")
+    .bind(e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,t.summary).first<ReceiptRow>();
+  // Same idempotent request may be reopened or inspected; its lifetime is never extended.
+  return row;
+}
+
+export function readApproval(db: Db, e: Enrollment, id: string) {
+  return db.prepare("SELECT " + columns + " FROM work_item_approvals WHERE id=? AND workspace_id=? AND owner_id=? AND executor_id=? AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=?")
+    .bind(id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,e.taskId,e.taskRevision,e.instructionSha).first<ReceiptRow>();
+}
+
+export function decideApproval(db: Db, e: Enrollment, id: string, revision: number, digest: string, decision: Decision, now: number) {
+  if (revision !== e.taskRevision || digest !== e.instructionSha) return Promise.resolve(null);
+  return db.prepare("UPDATE work_item_approvals SET decision=?, decided_at=? WHERE id=? AND workspace_id=? AND owner_id=? " +
+    "AND executor_id=? AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND created_at<=? AND expires_at>? AND decision IS NULL RETURNING id")
+    .bind(decision,now,id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,e.taskId,revision,digest,now,now).first<{id: string}>();
+}
+
+/** Claim a receipt only. The caller must separately CAS its WorkItem revision; never retries business work after ambiguity. */
+export function claimApproval(db: Db, e: Enrollment, id: string, t: Omit<WorkItem,"summary">, now: number) {
+  if (!isEnrolledTask(t,e)) return Promise.resolve(null);
+  return db.prepare("UPDATE work_item_approvals SET consumed_at=? WHERE id=? AND workspace_id=? AND owner_id=? AND executor_id=? " +
+    "AND requester_token_id=? AND task_id=? AND task_revision=? AND instruction_sha=? AND expires_at>? AND decision='approve' " +
+    "AND decided_at<=? AND consumed_at IS NULL RETURNING id,task_id,task_revision,instruction_sha,decided_at")
+    .bind(now,id,e.workspaceId,e.ownerId,e.executorId,e.requesterTokenId,t.taskId,t.taskRevision,t.instructionSha,now,now)
+    .first<{id: string; task_id: string; task_revision: number; instruction_sha: string; decided_at: number}>();
+}

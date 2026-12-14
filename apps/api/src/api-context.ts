@@ -42,6 +42,9 @@ export type Bindings = {
   EDGE_EVER_DEMO_RESET_CRON?: string;
   EDGE_EVER_LOCAL_DEMO_SEED?: string;
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
+  /** Required exact HTTPS origin and narrow enrollment; default is no WorkItem approval routes. */
+  EDGE_EVER_WORK_ITEM_APPROVAL_ORIGIN?: string;
+  EDGE_EVER_WORK_ITEM_APPROVAL_ENROLLMENT?: string;
   /** HTTPS URL of the signed community registry. Unset disables the catalog. */
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
   /** Extra exact redirect URIs (comma-separated) that OAuth clients may register for MCP. */
