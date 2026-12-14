@@ -13,8 +13,10 @@ const origin = "https://edgeever.example.org";
 const ctx = { waitUntil: () => {}, passThroughOnException: () => {} };
 let db, env, ownerCookie, ownerSessionBearer;
 const count = () => db.query("SELECT count(*) AS total FROM approval_canaries").get().total;
-const request = (path, { method = "GET", headers = {}, body, base = origin, config = env } = {}) =>
-  fetchEdgeEverApp(new Request(base + path, { method, headers, body }), config, ctx);
+const request = (path, { method = "GET", headers = {}, body, base = origin, config = env } = {}) => {
+  const init = method === "GET" ? { headers } : { method, headers, body };
+  return fetchEdgeEverApp(new Request(base + path, init), config, ctx);
+};
 const form = ({ cookie = ownerCookie, requestOrigin = origin, site = "same-origin", extra = {} } = {}) => ({
   ...(cookie ? { Cookie: cookie } : {}),
   ...(requestOrigin ? { Origin: requestOrigin } : {}),
@@ -105,6 +107,14 @@ describe("approval canary, full auth middleware + isolated SQLite", () => {
     expect(count()).toBe(1);
   });
 
+  test("concurrent creation and retries return the same unexpired test, even after decision", async () => {
+    const paths = await Promise.all([create(), create(), create()]);
+    expect(new Set(paths).size).toBe(1);
+    expect((await choose(paths[0], "approve")).status).toBe(303);
+    expect(await create()).toBe(paths[0]);
+    expect(count()).toBe(1);
+  });
+
   test("another signed-in account cannot read or change the owner's request", async () => {
     const path = await create();
     const other = await login("fixture_other", "fixture-other-password");
@@ -188,5 +198,8 @@ describe("approval canary, full auth middleware + isolated SQLite", () => {
     expect((await choose(path, "approve")).status).toBe(409);
     expect((await choose(CANARY_PATH + "/REAL-TASK-01", "approve")).status).toBe(404);
     expect(db.query("SELECT decision FROM approval_canaries").get().decision).toBeNull();
+    const next = await create();
+    expect(next).not.toBe(path);
+    expect(count()).toBe(2);
   });
 });

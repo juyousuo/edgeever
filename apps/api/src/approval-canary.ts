@@ -75,13 +75,20 @@ export function parseCanaryChoice(body: string): { version: number; decision: De
     ? { version, decision } : null;
 }
 
-export async function createCanary(db: Db, owner: CanaryOwner, now: number): Promise<string> {
+export async function createCanary(db: Db, owner: CanaryOwner, now: number): Promise<string | null> {
   const id = `test-${crypto.randomUUID()}`;
-  await db.prepare(`INSERT INTO approval_canaries
+  // One unexpired canary per owner/workspace. The check and insert share a D1 statement.
+  const created = await db.prepare(`INSERT INTO approval_canaries
     (id, workspace_id, owner_id, request_version, subject, action_summary, created_at, expires_at)
-    VALUES (?, ?, ?, 1, ?, ?, ?, ?)`)
-    .bind(id, owner.workspaceId, owner.id, fixtureSubject, fixedTestAction, now, now + 30 * 60_000).run();
-  return id;
+    SELECT ?, ?, ?, 1, ?, ?, ?, ? WHERE NOT EXISTS (
+      SELECT 1 FROM approval_canaries WHERE workspace_id = ? AND owner_id = ? AND expires_at > ?
+    ) RETURNING id`)
+    .bind(id, owner.workspaceId, owner.id, fixtureSubject, fixedTestAction, now, now + 30 * 60_000,
+      owner.workspaceId, owner.id, now).first<{ id: string }>();
+  if (created) return created.id;
+  return (await db.prepare(`SELECT id FROM approval_canaries
+    WHERE workspace_id = ? AND owner_id = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1`)
+    .bind(owner.workspaceId, owner.id, now).first<{ id: string }>())?.id ?? null;
 }
 
 export function readCanary(db: Db, owner: CanaryOwner, id: string): Promise<Canary | null> {

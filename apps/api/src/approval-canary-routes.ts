@@ -41,8 +41,8 @@ export function registerApprovalCanaryRoutes(app: Hono<AppEnv>) {
   app.get(CANARY_PATH, (c) => {
     const gate = access(c);
     if (!gate.ok) return gate.failure;
-    return c.html(page(`<h1>建立一張私人測試單</h1><p>這只驗證本人登入與核准紀錄。測試單不會喚醒 Agent、改任務或改動 Buzz。</p>
-<form method="post" action="${CANARY_PATH}"><button class="primary" type="submit">建立測試單</button></form>`));
+    return c.html(page(`<h1>開啟私人測試單</h1><p>這只驗證本人登入與核准紀錄。測試單不會喚醒 Agent、改任務或改動 Buzz。</p>
+<form method="post" action="${CANARY_PATH}"><button class="primary" type="submit">建立或開啟本輪測試單</button></form>`));
   });
 
   app.post(CANARY_PATH, async (c) => {
@@ -50,6 +50,7 @@ export function registerApprovalCanaryRoutes(app: Hono<AppEnv>) {
     if (!gate.ok) return gate.failure;
     if (!isSameOriginForm(c.req.raw)) return forbidden(c, "Only a same-origin browser form can create a test.");
     const id = await createCanary(c.env.storage.db, gate.owner, Date.now());
+    if (!id) return conflict(c, "canary_unavailable", "No test request could be created or read.");
     return c.redirect(`${CANARY_PATH}/${id}`, 303);
   });
 

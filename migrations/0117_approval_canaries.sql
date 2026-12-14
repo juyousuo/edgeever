@@ -20,3 +20,6 @@ CREATE TABLE IF NOT EXISTS approval_canaries (
     )
   )
 );
+
+CREATE INDEX IF NOT EXISTS idx_approval_canaries_owner_expiry
+  ON approval_canaries (workspace_id, owner_id, expires_at);
