@@ -110,11 +110,7 @@ export function registerWorkItemApprovalRoutes(app: Hono<AppEnv>) {
     const r = await load(c,g.e);
     if (!r) return notFound(c,"Work item approval not found.");
     if (c.req.header("content-type")?.split(";")[0]?.trim() !== "application/json") return badRequest(c,"JSON required.");
-    const v = await c.req.json().catch(() => null);
-    if (!v || typeof v !== "object" || Array.isArray(v) || Object.keys(v).some(k => !["taskId","taskRevision","instructionSha"].includes(k))) {
-      return badRequest(c,"An exact work item, revision and instruction digest are required.");
-    }
-    const t = parseWorkItem({...v,summary:r.display_summary});
+    const t = parseWorkItem(await c.req.json().catch(() => null));
     if (!t) return badRequest(c,"An exact work item, revision and instruction digest are required.");
     const out = await claimApproval(c.env.storage.db,g.e,r.id,t,Date.now());
     return out

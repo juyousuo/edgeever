@@ -5,10 +5,10 @@ import {
   claimApproval, decideApproval, isEnrolledBrowserOwner, isEnrolledRequester, issueApproval,
   parseEnrollment, parseWorkItem, readApproval, validRequestId,
 } from "./work-item-approval";
-const enrolled = { workspaceId: "team", ownerId: "owner", executorId: "work-item-runner", requesterTokenId: "agent-approval", taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64) };
+const enrolled = { workspaceId: "team", ownerId: "owner", executorId: "work-item-runner", requesterTokenId: "agent-approval", taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64), summary: "Verify the already scoped work item output." };
 const agent = { kind: "agent", actorType: "agent", workspaceId: "team", tokenId: "agent-approval" };
 const owner = { kind: "user", actorType: "user", workspaceId: "team", actorId: "owner", role: "owner", sessionId: "real-session" };
-const t = { taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64), summary: "Verify the already scoped work item output." };
+const t = { taskId: "WI-100", taskRevision: 2, instructionSha: "a".repeat(64) };
 const now = 1797228000000;
 const browser = (headers = { Cookie: "edgeever_session=fixture" }) => new Request("https://example.test", { headers });
 let sqlite, db;
@@ -30,6 +30,9 @@ describe("single-use WorkItem authorization receipt", () => {
     expect(parseEnrollment(JSON.stringify(enrolled))).toEqual(enrolled);
     expect(parseEnrollment(JSON.stringify({...enrolled, mode:"global"}))).toBeNull();
     expect(parseEnrollment(JSON.stringify({...enrolled, ownerId:"*"}))).toBeNull();
+    for (const summary of [undefined,""," bad ","x".repeat(501),"bad\u202e"]) {
+      expect(parseEnrollment(JSON.stringify({...enrolled,summary}))).toBeNull();
+    }
     expect(parseEnrollment(undefined)).toBeNull();
   });
   test("only the enrolled worker can register or claim", () => {
@@ -58,7 +61,7 @@ describe("single-use WorkItem authorization receipt", () => {
     expect(validRequestId(a.id)).toBe(true);
     expect(a.id).toBe(b.id);
     expect((await issueApproval(db,enrolled,t,now+20)).expires_at).toBe(a.expires_at);
-    expect(await issueApproval(db,enrolled,{...t,summary:"Changed operation"},now+20)).toBeNull();
+    expect(await issueApproval(db,{...enrolled,summary:"Changed operation"},t,now+20)).toBeNull();
     expect(await issueApproval(db,enrolled,{...t,instructionSha:"b".repeat(64)},now+20)).toBeNull();
   });
   test("read/decide cannot cross workspace, owner, token or executor", async () => {
@@ -68,6 +71,14 @@ describe("single-use WorkItem authorization receipt", () => {
       expect(await apply(x.id,"approve",2,t.instructionSha,now+1,e)).toBeNull();
     }
     expect((await readApproval(db,enrolled,x.id)).decision).toBeNull();
+  });
+  test("a changed operator summary invalidates an old displayed request", async () => {
+    const x = await make();
+    const changed = {...enrolled,summary:"Another scope"};
+    expect(await readApproval(db,changed,x.id)).toBeNull();
+    expect(await apply(x.id,"approve",2,t.instructionSha,now+1,changed)).toBeNull();
+    expect(await apply(x.id)).toEqual({id:x.id});
+    expect(await take(x.id,t,now+2,changed)).toBeNull();
   });
   test("wrong revision/digest and expired or premature decisions do not settle", async () => {
     const x = await make();

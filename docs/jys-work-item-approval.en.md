@@ -1,0 +1,13 @@
+# JYS WorkItem shared approval: gated rollout
+
+This page is not a way to approve arbitrary Hermes commands. It is disabled except for one operator-enrolled WorkItem and the independently authenticated owner. Unenrolled jobs retain their existing approval path.
+
+1. Bind the WorkItem ID and revision, JYS profile, session ID, prompt ID and execution generation from the trusted workflow. Include the operator-reviewed display summary in that binding. Both clients display the same URL. Do not include credentials or raw instructions in the page or logs.
+2. The owner decides once. The enrolled worker claims the receipt. Use a durable atomic reservation keyed by workspace, WorkItem and revision, shared across clients and restarts. An in-memory reservation is for tests only.
+3. Enroll only a local JYS adapter authorized for that exact native prompt. Hermes JYS a428f5344f7 ACP sends approval.respond with session, prompt and generation. Never use legacy FIFO, generic API keys, chat text, session/all/always options, or automatic approval. An API-owned run is not proof of control over a Desktop/ACP run.
+4. Before enabling business work, both installed clients must show one non-business fixture; the owner decides and the original JYS task writes one harmless marker. Test denial, stale generation, lost reply and wrong prompt. A browser receipt or successful mock alone is not acceptance.
+5. Buzz retains the existing fallback for unenrolled jobs. An outcome mirror must never emit a Buzz approval command. Do not run two authorization paths for the same enrolled prompt or change Buzz core, global Hermes transport, or upstream synchronization.
+
+The continuation module does not register a host, retrieve credentials, perform work or notify anyone. Its native_approval_confirmed result covers approval settlement, not business completion. Reconcile ambiguous responses against native events and the durable journal, without replay.
+
+Rollback: disable enrollment, stop offering its links and reconcile outstanding receipts against their original prompts. Never use a claimed receipt through Buzz. Preserve audit records and use the original policy only once that prompt can no longer be approved through EdgeEver.

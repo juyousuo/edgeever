@@ -11,8 +11,8 @@ import { WORK_ITEM_APPROVAL_PATH as P } from "./work-item-approval-routes";
 
 const origin = "https://edgeever.test";
 const ctx = { waitUntil() {}, passThroughOnException() {} };
-const registration = { workspaceId: "ws_default", ownerId: "fixture-owner", executorId: "fixture-executor", requesterTokenId: "fixture-worker", taskId: "FIXTURE-ONLY-001", taskRevision: 1, instructionSha: "c".repeat(64) };
-const task = { taskId:registration.taskId, taskRevision:1, instructionSha:"c".repeat(64), summary:"Synthetic harmless workflow: <script> never runs, append one marker in the test harness." };
+const registration = { workspaceId: "ws_default", ownerId: "fixture-owner", executorId: "fixture-executor", requesterTokenId: "fixture-worker", taskId: "FIXTURE-ONLY-001", taskRevision: 1, instructionSha: "c".repeat(64), summary:"Synthetic harmless workflow: <script> never runs, append one marker in the test harness." };
+const task = { taskId:registration.taskId, taskRevision:1, instructionSha:"c".repeat(64) };
 let db, env, cookie, otherCookie;
 const request = (path, opts = {}, config = env, base = origin) =>
   fetchEdgeEverApp(new Request(base+path, opts), config, ctx);
@@ -69,6 +69,7 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     expect((await call(P,{...task,taskRevision:2})).status).toBe(403);
     expect((await call(P,{...task,instructionSha:"0".repeat(64)})).status).toBe(403);
     expect((await call(P,{...task,ownerId:"fixture-other"})).status).toBe(400);
+    expect((await call(P,{...task,summary:"Hide what the owner is approving"})).status).toBe(400);
     expect((await request(P,{method:"POST",headers:{Cookie:cookie,"Content-Type":"application/json"},body:JSON.stringify(task)})).status).toBe(403);
     expect(db.query("select count(*) AS n from work_item_approvals").get().n).toBe(0);
   });
