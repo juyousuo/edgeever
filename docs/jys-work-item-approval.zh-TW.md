@@ -25,6 +25,8 @@
 
 ## WorkItem 工作流程試點
 
+以擁有者登入網頁後，開啟 **設定 → MCP → WorkItem 短效憑證**。填寫可辨識的標籤，分別為兩種用途各簽發一次。每枚有效 30 分鐘，憑證值只在當次視窗可見；清單只顯示 ID 與到期時間，不可找回憑證值。發證結果不明時先查清單，撤銷未使用的憑證再重辦。綁定只填 ID，不能填憑證值；憑證值只由本人填入核准的本機安全輸入或已隔離的客戶端憑證庫。簽發不會啟用試點、修改綁定或核准原生操作。
+
 - 這是工作流程放行，不是原生指令核准。登記採 `mode: "workitem-pilot"`，僅含一張單、版本與摘要碼。擁有者分別建立無筆記本權限、最多一小時的 `workitem:pilot`、`workitem:status` 專用憑證，登記不同的 `requesterTokenId`、`statusTokenId`。一般、舊的或 Codync 唯讀憑證不得領取試點；原生 App 指令與 Buzz 備援維持各自的流程。
 - 維運端把 `EDGE_EVER_PILOT_ORIGIN`、`..._RECEIPT_ID`、`..._TASK_ID`、`..._VERSION`、`..._INSTRUCTION_SHA`、`..._JOURNAL`（該筆專用本機 SQLite）及 `..._TOKEN` 放入受保護的程序環境，不傳到對話或日誌。使用支援 `node:sqlite` 的 Node.js 或 Bun 執行 `scripts/edgeever-work-item-pilot-gate.mjs --tick`。也可用 `--watch` 最長十五分鐘，或用不需憑證的 `--status` 唯讀本機狀態。
 - 領取前先以 SQLite 保留該筆，兩個程序競爭只會有一個領取者。只有匹配且未過期的本人回執能將本機關卡改成 `released`。中斷、遺失回覆或不一致時顯示 `needs-reconciliation`，不自動重送。關卡只記狀態，不執行指令、不新增任務、不改 App 權限；Codync 可再查但不能領取。正式試點前應先用一張無業務假單實機驗收並核對回退流程。

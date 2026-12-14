@@ -137,6 +137,7 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     expect((await freshStatusToken({},otherCookie)).status).toBe(403);
     const response=await freshStatusToken();
     expect(response.status).toBe(201);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
     const {apiToken,token}=await response.json();
     expect(apiToken.scopes).toEqual([WORK_ITEM_STATUS_SCOPE]);
     expect(JSON.stringify(apiToken)).not.toContain(token);
@@ -149,6 +150,20 @@ describe("WorkItem owner approval: real auth middleware and local SQLite",()=>{
     const patch=(id,body)=>request(tokenPath+"/"+id,{method:"PATCH",headers:{Cookie:cookie,"Content-Type":"application/json"},body:JSON.stringify(body)});
     expect((await patch(apiToken.id,{scopes:["read:memos"]})).status).toBe(400);
     expect((await patch("fixture-worker",{scopes:[WORK_ITEM_STATUS_SCOPE]})).status).toBe(400);
+  });
+
+  test("owner can issue a separate pilot credential that cannot be recovered or used without enrollment", async () => {
+    const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+    const response = await freshStatusToken({name:"isolated pilot",scopes:["workitem:pilot"],expiresAt,notebookAccess:[]});
+    expect(response.status).toBe(201);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const {apiToken,token}=await response.json();
+    expect(apiToken).toMatchObject({scopes:["workitem:pilot"],expiresAt,notebookAccess:[],token:null});
+    const listed = await request(tokenPath,{headers:{Cookie:cookie}}).then(r=>r.json());
+    expect(listed.availableScopes).not.toContain("workitem:pilot");
+    expect(JSON.stringify(listed)).not.toContain(token);
+    expect((await call(P,task,token)).status).toBe(403);
+    expect((await request("/api/v1/memos",{headers:{Authorization:"Bearer "+token}})).status).toBe(401);
   });
 
   test("live Codync reader cannot issue, claim, approve, or open a different receipt", async ()=>{

@@ -15,6 +15,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from 
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { getWorkItemCredentialRole, WorkItemCredentialPanel } from "./WorkItemCredentialPanel";
 import { cn, formatDateTime } from "@/lib/utils";
 import { AppConfirmDialog } from "@/components/dialogs/ConfirmDialogs";
 import {
@@ -626,7 +627,7 @@ const TokenEditDialog = ({ token, availableScopes, notebooks, isSaving, onCancel
   );
 };
 
-export const McpConfigCard = () => {
+export const McpConfigCard = ({ showWorkItemCredentials }: { showWorkItemCredentials: boolean }) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [name, setName] = useState(() => createDefaultTokenName());
@@ -650,7 +651,7 @@ export const McpConfigCard = () => {
   const notebooksById = useMemo(() => new Map(notebooks.map((notebook) => [notebook.id, notebook])), [notebooks]);
 
   const availableScopes = tokensQuery.data?.availableScopes ?? ALL_TOKEN_SCOPES;
-  const tokens = tokensQuery.data?.apiTokens ?? [];
+  const tokens = (tokensQuery.data?.apiTokens ?? []).filter((token) => !getWorkItemCredentialRole(token.scopes));
 
   const createMutation = useMutation({
     mutationFn: api.createApiToken,
@@ -719,6 +720,14 @@ export const McpConfigCard = () => {
           </div>
         </CardHeader>
         <CardContent className="grid gap-5 p-4 pt-0 sm:px-5 sm:pb-5">
+          {showWorkItemCredentials && (
+            <WorkItemCredentialPanel
+              tokens={(tokensQuery.data?.apiTokens ?? []).filter((token) => getWorkItemCredentialRole(token.scopes))}
+              canIssue={tokensQuery.isSuccess && !tokensQuery.isError}
+              onRefresh={() => { void queryClient.invalidateQueries({ queryKey: ["api-tokens"] }); }}
+              onRevoke={setTokenDeleteConfirmation}
+            />
+          )}
           <div className="rounded-lg border border-slate-200/70 bg-slate-50/50 p-3 sm:p-3.5">
             <form className="flex flex-col gap-2.5 sm:flex-row sm:items-center" onSubmit={handleSubmit}>
               <Input
@@ -778,9 +787,9 @@ export const McpConfigCard = () => {
 
       {tokenDeleteConfirmation && (
         <AppConfirmDialog
-          title={t("mcp.deleteConfirmTitle", { name: tokenDeleteConfirmation.name })}
-          description={t("mcp.deleteConfirmDescription")}
-          confirmLabel={t("mcp.deleteConfirmLabel")}
+          title={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revokeTitle" : "mcp.deleteConfirmTitle", { name: tokenDeleteConfirmation.name })}
+          description={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revokeDescription" : "mcp.deleteConfirmDescription")}
+          confirmLabel={t(getWorkItemCredentialRole(tokenDeleteConfirmation.scopes) ? "mcp.workItem.revoke" : "mcp.deleteConfirmLabel")}
           isWorking={deleteTokenMutation.isPending}
           tone="danger"
           onCancel={() => setTokenDeleteConfirmation(null)}

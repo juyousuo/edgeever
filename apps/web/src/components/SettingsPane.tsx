@@ -343,7 +343,7 @@ export const SettingsPane = ({
       case "mcp":
         return (
           <SettingsGroup>
-            <McpConfigCard />
+            <McpConfigCard showWorkItemCredentials={isOwner && !demoMode} />
           </SettingsGroup>
         );
       case "connectors":
