@@ -146,6 +146,35 @@ describe("MCP OAuth client registration", () => {
     expect(bad.response.status).toBe(400);
     expect(bad.body.error).toBe("invalid_redirect_uri");
   });
+
+  for (const existingCount of [500, 999]) {
+    test(`registers one client with ${existingCount} existing clients`, async () => {
+      const { sqlite, request } = createApp();
+      const createdAt = "2026-12-01T00:00:00.000Z";
+      const seed = sqlite.prepare(
+        "INSERT INTO oauth_clients (id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)",
+      );
+      sqlite.transaction(() => {
+        for (let i = 0; i < existingCount; i += 1) {
+          seed.run(`fixture-client-${i}`, "Existing fixture", JSON.stringify([CLAUDE_CALLBACK]), createdAt);
+        }
+      })();
+
+      const accepted = await register(request);
+      expect(accepted.response.status).toBe(201);
+      expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients").get().total).toBe(existingCount + 1);
+      expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients WHERE client_name = 'Existing fixture'").get().total)
+        .toBe(existingCount);
+
+      if (existingCount === 999) {
+        const refused = await register(request);
+        expect(refused.response.status).toBe(429);
+        expect(refused.body.error_description).toBe("Too many registered clients.");
+        expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients").get().total).toBe(1000);
+      }
+    });
+  }
+
 });
 
 describe("MCP OAuth authorization code flow", () => {
