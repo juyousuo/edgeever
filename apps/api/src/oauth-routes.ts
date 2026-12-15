@@ -34,7 +34,7 @@ const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_BYTES = 32;
 const API_TOKEN_BYTES = 32;
 const API_TOKEN_PREFIX = "eev";
-const MAX_CLIENTS = 500;
+const MAX_CLIENTS = 1000;
 const MAX_REDIRECT_URIS = 5;
 const MAX_CLIENT_NAME_LENGTH = 80;
 
