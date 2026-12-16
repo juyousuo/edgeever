@@ -1,4 +1,5 @@
 import { registerWorkItemApprovalRoutes } from "./work-item-approval-routes";
+import { createTeamHubApp, TEAM_HUB_PATH } from "./team-hub-routes";
 import { authenticateWorkItemDevice } from "./work-item-device-auth";
 import { backfillMemoTitleFeed } from "./memo-title-backfill";
 import { D1_MIGRATION_DAILY_ALLOWANCE, runOnlineTableMigration } from "./table-storage-migration";
@@ -336,6 +337,10 @@ registerPublicTableFormRoutes(app, { isDemoMode: (...args) => isDemoMode(...args
 registerPublicPendingResourceRoutes(app);
 registerPublicResourceDownloadRoutes(app);
 registerPublicPublishImageRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
+
+// A separate member token and task store: generic note and approval credentials
+// do not become team membership. Keep this outside the personal /api/v1 guard.
+app.route(TEAM_HUB_PATH, createTeamHubApp());
 
 registerAuthRoutes(app, {
   authenticateRequest: (...args) => authenticateRequest(...args),
