@@ -82,8 +82,9 @@ export async function listTeamHubTasks(db: DatabaseAdapter, actor: TeamHubActor,
 }
 
 export async function recoverTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor, sourceMessageId: string) {
-  const task = await db.prepare("SELECT id FROM team_hub_tasks WHERE project_id=? AND sender_id=? AND source_message_id=?")
-    .bind(actor.enrollment.projectId, actor.member.userId, sourceMessageId).first<{ id: string }>();
+  // getTeamHubTask applies the same visibility check as a read by task ID.
+  const task = await db.prepare("SELECT id FROM team_hub_tasks WHERE project_id=? AND source_message_id=?")
+    .bind(actor.enrollment.projectId, sourceMessageId).first<{ id: string }>();
   if (!task) throw missing();
   return getTeamHubTask(db, actor, task.id);
 }
@@ -98,7 +99,9 @@ export async function getTeamHubOperation(db: DatabaseAdapter, actor: TeamHubAct
 export async function createTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor, input: TeamHubCreate) {
   requireIntake(actor);
   const { member, enrollment } = actor;
-  if (input.source.senderId !== member.messengerSenderId || input.source.conversationId !== member.conversationId) throw forbidden();
+  // The report may come from an employee with no enrollment. Authority comes
+  // from the manager's own signature, limited to their designated conversation.
+  if (!member.manager || input.source.conversationId !== member.conversationId) throw forbidden();
   if (input.confirmation.messageId === input.source.messageId || input.confirmation.draftSha256 !== await teamHubDraftDigest(input)) {
     throw new AppError("team_hub_confirmation_required", "A distinct confirmation of this exact draft is required.", 400);
   }
@@ -109,7 +112,7 @@ export async function createTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor
   const id = createId("th"), requestId = crypto.randomUUID(), now = isoNow();
   const guard = activeGuard([member.userId, ...targets]);
   const statements = [db.prepare("INSERT INTO team_hub_tasks(id,project_id,sender_id,source_message_id,confirmation_message_id,creation_sha256,title,description,assignee_id,status,revision,last_write_id,created_at,updated_at) " +
-    `SELECT ?,?,?,?,?,?,?,?,?,?,1,?,?,? WHERE ${guard.sql} ON CONFLICT(project_id,sender_id,source_message_id) DO NOTHING`)
+    `SELECT ?,?,?,?,?,?,?,?,?,?,1,?,?,? WHERE ${guard.sql} ON CONFLICT(project_id,source_message_id) DO NOTHING`)
     .bind(id, enrollment.projectId, member.userId, input.source.messageId, input.confirmation.messageId, digest,
       input.title, input.description, input.assigneeId, input.assigneeId ? "assigned" : "unassigned", requestId, now, now, ...guard.values)];
   const relations: [string, string][] = [[member.userId, "sender"], ...input.collaboratorIds.map((v): [string, string] => [v, "collaborator"])];
@@ -121,19 +124,22 @@ export async function createTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor
   }
   statements.push(eventStatement(db, actor, id, requestId, requestId, "created", digest));
   const [inserted] = await db.batch(statements);
-  const result = await db.prepare("SELECT * FROM team_hub_tasks WHERE project_id=? AND sender_id=? AND source_message_id=?")
-    .bind(enrollment.projectId, member.userId, input.source.messageId).first<Task>();
+  // One report is one task, whichever manager confirmed it first. A different
+  // summary of the same report conflicts; the other manager recovers the original.
+  const result = await db.prepare("SELECT * FROM team_hub_tasks WHERE project_id=? AND source_message_id=?")
+    .bind(enrollment.projectId, input.source.messageId).first<Task>();
   if (!result || result.creation_sha256 !== digest) throw conflict();
   return { task: await getTeamHubTask(db, actor, result.id), replayed: Number(inserted.meta.changes ?? 0) !== 1 };
 }
 
-/** Assignment and claim are independent permissions. Claim records ownership;
- * it does not authorize or execute a Coding Agent. */
+/** Assignment and claim are independent permissions: any manager may assign,
+ * only the assignee may claim. Claim records ownership; it does not authorize
+ * or execute a Coding Agent. */
 export async function mutateTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor, taskId: string, action: "assigned" | "claimed", input: TeamHubOperation | TeamHubAssign) {
   requireIntake(actor);
   const current = await visibleTask(db, actor, taskId);
   if (action === "claimed" ? current.assignee_id !== actor.member.userId
-    : current.sender_id !== actor.member.userId) throw forbidden();
+    : !actor.member.manager) throw forbidden();
   const digest = await sha256(JSON.stringify({ action, ...input }));
   const previous = await operation(db, actor.enrollment.projectId, taskId, input.requestId);
   const validateReplay = (recorded: Operation) => {

@@ -14,7 +14,7 @@ CREATE TABLE team_hub_tasks (
   last_write_id TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  UNIQUE (project_id, sender_id, source_message_id),
+  UNIQUE (project_id, source_message_id),
   UNIQUE (project_id, id),
   CHECK ((status = 'unassigned' AND assignee_id IS NULL)
     OR (status IN ('assigned', 'claimed') AND assignee_id IS NOT NULL))

@@ -26,6 +26,8 @@ Ben 於 2026-12-15 確認：Marshall、Julian 各自在自己的 **Muse Space** 
   瀏覽器 Cookie、原生核准裝置與顯示名稱均不是團隊身分。
 - 登記由維運者提供；宿主不能自行註冊。每個受邀使用者只配一個 Muse、公鑰、
   Messenger sender ID 與指定對話。每次請求及業務寫入都檢查使用者停權狀態。
+- 只有登記為管理者（`manager: true`）的成員可建單與指派，領單只限接手人。
+  在 Messenger 回報的員工不需登記、帳號或金鑰，也不能直接操作中樞。
 - 領單只記錄接手，不啟動 Coding Agent，不授權 merge、部署或權限變更。
 - 未設定兩個環境變數時入口關閉。將 `intakeEnabled` 改為 `false` 會停止建單、
   指派及領單，仍可讀原紀錄及回查操作；不要刪表或刪任務來回復。
@@ -42,6 +44,7 @@ Ben 於 2026-12-15 確認：Marshall、Julian 各自在自己的 **Muse Space** 
 1. 以 PR 指定的完整 SHA 建立隔離 checkout，不能在 JYS 同步資料夾執行 Git。
 2. 使用專案指定的 Bun `1.3.14`，執行 `bun install --frozen-lockfile`。
 3. 在隔離資料庫套用新增的 `0121_team_hub.sql`；它只新增表與索引。
+   `afcf75d5` 的舊版 `0121` 去重條件不同；已套用舊版的隔離庫須重建，不會自動更新。
    本機完整遷移及測試可用 `bun test apps/api/src/team-hub-routes.test.mjs`，
    不應為測試使用正式資料庫或執行 remote migration。
 4. 每個可信 Muse 宿主從作業系統安全儲存載入**各自**的 Ed25519 私鑰；
@@ -63,24 +66,25 @@ Ben 於 2026-12-15 確認：Marshall、Julian 各自在自己的 **Muse Space** 
       "museId": "muse-A",
       "publicKey": "<43-character-base64url-public-key-A>",
       "messengerSenderId": "<verified-sender-A>",
-      "conversationId": "<designated-thread-A>",
-      "manager": false
+      "conversationId": "<designated-team-thread>",
+      "manager": true
     },
     {
       "userId": "<actual-EdgeEver-user-B-id>",
       "museId": "muse-B",
       "publicKey": "<43-character-base64url-public-key-B>",
       "messengerSenderId": "<verified-sender-B>",
-      "conversationId": "<designated-thread-B>",
-      "manager": false
+      "conversationId": "<designated-team-thread>",
+      "manager": true
     }
   ]
 }
 ```
 
 範例佔位符不能啟用服務。登記最多 20 人；使用者、公鑰、Muse 與 Messenger
-sender ID 不得重複。管理者可看所登記專案的任務，但不能代送件人指派或代領。
-一般成員只能看送件、接手或受邀協作的任務。指定未受邀或已停權的人會失敗。
+sender ID 不得重複；處理同一個對話的管理者，`conversationId` 填同一個值。
+管理者可查看所登記專案的任務、建單，也可指派其他管理者建立的任務，但不能代領。
+一般成員只能看接手或受邀協作的任務，不能建單或指派。指定未受邀或已停權的人會失敗。
 
 ## Muse 宿主合約
 
@@ -88,9 +92,9 @@ sender ID 不得重複。管理者可看所登記專案的任務，但不能代�
 宿主自行從受保護的儲存載入私鑰並建立客戶端，不提供通用簽章 API。
 同一 OS 使用者能讀到私鑰的程序屬同一信任邊界；本模組不隔離這些程序。
 
-宿主必須從**實際 Messenger 接收事件**核對登記帳號與指定對話，展示整理後的
+宿主必須從**實際 Messenger 接收事件**核對回報者與指定對話，向管理者展示整理後的
 `title`、`description`、`assigneeId`、`collaboratorIds`，用 `teamHubDraftSha256`
-先計算摘要碼；收到本人對這一版內容的另一則明確確認事件後，才呼叫
+先計算摘要碼；收到該管理者本人對這一版內容的另一則明確確認事件後，才呼叫
 `createConfirmedTask`：
 
 ```json
@@ -101,16 +105,20 @@ sender ID 不得重複。管理者可看所登記專案的任務，但不能代�
   "collaboratorIds": [],
   "source": {
     "channel": "messenger",
-    "senderId": "<verified-sender-A>",
-    "conversationId": "<designated-thread-A>",
+    "senderId": "<reporting-employee-sender-id>",
+    "conversationId": "<designated-team-thread>",
     "messageId": "<original-request-event-id>"
   },
   "confirmation": {
-    "messageId": "<distinct-owner-confirmation-event-id>",
+    "messageId": "<distinct-manager-confirmation-event-id>",
     "draftSha256": "<sha256-of-the-displayed-draft>"
   }
 }
 ```
+
+`source.senderId` 是回報者，不必登記；對話必須是該管理者登記的指定對話。
+任務的 `senderId` 是建單的管理者。服務不另存回報者的 Messenger ID，需要追查時
+以 `sourceMessageId` 回到原對話查看。
 
 服務只保存確認後的內容、必要事件 ID、指派與狀態。未知欄位、附件、聊天歷史
 或缺確認資料會拒絕。服務驗證可信宿主的簽章與登記綁定，**不會向 Messenger
@@ -127,10 +135,10 @@ GET 重複讀取仍查即時停權，但不寫證明紀錄，不因狀態輪詢�
 
 | 操作 | 入口／客戶端方法 | 行為 |
 | --- | --- | --- |
-| 建單 | `POST /tasks` / `createConfirmedTask` | 新單 201；同一來源重送 200 並標 `replayed`，內容不符 409 |
-| 找回建單 | `POST /tasks/recover` / `recoverSource` | 以原 `sourceMessageId` 找回自己的單，不建新單 |
+| 建單 | `POST /tasks` / `createConfirmedTask` | 限管理者。新單 201；同一來源重送 200 並標 `replayed`；內容不符，或另一位管理者已用不同摘要建單，回 409 |
+| 找回建單 | `POST /tasks/recover` / `recoverSource` | 以原 `sourceMessageId` 找回原單，包括其他管理者建立的單；無權查看者 404，不建新單 |
 | 查單／查列表 | `GET /tasks/:id`、`GET /tasks` / `getTask`、`listTasks` | 不相關任務 404；每頁最多 50，下一頁走 `/tasks/after/:cursor` |
-| 指派 | `POST /tasks/:id/assign` / `assignTask` | 送件人可指派未領單；未指定即待分派，不廣播 |
+| 指派 | `POST /tasks/:id/assign` / `assignTask` | 任一管理者可指派未領單；未指定即待分派，不廣播 |
 | 領單 | `POST /tasks/:id/claim` / `claimTask` | 只有接手人的 Muse 可領；不同競爭請求只有一筆改變狀態 |
 | 回查操作 | `GET /tasks/:id/operations/:requestId` / `getOperation` | 回原操作的 actor、版本與狀態；不執行動作 |
 
@@ -140,6 +148,11 @@ GET 重複讀取仍查即時停權，但不寫證明紀錄，不因狀態輪詢�
 領單或開工。回執遺失時先 `recoverSource`／`getTask`／`getOperation`，不要
 自行改 ID 重送。離線不設自動到期轉派，也不自動開工。
 
+同一專案的同一個 `sourceMessageId` 只有一張單，不論由哪位管理者處理。
+建單收到 409 時先 `recoverSource` 查原單。這項去重以「各管理者的 Muse 對同一則
+訊息取得相同訊息 ID」為前提；目前只驗過同一帳號重讀一致，**跨帳號尚未驗證**。
+若實測不同，不能啟用多管理者建單。
+
 ## 跨機回報與未驗項
 
 Marshall 端與 Julian 端各在 #18 的測試子卡領取並回報；保留本人原始交辦依據，
@@ -147,8 +160,9 @@ Marshall 端與 Julian 端各在 #18 的測試子卡領取並回報；保留本�
 
 - 記錄完整 code SHA、隔離服務版本、測試角色、測試時間、同一 task ID、
   revision、request ID、狀態，以及遮蔽後的觀察證據。
-- 先 A 確認、建單、指定 B；再由 B 本人的 Muse 讀同單並領取。
+- 先由管理者 A 依員工回報確認、建單、指定 B；再由 B 本人的 Muse 讀同單並領取。
   驗未確認／錯對話不建單、協作者不能代領、無關成員與跨專案不可讀。
+- 管理者 A、B 同時處理同一則回報只留一單；B 可指派 A 建立的單，但不能代領。
 - 同來源重送、領單競爭、回執遺失後回查、B 離線恢復、停權與暫停入口。
 - 只回報判定與必要證據，不貼私聊、憑證、私鑰或原始 Messenger 帳號／對話 ID。
 - #17 尚未交付，不能把 `claimed` 寫成 Coding Agent 已執行、PR 已交付或整體

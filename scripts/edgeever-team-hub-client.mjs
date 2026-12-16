@@ -53,7 +53,7 @@ export function createTeamHubClient({ origin, projectId, museId, privateKey }, f
   });
 }
 
-/** Calculate before showing the draft to its sender. This helper does not
+/** Calculate before showing the draft to the manager. This helper does not
  * create a confirmation or establish who sent a Messenger message. */
 export function teamHubDraftSha256({ title, description, assigneeId, collaboratorIds }) {
   return hash(JSON.stringify({ title: title.trim(), description: description.trim(), assigneeId, collaboratorIds: [...collaboratorIds].sort() }));

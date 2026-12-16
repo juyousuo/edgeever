@@ -33,6 +33,9 @@ note token or browser-embedded private key cannot substitute for that work.
 - An operator enrolls each invited EdgeEver user with exactly one Muse, public
   key, Messenger sender ID and designated conversation. A host cannot enroll
   itself. Each request and business write checks live user suspension.
+- Only members enrolled as managers (`manager: true`) may create and assign
+  tasks; only the assignee may claim. Employees who report in Messenger need no
+  enrollment, account or key, and cannot operate the hub directly.
 - A claim records ownership; it neither starts a Coding Agent nor grants merge,
   deployment or permission-change authority.
 - With either environment variable absent, the entry is closed. Setting
@@ -53,7 +56,9 @@ must check fork preservation and retention of the existing approval mechanism.
 
 1. Check out the exact SHA named in the PR, outside the JYS synchronized folder.
 2. Use the pinned Bun `1.3.14`; run `bun install --frozen-lockfile`.
-3. Apply the additive `0121_team_hub.sql` only to the isolated database. Full
+3. Apply the additive `0121_team_hub.sql` only to the isolated database. The
+   version of `0121` in `afcf75d5` has a different uniqueness rule; an isolated
+   database that already applied it must be rebuilt and will not update itself. Full
    local migration coverage is included in `bun test
    apps/api/src/team-hub-routes.test.mjs`. Never use a production database or
    remote migration command for these tests.
@@ -78,26 +83,28 @@ must check fork preservation and retention of the existing approval mechanism.
       "museId": "muse-A",
       "publicKey": "<43-character-base64url-public-key-A>",
       "messengerSenderId": "<verified-sender-A>",
-      "conversationId": "<designated-thread-A>",
-      "manager": false
+      "conversationId": "<designated-team-thread>",
+      "manager": true
     },
     {
       "userId": "<actual-EdgeEver-user-B-id>",
       "museId": "muse-B",
       "publicKey": "<43-character-base64url-public-key-B>",
       "messengerSenderId": "<verified-sender-B>",
-      "conversationId": "<designated-thread-B>",
-      "manager": false
+      "conversationId": "<designated-team-thread>",
+      "manager": true
     }
   ]
 }
 ```
 
 The placeholders cannot enable the service. Enrollment is limited to 20 people;
-user IDs, keys, Muse IDs and Messenger sender IDs must be unique. Managers may
-read their enrolled project's tasks, but cannot assign for the sender or claim
-for another member. Other members see only submitted, assigned or
-explicitly shared tasks. Uninvited or suspended targets are rejected.
+user IDs, keys, Muse IDs and Messenger sender IDs must be unique. Managers who
+handle the same conversation use the same `conversationId`. Managers may read
+their enrolled project's tasks, create tasks, and assign tasks created by other
+managers, but cannot claim for another member. Other members see only assigned
+or explicitly shared tasks and cannot create or assign. Uninvited or suspended
+targets are rejected.
 
 ## Muse host contract
 
@@ -106,11 +113,11 @@ loads its private key from protected storage, without exposing a general
 signing API. Processes that can read the key under the same OS user share the
 same trust boundary; this module does not isolate them.
 
-The host must authenticate actual Messenger receive events against the enrolled
-account and conversation, display `title`, `description`, `assigneeId` and
-`collaboratorIds`, and compute `teamHubDraftSha256` before display. Only after
-receiving a separate explicit confirmation event for that exact draft may it
-call `createConfirmedTask`:
+The host must authenticate the reporter and designated conversation from actual
+Messenger receive events, display `title`, `description`, `assigneeId` and
+`collaboratorIds` to the manager, and compute `teamHubDraftSha256` before
+display. Only after receiving that manager's separate explicit confirmation
+event for that exact draft may it call `createConfirmedTask`:
 
 ```json
 {
@@ -120,16 +127,21 @@ call `createConfirmedTask`:
   "collaboratorIds": [],
   "source": {
     "channel": "messenger",
-    "senderId": "<verified-sender-A>",
-    "conversationId": "<designated-thread-A>",
+    "senderId": "<reporting-employee-sender-id>",
+    "conversationId": "<designated-team-thread>",
     "messageId": "<original-request-event-id>"
   },
   "confirmation": {
-    "messageId": "<distinct-owner-confirmation-event-id>",
+    "messageId": "<distinct-manager-confirmation-event-id>",
     "draftSha256": "<sha256-of-the-displayed-draft>"
   }
 }
 ```
+
+`source.senderId` is the reporter, who need not be enrolled; the conversation
+must be the manager's enrolled designated conversation. A task's `senderId` is
+the manager who created it. The service does not store the reporter's Messenger
+ID separately; use `sourceMessageId` to trace it in the original conversation.
 
 Only confirmed content, necessary event IDs, assignment and status are stored.
 Unknown fields, attachments, chat history and missing confirmations are rejected.
@@ -151,10 +163,10 @@ redirects. Private keys never reach EdgeEver.
 
 | Operation | Endpoint / client method | Behavior |
 | --- | --- | --- |
-| Create | `POST /tasks` / `createConfirmedTask` | 201 for a new task; identical source redelivery returns 200 with `replayed`; conflicting content returns 409 |
-| Recover creation | `POST /tasks/recover` / `recoverSource` | Finds the sender's original `sourceMessageId` without creating anything |
+| Create | `POST /tasks` / `createConfirmedTask` | Managers only. 201 for a new task; identical source redelivery returns 200 with `replayed`; conflicting content, including another manager's different summary of the same report, returns 409 |
+| Recover creation | `POST /tasks/recover` / `recoverSource` | Finds the original task by `sourceMessageId`, including one created by another manager, without creating anything; 404 without read access |
 | Read / list | `GET /tasks/:id`, `GET /tasks` / `getTask`, `listTasks` | Unrelated tasks return 404; up to 50 per page, then `/tasks/after/:cursor` |
-| Assign | `POST /tasks/:id/assign` / `assignTask` | Sender assigns an unclaimed task; null means unassigned, without broadcast |
+| Assign | `POST /tasks/:id/assign` / `assignTask` | Any manager assigns an unclaimed task; null means unassigned, without broadcast |
 | Claim | `POST /tasks/:id/claim` / `claimTask` | Only the assignee's Muse may claim; only one distinct racing operation changes state |
 | Recover operation | `GET /tasks/:id/operations/:requestId` / `getOperation` | Returns the original actor, revision and status; never executes anything |
 
@@ -166,6 +178,12 @@ After a lost response, use `recoverSource`, `getTask` or `getOperation` first;
 never invent a new ID. Offline assignees retain ownership without expiry-based
 reassignment or automatic execution.
 
+One `sourceMessageId` has one task per project, whichever manager handles it.
+After a 409 on creation, use `recoverSource` to read the original. This relies on
+each manager's Muse observing the same message ID for the same message. Only
+rereads from one account have been verified; **cross-account IDs are unverified**.
+If they differ, do not enable creation by multiple managers.
+
 ## Cross-machine reports and gaps
 
 Marshall's and Julian's agents claim and report in the test child issues of
@@ -174,9 +192,12 @@ the other, and GitHub display names do not verify Messenger identity.
 
 - Record full code SHA, isolated service version, test role/time, the same task
   ID, revision, request ID, status and redacted observation evidence.
-- First A confirms, creates and assigns B; then B's own Muse reads and claims
-  that task. Verify no creation before confirmation/from another conversation,
-  no collaborator proxy claims, and no unrelated or cross-project reads.
+- First manager A confirms an employee report, creates and assigns B; then B's
+  own Muse reads and claims that task. Verify no creation before confirmation or
+  from another conversation, no collaborator proxy claims, and no unrelated or
+  cross-project reads.
+- Two managers handling one report at the same time leave one task; B may assign
+  a task A created, but cannot claim it for someone else.
 - Test source redelivery, claim races, recovery after lost responses, offline B
   returning, suspension and pausing intake.
 - Report only necessary results and evidence; do not post private chat, tokens,

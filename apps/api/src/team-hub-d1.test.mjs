@@ -15,15 +15,17 @@ test("local D1: atomic races and indexed cumulative reads as unrelated tasks gro
   });
   const alice = { userId: "alice", museId: "muse-alice", messengerSenderId: "sender-alice", conversationId: "thread-alice", manager: false };
   const bob = { userId: "bob", museId: "muse-bob", messengerSenderId: "sender-bob", conversationId: "thread-bob", manager: false };
-  const enrollment = { projectId: "fixture-project", intakeEnabled: true, members: [alice, bob,
+  const managers = ["lead-a", "lead-b"].map((userId) => ({ userId, museId: "muse-" + userId, messengerSenderId: "sender-" + userId, conversationId: "thread-team", manager: true }));
+  const enrollment = { projectId: "fixture-project", intakeEnabled: true, members: [...managers, alice, bob,
     { ...bob, userId: "unrelated", museId: "muse-unrelated", messengerSenderId: "sender-unrelated" }] };
-  const actor = { enrollment, member: alice };
+  const reader = { enrollment, member: alice };
+  const [actor, otherManager] = managers.map((member) => ({ enrollment, member }));
   const readCosts = [];
   try {
     for (const [binding, total] of [["SMALL", 250], ["LARGE", 1000]]) {
       const raw = fixtureDatabase(worker, binding), meter = meterD1(raw), db = meter.db;
       await raw.batch([raw.prepare("CREATE TABLE users(id TEXT PRIMARY KEY,is_disabled INTEGER NOT NULL DEFAULT 0)"),
-        ...["alice", "bob", "unrelated"].map((name) => raw.prepare("INSERT INTO users(id) VALUES(?)").bind(name))]);
+        ...["lead-a", "lead-b", "alice", "bob", "unrelated"].map((name) => raw.prepare("INSERT INTO users(id) VALUES(?)").bind(name))]);
       const statements = unstable_splitSqlQuery(readFileSync("migrations/0121_team_hub.sql", "utf8"));
       await raw.batch(statements.map((sql) => raw.prepare(sql)));
       // Fixture truth is generated independently from the service query. The
@@ -45,7 +47,7 @@ test("local D1: atomic races and indexed cumulative reads as unrelated tasks gro
       const seen = [];
       let cursor;
       do {
-        const page = await listTeamHubTasks(db, actor, cursor);
+        const page = await listTeamHubTasks(db, reader, cursor);
         seen.push(...page.tasks.map((task) => task.id));
         cursor = page.nextCursor;
       } while (cursor !== null);
@@ -54,23 +56,31 @@ test("local D1: atomic races and indexed cumulative reads as unrelated tasks gro
       readCosts.push(meter.report().readRows);
 
       const input = { title: "Race fixture", description: "Synthetic only", assigneeId: "bob", collaboratorIds: [],
-        source: { channel: "messenger", senderId: alice.messengerSenderId, conversationId: alice.conversationId, messageId: "racing-source" },
+        source: { channel: "messenger", senderId: "unenrolled-employee", conversationId: "thread-team", messageId: "racing-source" },
         confirmation: { messageId: "racing-confirmation", draftSha256: "" } };
       input.confirmation.draftSha256 = await teamHubDraftDigest(input);
       const created = await Promise.all(Array.from({ length: 3 }, () => createTeamHubTask(db, actor, input)));
       expect(new Set(created.map((r) => r.task.id)).size).toBe(1);
       expect(created.filter((r) => !r.replayed)).toHaveLength(1);
+      const summary = { ...input, title: "Other manager's summary", confirmation: { messageId: "other-confirmation", draftSha256: "" } };
+      summary.confirmation.draftSha256 = await teamHubDraftDigest(summary);
+      const crossed = { ...summary, source: { ...summary.source, messageId: "cross-manager-source" } };
+      const crossedInput = { ...input, source: crossed.source };
+      const bothManagers = await Promise.allSettled([createTeamHubTask(db, actor, crossedInput), createTeamHubTask(db, otherManager, crossed)]);
+      expect(bothManagers.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(bothManagers.find((r) => r.status === "rejected").reason.status).toBe(409);
+      expect((await db.prepare("SELECT COUNT(*) AS n FROM team_hub_tasks WHERE source_message_id='cross-manager-source'").first()).n).toBe(1);
       const claims = await Promise.allSettled(Array.from({ length: 3 }, () => mutateTeamHubTask(db, { enrollment, member: bob }, created[0].task.id, "claimed", { requestId: crypto.randomUUID(), expectedRevision: 1 })));
       expect(claims.filter((r) => r.status === "fulfilled")).toHaveLength(1);
       expect(claims.filter((r) => r.status === "rejected").map((r) => r.reason.status)).toEqual([409, 409]);
-      expect((await db.prepare("SELECT COUNT(*) AS n FROM team_hub_events").first()).n).toBe(2);
+      expect((await db.prepare("SELECT COUNT(*) AS n FROM team_hub_events").first()).n).toBe(3);
       for (const competingRevision of [1, 2]) {
         const assignmentInput = { ...input, assigneeId: null, source: { ...input.source, messageId: "assign-race-" + competingRevision } };
         assignmentInput.confirmation = { ...input.confirmation, draftSha256: await teamHubDraftDigest(assignmentInput) };
         const { task } = await createTeamHubTask(db, actor, assignmentInput), sharedId = crypto.randomUUID();
         const attempts = await Promise.allSettled([
           mutateTeamHubTask(db, actor, task.id, "assigned", { requestId: sharedId, expectedRevision: 1, assigneeId: "bob" }),
-          mutateTeamHubTask(db, actor, task.id, "assigned", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "unrelated" }),
+          mutateTeamHubTask(db, otherManager, task.id, "assigned", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "unrelated" }),
         ]);
         expect(attempts.filter((r) => r.status === "fulfilled")).toHaveLength(1);
         expect(attempts.filter((r) => r.status === "rejected")[0].reason.status).toBe(409);
