@@ -30,6 +30,9 @@ Claude 的自訂連接器（Settings > Connectors > Add custom connector）只�
 - `https://claude.ai/api/mcp/auth_callback`
 - `https://claude.com/api/mcp/auth_callback`
 - 本機 `http://localhost:*`、`http://127.0.0.1:*`（Claude Code 用）
+- Gemini 自訂應用程式：`https://oauth-redirect{,-sandbox,-test}.googleusercontent.com/{r,a}/user_bound_custom-mcp-*`。同主機的其他路徑會轉到任意 Google Cloud 專案，所以不放行。
+
+同名稱、同回呼網址重複註冊時，會拿回原本的 client_id，不會新增一筆。上限 1000 以不重複的用戶端計算。
 
 其他用戶端要用別的回呼網址時，在 Worker 加變數 `EDGE_EVER_OAUTH_REDIRECT_URIS`，用逗號分隔完整網址。
 

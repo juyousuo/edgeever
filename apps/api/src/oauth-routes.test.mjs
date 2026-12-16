@@ -11,6 +11,9 @@ import {
 import { sha256 } from "./hash-utils.ts";
 
 const ORIGIN = "https://notes.example.com";
+const GEMINI_CALLBACKS = ["", "-sandbox", "-test"].flatMap((host) => ["r", "a"].map(
+  (path) => `https://oauth-redirect${host}.googleusercontent.com/${path}/user_bound_custom-mcp-1145977644041769710-notes_example_com`,
+));
 const CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-extra-chars";
 
@@ -147,34 +150,81 @@ describe("MCP OAuth client registration", () => {
     expect(bad.body.error).toBe("invalid_redirect_uri");
   });
 
-  for (const existingCount of [500, 999]) {
-    test(`registers one client with ${existingCount} existing clients`, async () => {
-      const { sqlite, request } = createApp();
-      const createdAt = "2026-12-01T00:00:00.000Z";
-      const seed = sqlite.prepare(
-        "INSERT INTO oauth_clients (id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)",
-      );
-      sqlite.transaction(() => {
-        for (let i = 0; i < existingCount; i += 1) {
-          seed.run(`fixture-client-${i}`, "Existing fixture", JSON.stringify([CLAUDE_CALLBACK]), createdAt);
-        }
-      })();
-
-      const accepted = await register(request);
-      expect(accepted.response.status).toBe(201);
-      expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients").get().total).toBe(existingCount + 1);
-      expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients WHERE client_name = 'Existing fixture'").get().total)
-        .toBe(existingCount);
-
-      if (existingCount === 999) {
-        const refused = await register(request);
-        expect(refused.response.status).toBe(429);
-        expect(refused.body.error_description).toBe("Too many registered clients.");
-        expect(sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients").get().total).toBe(1000);
+  const seedClients = (sqlite, count, uriFor) => {
+    const seed = sqlite.prepare(
+      "INSERT INTO oauth_clients (id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)",
+    );
+    sqlite.transaction(() => {
+      for (let i = 0; i < count; i += 1) {
+        seed.run(`fixture-client-${i}`, "Existing fixture", JSON.stringify([uriFor(i)]), "2026-12-01T00:00:00.000Z");
       }
-    });
-  }
+    })();
+  };
+  const totalClients = (sqlite) => sqlite.query("SELECT COUNT(*) AS total FROM oauth_clients").get().total;
 
+  test("caps distinct clients at 1000 and still answers known ones", async () => {
+    const { sqlite, request } = createApp();
+    seedClients(sqlite, 999, (i) => `http://127.0.0.1:${10000 + i}/cb`);
+
+    const accepted = await register(request);
+    expect(accepted.response.status).toBe(201);
+    expect(totalClients(sqlite)).toBe(1000);
+
+    const refused = await register(request, ["http://127.0.0.1:9999/cb"]);
+    expect(refused.response.status).toBe(429);
+    expect(refused.body.error_description).toBe("Too many registered clients.");
+
+    const known = await register(request);
+    expect(known.response.status).toBe(201);
+    expect(known.body.client_id).toBe(accepted.body.client_id);
+    expect(totalClients(sqlite)).toBe(1000);
+  });
+
+  test("duplicates left by one looping client do not lock out others", async () => {
+    const { sqlite, request } = createApp();
+    seedClients(sqlite, 1000, () => "https://antigravity.google/oauth-callback");
+    expect((await register(request)).response.status).toBe(201);
+    expect(totalClients(sqlite)).toBe(1001);
+  });
+
+  test("registers Gemini's six callbacks as a public client without a secret", async () => {
+    for (const method of ["client_secret_post", "client_secret_basic"]) {
+      const { request } = createApp();
+      const response = await request("/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          redirect_uris: GEMINI_CALLBACKS,
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          token_endpoint_auth_method: method,
+        }),
+      });
+      const body = await response.json();
+      expect(response.status).toBe(201);
+      expect(body.redirect_uris).toEqual(GEMINI_CALLBACKS);
+      expect(body.client_name).toBe("Gemini");
+      expect(body.token_endpoint_auth_method).toBe("none");
+      expect(body.client_secret).toBeUndefined();
+    }
+  });
+
+  test("accepts only Gemini's own form of the Google relay", () => {
+    const id = "user_bound_custom-mcp-123-notes_example_com";
+    for (const uri of GEMINI_CALLBACKS) expect(isAllowedRedirectUri(uri)).toBe(true);
+    for (const uri of [
+      "https://oauth-redirect.googleusercontent.com/r/some-cloud-project",
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-",
+      `https://oauth-redirect.googleusercontent.com.evil.example/r/${id}`,
+      `https://evil-oauth-redirect.googleusercontent.com/r/${id}`,
+      `https://user@oauth-redirect.googleusercontent.com/r/${id}`,
+      `https://oauth-redirect.googleusercontent.com:8443/r/${id}`,
+      `https://oauth-redirect.googleusercontent.com/r/${id}/../other`,
+      `https://oauth-redirect.googleusercontent.com/r/${id}?next=x`,
+      `https://oauth-redirect.googleusercontent.com/r/${id}\n`,
+      `http://oauth-redirect.googleusercontent.com/r/${id}`,
+    ]) expect(isAllowedRedirectUri(uri)).toBe(false);
+  });
 });
 
 describe("MCP OAuth authorization code flow", () => {
@@ -279,6 +329,35 @@ describe("MCP OAuth authorization code flow", () => {
       expect(response.status).toBe(302);
       expect(response.headers.get("location").split("?")[0]).toBe(redirect_uri);
     }
+  });
+
+  test("Gemini approval ends on a return page, then swaps the code with client_id in a Basic header", async () => {
+    const { request } = createApp({ session: ownerSession });
+    const { body: client } = await register(request, GEMINI_CALLBACKS);
+    const redirectUri = GEMINI_CALLBACKS[0];
+    const form = await authorizeForm(client.client_id, { redirect_uri: redirectUri, decision: "approve", access: "read" });
+    const approved = await approve(request, form);
+    expect(approved.status).toBe(200);
+    expect(approved.headers.get("location")).toBeNull();
+    const html = await approved.text();
+    const callback = new URL(html.match(/<a href="([^"]+)"/)[1].replaceAll("&amp;", "&"));
+    expect(`${callback.origin}${callback.pathname}`).toBe(redirectUri);
+    expect(callback.searchParams.get("state")).toBe("xyz");
+
+    const swap = (id) => request("/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${btoa(`${id}:`)}` },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: callback.searchParams.get("code"),
+        redirect_uri: redirectUri,
+        code_verifier: VERIFIER,
+      }),
+    });
+    expect((await swap("oac_other")).status).toBe(400);
+    const token = await swap(client.client_id);
+    expect(token.status).toBe(200);
+    expect((await token.json()).scope).toBe(READ_ONLY_SCOPES.join(" "));
   });
 
   test("read-only approval grants only read scopes", async () => {
