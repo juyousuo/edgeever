@@ -66,6 +66,10 @@ curl -s https://edgeever.benagent.workers.dev/.well-known/oauth-protected-resour
 2. 網址填 `https://edgeever.benagent.workers.dev/mcp`。OAuth Client ID 和 Secret 留空。
 3. 按 Connect，在跳出的 EdgeEver 授權頁核准。
 
+## 在 Gemini 加連接器
+
+步驟、測試和排錯見 [connect-gemini.zh-TW.md](connect-gemini.zh-TW.md)。
+
 ## 回復
 
 要拿掉 OAuth：還原這個 PR 再部署一次。新加的兩張表留著不影響任何東西。已發出的 OAuth token 在 API token 清單刪掉即可。
