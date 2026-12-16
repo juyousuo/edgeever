@@ -33,9 +33,10 @@ note token or browser-embedded private key cannot substitute for that work.
 - An operator enrolls each invited EdgeEver user with exactly one Muse, public
   key, Messenger sender ID and designated conversation. A host cannot enroll
   itself. Each request and business write checks live user suspension.
-- Only members enrolled as managers (`manager: true`) may create and assign
-  tasks; only the assignee may claim. Employees who report in Messenger need no
-  enrollment, account or key, and cannot operate the hub directly.
+- Only members enrolled as managers (`manager: true`) may create tasks, assign
+  them and be assigned; only the assignee may claim. Employees who report in
+  Messenger need no enrollment, account or key, and cannot operate the hub
+  directly.
 - A claim records ownership; it neither starts a Coding Agent nor grants merge,
   deployment or permission-change authority.
 - With either environment variable absent, the entry is closed. Setting
@@ -102,9 +103,10 @@ The placeholders cannot enable the service. Enrollment is limited to 20 people;
 user IDs, keys, Muse IDs and Messenger sender IDs must be unique. Managers who
 handle the same conversation use the same `conversationId`. Managers may read
 their enrolled project's tasks, create tasks, and assign tasks created by other
-managers, but cannot claim for another member. Other members see only assigned
-or explicitly shared tasks and cannot create or assign. Uninvited or suspended
-targets are rejected.
+managers, but cannot claim for another member. Other members see only explicitly
+shared tasks and cannot create, assign or be assigned. Uninvited or suspended
+targets and non-manager assignees are rejected. An assignee who loses the
+manager role cannot claim; another manager must reassign the task.
 
 ## Muse host contract
 
@@ -166,8 +168,8 @@ redirects. Private keys never reach EdgeEver.
 | Create | `POST /tasks` / `createConfirmedTask` | Managers only. 201 for a new task; identical source redelivery returns 200 with `replayed`; conflicting content, including another manager's different summary of the same report, returns 409 |
 | Recover creation | `POST /tasks/recover` / `recoverSource` | Finds the original task by `sourceMessageId`, including one created by another manager, without creating anything; 404 without read access |
 | Read / list | `GET /tasks/:id`, `GET /tasks` / `getTask`, `listTasks` | Unrelated tasks return 404; up to 50 per page, then `/tasks/after/:cursor` |
-| Assign | `POST /tasks/:id/assign` / `assignTask` | Any manager assigns an unclaimed task; null means unassigned, without broadcast |
-| Claim | `POST /tasks/:id/claim` / `claimTask` | Only the assignee's Muse may claim; only one distinct racing operation changes state |
+| Assign | `POST /tasks/:id/assign` / `assignTask` | Any manager assigns an unclaimed task to a manager; other targets return 403; null means unassigned, without broadcast |
+| Claim | `POST /tasks/:id/claim` / `claimTask` | Only the assigned manager's own Muse may claim; only one distinct racing operation changes state |
 | Recover operation | `GET /tasks/:id/operations/:requestId` / `getOperation` | Returns the original actor, revision and status; never executes anything |
 
 All endpoints are prefixed with `/api/team-hub/v1`. Assignment and claim carry a

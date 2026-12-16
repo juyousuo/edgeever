@@ -11,10 +11,10 @@ import { parseTeamHubEnrollment } from "./team-hub-policy";
 const origin = "https://team-hub.test", path = "/api/team-hub/v1";
 const ctx = { waitUntil() {}, passThroughOnException() {} };
 const hash = (text) => createHash("sha256").update(text).digest("hex");
-const names = ["alice", "bob", "collaborator", "manager", "unrelated"];
+const names = ["alice", "bob", "carol", "collaborator", "manager", "unrelated"];
 const keys = Object.fromEntries(names.map((name) => [name, generateKeyPairSync("ed25519")]));
-// Both managers read the same designated team conversation.
-const managers = ["alice", "manager"];
+// Managers read the same designated team conversation.
+const managers = ["alice", "bob", "carol", "manager"];
 const conversation = (name) => managers.includes(name) ? "conversation-team" : "conversation-" + name;
 const enrollment = {
   projectId: "synthetic-project", intakeEnabled: true, identityEvidence: "synthetic fixture only; no real Messenger identity verified",
@@ -53,6 +53,9 @@ const create = async (input = draft(), name = "alice") => {
   expect(response.status).toBe(201);
   return response.json();
 };
+// The same service after some managers lose that role.
+const withoutManagers = (...demoted) => ({ ...env, EDGE_EVER_TEAM_HUB_ENROLLMENT: JSON.stringify({ ...enrollment,
+  members: enrollment.members.map((m) => demoted.includes(m.userId) ? { ...m, manager: false } : m) }) });
 const operation = (revision = 1) => ({ requestId: crypto.randomUUID(), expectedRevision: revision });
 const count = (table) => db.query("SELECT COUNT(*) AS n FROM " + table).get().n;
 
@@ -120,8 +123,8 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
     expect(count("team_hub_tasks")).toBe(0);
   });
   test("an enrolled non-manager cannot create, even from their own message and conversation", async () => {
-    expect((await send("bob", "POST", "/tasks", draft({}, "bob"))).status).toBe(403);
-    expect((await send("bob", "POST", "/tasks", draft({ assigneeId: null, collaboratorIds: [] }, "bob"))).status).toBe(403);
+    expect((await send("collaborator", "POST", "/tasks", draft({ collaboratorIds: [] }, "collaborator"))).status).toBe(403);
+    expect((await send("collaborator", "POST", "/tasks", draft({ assigneeId: null, collaboratorIds: [] }, "collaborator"))).status).toBe(403);
     expect(count("team_hub_tasks")).toBe(0);
   });
   test("two managers handling one report at the same time leave one task, and the other recovers it", async () => {
@@ -138,7 +141,7 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
   });
   test("the same confirmed draft sent through two managers is one creation and one replay", async () => {
     const input = draft();
-    const responses = await Promise.all(managers.map((name) => send(name, "POST", "/tasks", input)));
+    const responses = await Promise.all(["alice", "manager"].map((name) => send(name, "POST", "/tasks", input)));
     expect(responses.map((r) => r.status).sort()).toEqual([200, 201]);
     expect(new Set((await Promise.all(responses.map((r) => r.json()))).map((r) => r.task.id)).size).toBe(1);
     expect(count("team_hub_tasks")).toBe(1);
@@ -147,7 +150,7 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
   test("recovery by source message never reveals a task to members who cannot see it", async () => {
     const input = draft();
     await create(input);
-    expect((await send("bob", "POST", "/tasks/recover", { sourceMessageId: input.source.messageId })).status).toBe(200);
+    expect((await send("collaborator", "POST", "/tasks/recover", { sourceMessageId: input.source.messageId })).status).toBe(200);
     expect((await send("unrelated", "POST", "/tasks/recover", { sourceMessageId: input.source.messageId })).status).toBe(404);
     const otherProject = { ...env, EDGE_EVER_TEAM_HUB_ENROLLMENT: JSON.stringify({ ...enrollment, projectId: "different-project" }) };
     expect((await send("manager", "POST", "/tasks/recover", { sourceMessageId: input.source.messageId }, otherProject, { projectId: "different-project" })).status).toBe(404);
@@ -184,8 +187,9 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
   test("no assignee means waiting, no broadcast; sender can assign and recover the operation", async () => {
     const { task } = await create(draft({ assigneeId: null, collaboratorIds: [] }));
     expect(task.status).toBe("unassigned");
-    expect((await send("bob", "GET", "/tasks/" + task.id)).status).toBe(404);
-    expect(await (await send("bob", "GET", "/tasks")).json()).toEqual({ tasks: [], nextCursor: null });
+    expect((await send("collaborator", "GET", "/tasks/" + task.id)).status).toBe(404);
+    expect(await (await send("collaborator", "GET", "/tasks")).json()).toEqual({ tasks: [], nextCursor: null });
+    expect((await send("bob", "POST", "/tasks/" + task.id + "/claim", operation())).status).toBe(403);
     const op = { ...operation(), assigneeId: "bob" };
     expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", op)).status).toBe(200);
     expect(await (await send("alice", "POST", "/tasks/" + task.id + "/assign", op)).json()).toMatchObject({ replayed: true, task: { revision: 2, assigneeId: "bob" } });
@@ -210,32 +214,53 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
     const response = await send("manager", "POST", "/tasks/" + task.id + "/assign", op);
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ task: { senderId: "alice", assigneeId: "bob", status: "assigned", revision: 2 }, operation: { actorId: "manager", museId: "muse-manager", action: "assigned" } });
-    for (const name of managers) expect((await send(name, "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(403);
+    for (const name of ["alice", "manager"]) expect((await send(name, "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(403);
     expect((await send("bob", "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(200);
+  });
+  test("only managers can be named as assignee; a rejected target leaves nothing behind", async () => {
+    for (const assigneeId of ["collaborator", "unrelated"]) {
+      expect((await send("alice", "POST", "/tasks", draft({ assigneeId, collaboratorIds: ["collaborator"] }))).status).toBe(403);
+    }
+    expect(count("team_hub_tasks")).toBe(0);
+    const { task } = await create(draft({ assigneeId: null }));
+    for (const assigneeId of ["collaborator", "unrelated"]) {
+      expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId })).status).toBe(403);
+    }
+    expect(await (await send("alice", "GET", "/tasks/" + task.id)).json()).toMatchObject({ task: { assigneeId: null, status: "unassigned", revision: 1, collaboratorIds: ["collaborator"] } });
+    expect((await send("unrelated", "GET", "/tasks/" + task.id)).status).toBe(404);
+    expect(count("team_hub_events")).toBe(1);
+  });
+  test("an assignee who is no longer a manager cannot claim, and another manager can reassign", async () => {
+    const { task } = await create(), demoted = withoutManagers("bob");
+    expect((await send("bob", "GET", "/tasks/" + task.id, undefined, demoted)).status).toBe(200);
+    expect((await send("bob", "POST", "/tasks/" + task.id + "/claim", operation(), demoted)).status).toBe(403);
+    expect((await send("manager", "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: "carol" }, demoted)).status).toBe(200);
+    expect((await send("carol", "POST", "/tasks/" + task.id + "/claim", operation(2), demoted)).status).toBe(200);
   });
   test("a creator who is no longer a manager can read the task but not assign it", async () => {
     const { task } = await create();
-    const demoted = { ...env, EDGE_EVER_TEAM_HUB_ENROLLMENT: JSON.stringify({ ...enrollment, members: enrollment.members.map((m) => m.userId === "alice" ? { ...m, manager: false } : m) }) };
+    const demoted = withoutManagers("alice");
     expect((await send("alice", "GET", "/tasks/" + task.id, undefined, demoted)).status).toBe(200);
-    expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: "unrelated" }, demoted)).status).toBe(403);
+    expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: "carol" }, demoted)).status).toBe(403);
   });
   test("two managers assigning at the same time have one winner", async () => {
     const { task } = await create(draft({ assigneeId: null, collaboratorIds: [] }));
-    const targets = ["bob", "unrelated"];
-    const responses = await Promise.all(managers.map((name, i) => send(name, "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: targets[i] })));
+    const targets = ["bob", "carol"];
+    const responses = await Promise.all(["alice", "manager"].map((name, i) => send(name, "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: targets[i] })));
     expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
     const winner = targets[responses.findIndex((r) => r.status === 200)];
     expect(await (await send("alice", "GET", "/tasks/" + task.id)).json()).toMatchObject({ task: { assigneeId: winner, revision: 2 } });
     expect(db.query("SELECT member_id FROM team_hub_task_members WHERE task_id=? AND relationship='assignee'").all(task.id)).toEqual([{ member_id: winner }]);
   });
-  test("reassignment removes the old assignee's visibility and claim permission", async () => {
+  test("reassignment removes the old assignee's claim permission and assignee visibility", async () => {
     const { task } = await create(draft({ collaboratorIds: [] }));
-    const op = { ...operation(), assigneeId: "unrelated" };
-    expect((await send("bob", "POST", "/tasks/" + task.id + "/assign", op)).status).toBe(403);
-    expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", op)).status).toBe(200);
-    expect((await send("bob", "GET", "/tasks/" + task.id)).status).toBe(404);
-    expect((await send("bob", "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(404);
-    expect((await send("unrelated", "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(200);
+    expect((await send("bob", "GET", "/tasks/" + task.id, undefined, withoutManagers("bob"))).status).toBe(200);
+    expect((await send("alice", "POST", "/tasks/" + task.id + "/assign", { ...operation(), assigneeId: "carol" })).status).toBe(200);
+    expect((await send("bob", "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(403);
+    // A manager still sees every project task; without that role nothing remains.
+    expect((await send("bob", "GET", "/tasks/" + task.id)).status).toBe(200);
+    expect((await send("bob", "GET", "/tasks/" + task.id, undefined, withoutManagers("bob"))).status).toBe(404);
+    expect((await send("carol", "POST", "/tasks/" + task.id + "/claim", operation(2))).status).toBe(200);
   });
   test("racing reused assignment IDs cannot alter membership after rejection, including a future revision", async () => {
     for (const competingRevision of [1, 2]) {
@@ -256,14 +281,15 @@ describe("Team Hub: signed HTTP requests, real auth boundary and SQLite transact
       const sharedId = crypto.randomUUID();
       const results = await Promise.all([
         send("alice", "POST", "/tasks/" + task.id + "/assign", { requestId: sharedId, expectedRevision: 1, assigneeId: "bob" }),
-        send("alice", "POST", "/tasks/" + task.id + "/assign", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "unrelated" }),
+        send("alice", "POST", "/tasks/" + task.id + "/assign", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "carol" }),
       ]);
       env = { ...env, storage: { ...env.storage, db: normal } };
       expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
-      const winner = results[0].status === 200 ? "bob" : "unrelated", loser = winner === "bob" ? "unrelated" : "bob";
+      const winner = results[0].status === 200 ? "bob" : "carol", loser = winner === "bob" ? "carol" : "bob";
+      const demoted = withoutManagers("bob", "carol");
       expect(await (await send("alice", "GET", "/tasks/" + task.id)).json()).toMatchObject({ task: { assigneeId: winner, revision: 2 } });
-      expect((await send(winner, "GET", "/tasks/" + task.id)).status).toBe(200);
-      expect((await send(loser, "GET", "/tasks/" + task.id)).status).toBe(404);
+      expect((await send(winner, "GET", "/tasks/" + task.id, undefined, demoted)).status).toBe(200);
+      expect((await send(loser, "GET", "/tasks/" + task.id, undefined, demoted)).status).toBe(404);
       expect(db.query("SELECT member_id FROM team_hub_task_members WHERE task_id=? AND relationship='assignee'").all(task.id)).toEqual([{ member_id: winner }]);
       expect(db.query("SELECT COUNT(*) AS n FROM team_hub_events WHERE task_id=?").get(task.id).n).toBe(2);
     }

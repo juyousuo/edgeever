@@ -14,10 +14,10 @@ test("local D1: atomic races and indexed cumulative reads as unrelated tasks gro
     compatibilityDate: "2026-07-14", host: "127.0.0.1", d1Databases: ["SMALL", "LARGE"],
   });
   const alice = { userId: "alice", museId: "muse-alice", messengerSenderId: "sender-alice", conversationId: "thread-alice", manager: false };
-  const bob = { userId: "bob", museId: "muse-bob", messengerSenderId: "sender-bob", conversationId: "thread-bob", manager: false };
+  const bob = { userId: "bob", museId: "muse-bob", messengerSenderId: "sender-bob", conversationId: "thread-team", manager: true };
   const managers = ["lead-a", "lead-b"].map((userId) => ({ userId, museId: "muse-" + userId, messengerSenderId: "sender-" + userId, conversationId: "thread-team", manager: true }));
   const enrollment = { projectId: "fixture-project", intakeEnabled: true, members: [...managers, alice, bob,
-    { ...bob, userId: "unrelated", museId: "muse-unrelated", messengerSenderId: "sender-unrelated" }] };
+    { ...alice, userId: "unrelated", museId: "muse-unrelated", messengerSenderId: "sender-unrelated" }] };
   const reader = { enrollment, member: alice };
   const [actor, otherManager] = managers.map((member) => ({ enrollment, member }));
   const readCosts = [];
@@ -80,7 +80,7 @@ test("local D1: atomic races and indexed cumulative reads as unrelated tasks gro
         const { task } = await createTeamHubTask(db, actor, assignmentInput), sharedId = crypto.randomUUID();
         const attempts = await Promise.allSettled([
           mutateTeamHubTask(db, actor, task.id, "assigned", { requestId: sharedId, expectedRevision: 1, assigneeId: "bob" }),
-          mutateTeamHubTask(db, otherManager, task.id, "assigned", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "unrelated" }),
+          mutateTeamHubTask(db, otherManager, task.id, "assigned", { requestId: sharedId, expectedRevision: competingRevision, assigneeId: "lead-b" }),
         ]);
         expect(attempts.filter((r) => r.status === "fulfilled")).toHaveLength(1);
         expect(attempts.filter((r) => r.status === "rejected")[0].reason.status).toBe(409);

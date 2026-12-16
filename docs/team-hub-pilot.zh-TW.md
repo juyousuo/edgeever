@@ -26,7 +26,7 @@ Ben 於 2026-12-15 確認：Marshall、Julian 各自在自己的 **Muse Space** 
   瀏覽器 Cookie、原生核准裝置與顯示名稱均不是團隊身分。
 - 登記由維運者提供；宿主不能自行註冊。每個受邀使用者只配一個 Muse、公鑰、
   Messenger sender ID 與指定對話。每次請求及業務寫入都檢查使用者停權狀態。
-- 只有登記為管理者（`manager: true`）的成員可建單與指派，領單只限接手人。
+- 只有登記為管理者（`manager: true`）的成員可建單、指派及擔任接手人，領單只限接手人。
   在 Messenger 回報的員工不需登記、帳號或金鑰，也不能直接操作中樞。
 - 領單只記錄接手，不啟動 Coding Agent，不授權 merge、部署或權限變更。
 - 未設定兩個環境變數時入口關閉。將 `intakeEnabled` 改為 `false` 會停止建單、
@@ -84,7 +84,8 @@ Ben 於 2026-12-15 確認：Marshall、Julian 各自在自己的 **Muse Space** 
 範例佔位符不能啟用服務。登記最多 20 人；使用者、公鑰、Muse 與 Messenger
 sender ID 不得重複；處理同一個對話的管理者，`conversationId` 填同一個值。
 管理者可查看所登記專案的任務、建單，也可指派其他管理者建立的任務，但不能代領。
-一般成員只能看接手或受邀協作的任務，不能建單或指派。指定未受邀或已停權的人會失敗。
+一般成員只能看受邀協作的任務，不能建單、指派或擔任接手人。指定未受邀、已停權的人，
+或指定非管理者接手，都會失敗。接手人失去管理者身分後不能領單，須由其他管理者改派。
 
 ## Muse 宿主合約
 
@@ -138,8 +139,8 @@ GET 重複讀取仍查即時停權，但不寫證明紀錄，不因狀態輪詢�
 | 建單 | `POST /tasks` / `createConfirmedTask` | 限管理者。新單 201；同一來源重送 200 並標 `replayed`；內容不符，或另一位管理者已用不同摘要建單，回 409 |
 | 找回建單 | `POST /tasks/recover` / `recoverSource` | 以原 `sourceMessageId` 找回原單，包括其他管理者建立的單；無權查看者 404，不建新單 |
 | 查單／查列表 | `GET /tasks/:id`、`GET /tasks` / `getTask`、`listTasks` | 不相關任務 404；每頁最多 50，下一頁走 `/tasks/after/:cursor` |
-| 指派 | `POST /tasks/:id/assign` / `assignTask` | 任一管理者可指派未領單；未指定即待分派，不廣播 |
-| 領單 | `POST /tasks/:id/claim` / `claimTask` | 只有接手人的 Muse 可領；不同競爭請求只有一筆改變狀態 |
+| 指派 | `POST /tasks/:id/assign` / `assignTask` | 任一管理者可把未領單指派給管理者，指定其他人回 403；未指定即待分派，不廣播 |
+| 領單 | `POST /tasks/:id/claim` / `claimTask` | 只有接手的管理者本人的 Muse 可領；不同競爭請求只有一筆改變狀態 |
 | 回查操作 | `GET /tasks/:id/operations/:requestId` / `getOperation` | 回原操作的 actor、版本與狀態；不執行動作 |
 
 表內路徑均以 `/api/team-hub/v1` 為前綴。指派與領單傳送預先保存的 UUID

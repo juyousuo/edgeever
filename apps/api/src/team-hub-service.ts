@@ -24,6 +24,11 @@ function requireIntake(actor: TeamHubActor) {
 function requireInvited(actor: TeamHubActor, ids: string[]) {
   if (ids.some((id) => !actor.enrollment.members.some((m) => m.userId === id))) throw forbidden();
 }
+/** Only managers take tasks. Checked again on claim, so losing the role also
+ * ends an existing assignment's claim permission until a manager reassigns it. */
+function requireManagerAssignee(actor: TeamHubActor, id: string | null) {
+  if (id && !actor.enrollment.members.some((m) => m.userId === id && m.manager)) throw forbidden();
+}
 function activeGuard(ids: string[]) {
   const unique = [...new Set(ids)];
   return {
@@ -106,7 +111,8 @@ export async function createTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor
     throw new AppError("team_hub_confirmation_required", "A distinct confirmation of this exact draft is required.", 400);
   }
   const targets = [...input.collaboratorIds, ...(input.assigneeId ? [input.assigneeId] : [])];
-  requireInvited(actor, targets);
+  requireInvited(actor, input.collaboratorIds);
+  requireManagerAssignee(actor, input.assigneeId);
   const normalized = { ...input, collaboratorIds: [...input.collaboratorIds].sort() };
   const digest = await sha256(JSON.stringify(normalized));
   const id = createId("th"), requestId = crypto.randomUUID(), now = isoNow();
@@ -133,8 +139,8 @@ export async function createTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor
 }
 
 /** Assignment and claim are independent permissions: any manager may assign,
- * only the assignee may claim. Claim records ownership; it does not authorize
- * or execute a Coding Agent. */
+ * only the assigned manager may claim. Claim records ownership; it does not
+ * authorize or execute a Coding Agent. */
 export async function mutateTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor, taskId: string, action: "assigned" | "claimed", input: TeamHubOperation | TeamHubAssign) {
   requireIntake(actor);
   const current = await visibleTask(db, actor, taskId);
@@ -150,7 +156,7 @@ export async function mutateTeamHubTask(db: DatabaseAdapter, actor: TeamHubActor
     return { task: await getTeamHubTask(db, actor, taskId), operation: publicOperation(previous), replayed: true };
   }
   const assigneeId = action === "assigned" ? (input as TeamHubAssign).assigneeId : current.assignee_id;
-  requireInvited(actor, assigneeId ? [assigneeId] : []);
+  requireManagerAssignee(actor, assigneeId);
   const guard = activeGuard([actor.member.userId, ...(assigneeId ? [assigneeId] : [])]);
   // A request ID identifies the logical operation, not this attempt. A failed
   // racing attempt must never reuse the winner's membership/event write guard.
