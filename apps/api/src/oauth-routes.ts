@@ -35,7 +35,8 @@ const CODE_BYTES = 32;
 const API_TOKEN_BYTES = 32;
 const API_TOKEN_PREFIX = "eev";
 const MAX_CLIENTS = 1000;
-const MAX_REDIRECT_URIS = 5;
+// Gemini registers six callbacks in a single request.
+const MAX_REDIRECT_URIS = 10;
 const MAX_CLIENT_NAME_LENGTH = 80;
 
 /** Redirect URIs every client may use without extra configuration. */
@@ -43,6 +44,23 @@ export const DEFAULT_ALLOWED_REDIRECT_URIS = [
   "https://claude.ai/api/mcp/auth_callback",
   "https://claude.com/api/mcp/auth_callback",
 ] as const;
+
+/**
+ * Gemini custom apps call back through Google's OAuth relay. One registration
+ * lists /r/ and /a/ on the production, sandbox and test hosts:
+ * https://developers.google.com/connected-apps/mcp/oauth
+ *
+ * The relay also forwards /r/<project-id> to any Google Cloud project, so only
+ * Gemini's own `user_bound_custom-mcp-` form is allowed. The raw string is
+ * matched, which leaves no room for ports, userinfo, queries or dot segments.
+ */
+const GEMINI_RELAY_REDIRECT_PATTERN =
+  /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ra]\/user_bound_custom-mcp-[A-Za-z0-9_-]{1,256}$/;
+
+export const isGeminiRelayRedirect = (value: string) => GEMINI_RELAY_REDIRECT_PATTERN.test(value);
+
+/** Every client is public: it proves itself with PKCE, never with a secret. */
+const REPLACEABLE_AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 
 export const READ_ONLY_SCOPES = ALL_TOKEN_SCOPES.filter((scope) => scope.startsWith("read:")) as TokenScope[];
 
@@ -117,7 +135,7 @@ const isLoopbackRedirect = (value: string) => {
 export const isAllowedRedirectUri = (value: string, extraAllowed: string | undefined) => {
   if (typeof value !== "string" || value.length > 2048) return false;
   if ((DEFAULT_ALLOWED_REDIRECT_URIS as readonly string[]).includes(value)) return true;
-  if (isLoopbackRedirect(value)) return true;
+  if (isLoopbackRedirect(value) || isGeminiRelayRedirect(value)) return true;
   const extra = (extraAllowed ?? "")
     .split(",")
     .map((entry) => entry.trim())
@@ -193,6 +211,17 @@ const redirectWith = (redirectUri: string, params: Record<string, string>) => {
     if (value) url.searchParams.set(key, value);
   }
   return url.toString();
+};
+
+/** Reads client_id from an HTTP Basic header, for clients that send it there. */
+const basicAuthClientId = (context: AppContext) => {
+  const match = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(context.req.header("Authorization") ?? "");
+  if (!match) return "";
+  try {
+    return decodeURIComponent(atob(match[1]).split(":")[0] ?? "");
+  } catch {
+    return "";
+  }
 };
 
 const readAuthorizeParams = (source: Record<string, string | undefined>): AuthorizeParams => ({
@@ -372,7 +401,7 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
       || redirectUris.length > MAX_REDIRECT_URIS
       || redirectUris.some((uri) => typeof uri !== "string")
     ) {
-      return oauthJsonError(context, "invalid_redirect_uri", "redirect_uris must list 1 to 5 URIs.");
+      return oauthJsonError(context, "invalid_redirect_uri", `redirect_uris must list 1 to ${MAX_REDIRECT_URIS} URIs.`);
     }
     const rejected = (redirectUris as string[]).filter(
       (uri) => !isAllowedRedirectUri(uri, context.env.EDGE_EVER_OAUTH_REDIRECT_URIS),
@@ -385,30 +414,52 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
       );
     }
 
+    // Gemini asks for client_secret_post. RFC 7591 section 3.2.1 lets the server
+    // replace requested metadata, so the response below registers it as a public
+    // client and issues no secret. PKCE (S256) stays mandatory for everyone.
     const authMethod = body.token_endpoint_auth_method;
-    if (authMethod !== undefined && authMethod !== "none") {
+    if (authMethod !== undefined && !REPLACEABLE_AUTH_METHODS.includes(authMethod as string)) {
       return oauthJsonError(context, "invalid_client_metadata", "Only public clients (token_endpoint_auth_method=none) are supported.");
     }
 
-    const count = await context.env.storage.db.prepare(
-      `SELECT COUNT(*) AS total FROM oauth_clients`,
-    ).first<{ total: number }>();
-    if ((count?.total ?? 0) >= MAX_CLIENTS) {
-      return oauthJsonError(context, "invalid_client_metadata", "Too many registered clients.", 429);
-    }
-
+    const db = context.env.storage.db;
     const rawName = typeof body.client_name === "string" ? body.client_name.trim() : "";
-    const clientName = (rawName || "MCP client").slice(0, MAX_CLIENT_NAME_LENGTH);
-    const clientId = createId("oac");
-    const now = isoNow();
-    await context.env.storage.db.prepare(
-      `INSERT INTO oauth_clients (id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)`,
-    ).bind(clientId, clientName, JSON.stringify(redirectUris), now).run();
+    const fallbackName = (redirectUris as string[]).every(isGeminiRelayRedirect) ? "Gemini" : "MCP client";
+    const clientName = (rawName || fallbackName).slice(0, MAX_CLIENT_NAME_LENGTH);
+    const redirectUrisJson = JSON.stringify(redirectUris);
+
+    // Some clients register again on every retry. Public clients hold no secret,
+    // so an identical registration gets the client_id it already has, and the cap
+    // counts distinct clients. Otherwise one looping client locks out all others.
+    const existing = await db.prepare(
+      `SELECT id, created_at FROM oauth_clients
+       WHERE client_name = ? AND redirect_uris_json = ?
+       ORDER BY created_at DESC LIMIT 1`,
+    ).bind(clientName, redirectUrisJson).first<{ id: string; created_at: string }>();
+
+    let clientId: string;
+    let issuedAt: string;
+    if (existing) {
+      clientId = existing.id;
+      issuedAt = existing.created_at;
+    } else {
+      const count = await db.prepare(
+        `SELECT COUNT(*) AS total FROM (SELECT DISTINCT client_name, redirect_uris_json FROM oauth_clients)`,
+      ).first<{ total: number }>();
+      if ((count?.total ?? 0) >= MAX_CLIENTS) {
+        return oauthJsonError(context, "invalid_client_metadata", "Too many registered clients.", 429);
+      }
+      clientId = createId("oac");
+      issuedAt = isoNow();
+      await db.prepare(
+        `INSERT INTO oauth_clients (id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)`,
+      ).bind(clientId, clientName, redirectUrisJson, issuedAt).run();
+    }
 
     context.header("Cache-Control", "no-store");
     return context.json({
       client_id: clientId,
-      client_id_issued_at: Math.floor(Date.parse(now) / 1000),
+      client_id_issued_at: Math.floor(Date.parse(issuedAt) / 1000),
       client_name: clientName,
       redirect_uris: redirectUris,
       grant_types: ["authorization_code"],
@@ -492,14 +543,20 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
     ]);
 
     const callback = redirectWith(params.redirectUri, { code, state: params.state, iss: issuer });
-    // Codync's HTTPS callback redirects again to its app scheme. End the form
-    // POST here so the user opens that chain as a new navigation, without
-    // relaxing form-action. Registration and exact redirect validation still apply.
-    if (params.redirectUri === "https://api.codync.dev/v1/oauth/callback") {
-      return htmlPage(context, "回到 Codync", `
+    // Codync's HTTPS callback redirects again to its app scheme, and Google's
+    // relay redirects again to Gemini. Browsers apply form-action to that whole
+    // chain, so end the form POST here and let the user open it as a new
+    // navigation, without relaxing form-action. Registration and exact redirect
+    // validation still apply.
+    const returnApp = params.redirectUri === "https://api.codync.dev/v1/oauth/callback"
+      ? "Codync"
+      : isGeminiRelayRedirect(params.redirectUri) ? "Gemini" : null;
+    if (returnApp) {
+      const openHint = returnApp === "Codync" ? "若瀏覽器詢問是否開啟 Codync，請選擇「開啟」。" : "";
+      return htmlPage(context, `回到 ${returnApp}`, `
 <h1>EdgeEver 已核准授權</h1>
-<p>請按下方按鈕完成連線。若瀏覽器詢問是否開啟 Codync，請選擇「開啟」。</p>
-<p><a href="${escapeHtml(callback)}" rel="noreferrer" style="display:inline-block;padding:12px 20px;border-radius:8px;background:#07130b;color:#fff;text-decoration:none;font-weight:600">回到 Codync</a></p>`);
+<p>請按下方按鈕完成連線。${openHint}</p>
+<p><a href="${escapeHtml(callback)}" rel="noreferrer" style="display:inline-block;padding:12px 20px;border-radius:8px;background:#07130b;color:#fff;text-decoration:none;font-weight:600">回到 ${returnApp}</a></p>`);
     }
     return context.redirect(callback, 302);
   });
@@ -525,7 +582,8 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
     }
     const code = values.code ?? "";
     const verifier = values.code_verifier ?? "";
-    if (!code || !values.redirect_uri || !values.client_id) {
+    const clientId = values.client_id || basicAuthClientId(context);
+    if (!code || !values.redirect_uri || !clientId) {
       return oauthJsonError(context, "invalid_request", "code, redirect_uri and client_id are required.");
     }
     if (!PKCE_VERIFIER_PATTERN.test(verifier)) {
@@ -546,7 +604,7 @@ export const registerOAuthRoutes = (app: Hono<AppEnv>, dependencies: OAuthRouteD
       !row
       || row.used_at
       || Date.parse(row.expires_at) <= Date.now()
-      || row.client_id !== values.client_id
+      || row.client_id !== clientId
       || row.redirect_uri !== values.redirect_uri
       || (await pkceS256(verifier)) !== row.code_challenge
     ) {
