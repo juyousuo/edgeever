@@ -1,0 +1,79 @@
+name: "Verify EdgeEver #24 v2.57.0 without deploy"
+run-name: "EdgeEver #24 — 10c68aa8 / c33a7de — verify only"
+on:
+  push:
+    tags: [verify-edgeever24-10c68aa8]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'juyousuo/edgeever' && github.ref == 'refs/tags/verify-edgeever24-10c68aa8'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PR_HEAD: 10c68aa83cdae33edd9172101b1991c0edba1efc
+      UPSTREAM_TARGET: 012489849afc026b32dac9562e6307c2d334e8df
+      EXPECTED_TREE: c33a7de201956c179791ca2f216aac370782c5fe
+    steps:
+      - name: Verify and prepare the exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          git init --quiet "$RUNNER_TEMP/edgeever-candidate"
+          cd "$RUNNER_TEMP/edgeever-candidate"
+          git remote add origin https://github.com/juyousuo/edgeever.git
+          git remote add upstream https://github.com/tianma-if/edgeever.git
+          git -c protocol.version=2 fetch --no-tags --filter=blob:none origin refs/pull/24/head:refs/heads/pr24-locked
+          test "$(git rev-parse refs/heads/pr24-locked)" = "$PR_HEAD"
+          git -c protocol.version=2 fetch --no-tags --filter=blob:none upstream refs/tags/v2.57.0:refs/tags/verify-v2.57.0
+          test "$(git rev-parse 'refs/tags/verify-v2.57.0^{commit}')" = "$UPSTREAM_TARGET"
+          git checkout --quiet --detach "$PR_HEAD"
+          git config user.name 'EdgeEver isolated CI'
+          git config user.email 'noreply@example.invalid'
+          helper="$RUNNER_TEMP/prepare-upstream-sync.mjs"
+          git show "${UPSTREAM_TARGET}:scripts/prepare-upstream-sync.mjs" > "$helper"
+          EDGE_SYNC_ALIGN_MODE=merge EDGE_SYNC_BASE_COMMIT=HEAD EDGE_SYNC_TARGET_COMMIT="$UPSTREAM_TARGET" node "$helper" prepare
+          actual="$(git write-tree)"
+          test "$actual" = "$EXPECTED_TREE"
+          printf 'PR HEAD: %s\nUpstream: %s\nCandidate tree: %s\n' "$PR_HEAD" "$UPSTREAM_TARGET" "$actual"
+          printf 'PR HEAD: `%s` · v2.57.0: `%s` · tree: `%s`\n' "$PR_HEAD" "$UPSTREAM_TARGET" "$actual" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install project-pinned Bun
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/edgeever-candidate"
+          test "$(node -p 'require("./package.json").packageManager')" = 'bun@1.3.14'
+          dest="$RUNNER_TEMP/edgeever-bun"
+          mkdir -p "$dest/bin"
+          file="$(cd "$dest" && npm pack --registry=https://registry.npmjs.org @oven/bun-linux-x64@1.3.14 --silent)"
+          tar -xzf "$dest/$file" -C "$dest" package/bin/bun
+          install -m 755 "$dest/package/bin/bun" "$dest/bin/bun"
+          test "$("$dest/bin/bun" --version)" = 1.3.14
+          printf '%s\n' "$dest/bin" >> "$GITHUB_PATH"
+      - name: Verify customized merge (no publish or deploy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/edgeever-candidate"
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          for attempt in 1 2 3; do
+            if bun install --frozen-lockfile; then break; fi
+            if [[ "$attempt" = "3" ]]; then exit 1; fi
+            sleep "$((15 * attempt))"
+          done
+          bun run db:migrate:local
+          bun run test 2>&1 | tee "$RUNNER_TEMP/edgeever-test.log"
+          bun run typecheck
+          bun run build
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+      - name: Summarize tests and skips
+        if: always()
+        shell: bash
+        run: |
+          file="$RUNNER_TEMP/edgeever-test.log"
+          if [[ -f "$file" ]]; then
+            printf '\n### Result groups and skips\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^\(skip\)|^ [0-9]+ (pass|skip|fail)$|^Ran [0-9]+ tests ' "$file" | sort -u >> "$GITHUB_STEP_SUMMARY" || true
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
