@@ -1,64 +1,64 @@
 import { describe, expect, test } from "bun:test";
-import { createHash, generateKeyPairSync, verify } from "node:crypto";
-import { createTeamHubClient, teamHubDraftSha256 } from "./edgeever-team-hub-client.mjs";
+import { createHash } from "node:crypto";
+import { TEAM_HUB_TOKEN } from "../apps/api/src/team-hub-policy";
+import { createTeamHubClient, createTeamHubToken } from "./edgeever-team-hub-client.mjs";
 
-const keys = generateKeyPairSync("ed25519");
-const config = { origin: "https://team-hub.test", projectId: "synthetic-project", museId: "muse-alice", privateKey: keys.privateKey.export({ type: "pkcs8", format: "pem" }) };
-const taskId = "th_" + "a".repeat(32), requestId = "11111111-1111-4111-8111-111111111111";
+const { token } = createTeamHubToken();
+const config = { origin: "https://team-hub.test", token };
+const taskId = "th_" + "a".repeat(32), draftId = "thd_" + "b".repeat(32);
 
 describe("Team Hub Muse host client", () => {
-  test("signs exact requests independently verified by Node; never follows redirects or sends cookies", async () => {
+  test("sends the token only to the exact hub, never follows redirects or sends cookies", async () => {
     const requests = [];
     const client = createTeamHubClient(config, async (url, init) => {
-      requests.push({ url, init });
-      const h = init.headers;
-      const digest = createHash("sha256").update(init.body ?? "").digest("hex");
-      const proof = JSON.stringify(["edgeever-team-hub-v1", init.method, url, "application/json", config.projectId, config.museId,
-        h["x-team-hub-created"], h["x-team-hub-nonce"], digest]);
-      expect(verify(null, Buffer.from(proof), keys.publicKey, Buffer.from(h["x-team-hub-signature"], "base64url"))).toBe(true);
+      requests.push(init.method + " " + url);
+      expect(init.headers.Authorization).toBe("Bearer " + token);
+      expect(url).not.toContain(token);
       expect(init.redirect).toBe("error");
       expect(init.credentials).toBe("omit");
-      expect(Object.keys(h).some((name) => /cookie|authorization/i.test(name))).toBe(false);
       return Response.json({ fixture: true });
     });
-    expect(client.publicKey).toBe(keys.publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64url"));
-    await client.createConfirmedTask({ fixture: "synthetic only" });
+    await client.submitDraft({ fixture: "synthetic only" });
+    await client.getDraft(draftId);
     await client.recoverSource("original-message");
     await client.getTask(taskId);
-    await client.getOperation(taskId, requestId);
     await client.listTasks();
     await client.listTasks(taskId);
-    await client.assignTask(taskId, { requestId, expectedRevision: 1, assigneeId: "bob" });
-    await client.claimTask(taskId, { requestId, expectedRevision: 2 });
-    expect(requests).toHaveLength(8);
-    expect(new Set(requests.map(({ init }) => init.headers["x-team-hub-nonce"])).size).toBe(8);
-    expect(requests.at(-1).url).toBe(config.origin + "/api/team-hub/v1/tasks/" + taskId + "/claim");
+    const base = config.origin + "/api/team-hub/v1";
+    expect(requests).toEqual(["POST " + base + "/drafts", "GET " + base + "/drafts/" + draftId, "POST " + base + "/tasks/recover",
+      "GET " + base + "/tasks/" + taskId, "GET " + base + "/tasks", "GET " + base + "/tasks/after/" + taskId]);
   });
-  test("unknown mutation outcome and rejected requests never retry or generate a new operation", async () => {
+  test("offers no way to confirm, create, assign or claim", () => {
+    expect(Object.keys(createTeamHubClient(config)).sort()).toEqual(["getDraft", "getTask", "listTasks", "recoverSource", "submitDraft"]);
+  });
+  test("lost and rejected responses are reported once, without retry or the token", async () => {
     for (const response of [null, new Response("redirect", { status: 302 }), new Response("conflict", { status: 409 }), new Response("bad JSON", { status: 200 })]) {
       let calls = 0;
-      const client = createTeamHubClient(config, async () => { calls++; if (response === null) throw new Error("lost receipt"); return response; });
-      await expect(client.claimTask(taskId, { requestId, expectedRevision: 1 })).rejects.toThrow(/status|start work/);
+      const client = createTeamHubClient(config, async () => { calls++; if (response === null) throw new Error("lost receipt " + token); return response; });
+      const error = await client.submitDraft({ fixture: true }).catch((e) => e);
+      expect(error.message).toMatch(/Read the|same draft/);
+      expect(error.message).not.toContain(token);
       expect(calls).toBe(1);
     }
   });
-  test("rejects noncanonical authority, non-Ed25519 keys and route injection before any network call", async () => {
+  test("rejects noncanonical origins, other tokens and route injection before any network call", async () => {
     for (const origin of ["http://team-hub.test", "https://team-hub.test/", "https://team-hub.test/path", "https://owner@team-hub.test", "https://team-hub.test?x=1"]) {
       expect(() => createTeamHubClient({ ...config, origin })).toThrow();
     }
-    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
-    expect(() => createTeamHubClient({ ...config, privateKey: rsa.privateKey.export({ type: "pkcs8", format: "pem" }) })).toThrow(/Ed25519/);
+    for (const other of [undefined, "", "ever_note-token", token + "x", token + "\n"]) expect(() => createTeamHubClient({ ...config, token: other })).toThrow(/token/);
     let calls = 0;
     const client = createTeamHubClient(config, async () => { calls++; return Response.json({}); });
     expect(() => client.getTask("../memos")).toThrow();
-    expect(() => client.getOperation(taskId, "../../memos")).toThrow();
-    await expect(client.createConfirmedTask({ body: "x".repeat(17_000) })).rejects.toThrow(/large/);
+    expect(() => client.getDraft(taskId)).toThrow();
+    await expect(client.submitDraft({ body: "x".repeat(17_000) })).rejects.toThrow(/large/);
     expect(calls).toBe(0);
   });
-  test("draft hash is a fixed independent vector and does not constitute a confirmation", () => {
-    const input = { title: " Synthetic ", description: " Request ", assigneeId: "bob", collaboratorIds: ["z", "a"] };
-    const expected = createHash("sha256").update('{"title":"Synthetic","description":"Request","assigneeId":"bob","collaboratorIds":["a","z"]}').digest("hex");
-    expect(teamHubDraftSha256(input)).toBe(expected);
-    expect(input.collaboratorIds).toEqual(["z", "a"]);
+  test("each new token is different, accepted by the service format and paired with its own hash", () => {
+    const pairs = Array.from({ length: 20 }, createTeamHubToken);
+    expect(new Set(pairs.map((p) => p.token)).size).toBe(20);
+    for (const p of pairs) {
+      expect(p.token).toMatch(TEAM_HUB_TOKEN);
+      expect(p.tokenSha256).toBe(createHash("sha256").update(p.token).digest("hex"));
+    }
   });
 });

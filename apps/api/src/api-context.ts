@@ -42,7 +42,7 @@ export type Bindings = {
   EDGE_EVER_DEMO_RESET_CRON?: string;
   EDGE_EVER_LOCAL_DEMO_SEED?: string;
   EDGE_EVER_ALLOW_UNAUTHENTICATED?: string;
-  /** Isolated, opt-in Team Hub; contains public Muse keys and verified account bindings only. */
+  /** Isolated, opt-in Team Hub; contains Muse token hashes and verified account bindings only. */
   EDGE_EVER_TEAM_HUB_ORIGIN?: string;
   EDGE_EVER_TEAM_HUB_ENROLLMENT?: string;
   /** Required exact HTTPS origin and narrow enrollment; default is no WorkItem approval routes. */

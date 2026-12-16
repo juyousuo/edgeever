@@ -335,8 +335,8 @@ registerPublicTableFormRoutes(app, { isDemoMode: (...args) => isDemoMode(...args
 registerPublicPendingResourceRoutes(app);
 registerPublicPublishImageRoutes(app, { isDemoMode: (...args) => isDemoMode(...args) });
 
-// A separate signer and task store: generic note and approval credentials do
-// not become team membership. Keep this outside the personal /api/v1 guard.
+// A separate member token and task store: generic note and approval credentials
+// do not become team membership. Keep this outside the personal /api/v1 guard.
 app.route(TEAM_HUB_PATH, createTeamHubApp());
 
 registerAuthRoutes(app, {
