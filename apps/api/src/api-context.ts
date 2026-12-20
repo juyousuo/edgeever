@@ -5,7 +5,19 @@ import type { CloudflareStorageBindings } from "./cloudflare-storage-adapter";
 import type { StorageAdapter } from "./storage-contract";
 import type { PosterRenderRequest, requestPosterRender } from "./poster-render-service";
 
+export type CloudflareAiMarkdownResult =
+  | { format?: "markdown"; data?: string; markdown?: string; mimeType?: string; error?: undefined }
+  | { format: "error"; error: string; data?: undefined };
+
+export type CloudflareAiBinding = {
+  toMarkdown?: (
+    files: Array<{ name: string; blob: Blob }>,
+  ) => Promise<CloudflareAiMarkdownResult[] | CloudflareAiMarkdownResult>;
+};
+
 export type Bindings = {
+  /** Optional Cloudflare Workers AI binding used for native text-layer PDF-to-Markdown conversion. */
+  AI?: CloudflareAiBinding;
   /** Runtime driver for public-only egress; no platform-specific business logic. */
   publicNetworkFetch?: (input: string, init: RequestInit) => Promise<Response>;
   /** Optional connector registry override (primarily for tests); Cloudflare and Docker servers share the universal registry. */

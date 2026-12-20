@@ -15,6 +15,8 @@ const IMPORT_FILE_ACCEPT: Record<ImportFormat, string> = {
   obsidian: ".zip",
   spreadsheet: ".xlsx,.csv",
   docx: ".docx",
+  pptx: ".pptx",
+  pdf: ".pdf",
   markdown: ".md,.markdown",
 };
 

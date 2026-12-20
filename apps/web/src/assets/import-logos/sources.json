@@ -3,6 +3,12 @@
     "docx.svg": {
       "source": "custom"
     },
+    "pptx.svg": {
+      "source": "custom"
+    },
+    "pdf.svg": {
+      "source": "custom"
+    },
     "spreadsheet.svg": {
       "source": "custom"
     },

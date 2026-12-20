@@ -141,7 +141,15 @@ export class NoteImportController {
       const reader = new BrowserImportReader(id, this.snapshot.format, new BrowserImportIndex(id), path => { if (isCurrent()) this.update({ scanningPath: path }); });
       this.reader = reader;
       try {
-        const summary = await reader.scan(files, options);
+        const pdfExtractions = this.snapshot.format === "pdf"
+          ? await (await import("./pdf-pages")).extractBrowserPdfPages(
+            files,
+            isCurrent,
+            path => { if (isCurrent()) this.update({ scanningPath: path }); },
+          )
+          : undefined;
+        if (!isCurrent()) return;
+        const summary = await reader.scan(files, pdfExtractions ? { ...options, pdfExtractions } : options);
         if (!isCurrent()) return;
         const [folders, issues] = await Promise.all([reader.index.page<ImportNotebook>("notebook", 0, 30), reader.index.page<ImportIssue>("issue", 0, 20)]);
         if (isCurrent()) this.update({ phase: "ready", summary, folders, issues });
