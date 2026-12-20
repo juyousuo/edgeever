@@ -120,6 +120,62 @@ describe("native third-party import through the real API", () => {
     } finally { await reader.close(); db.close(); }
   });
 
+  test("PPTX and text-based PDF import directly into the selected notebook through the real API", async () => {
+    const { client, db } = await target();
+    const { notebook } = await client.createNotebook({ name: "Office & PDF import" });
+    const pngBytes = Uint8Array.from(
+      Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64"),
+    );
+    const writer = new ZipWriter(new Uint8ArrayWriter());
+    const enc = new TextEncoder();
+    for (const [name, content] of Object.entries({
+      "[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
+      "_rels/.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+      "ppt/presentation.xml": `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+      "ppt/slides/slide1.xml": `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>空間規劃簡報</a:t></a:r></a:p></p:txBody></p:sp><p:pic><p:nvPicPr><p:cNvPr id="4" name="P"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdImg"/></p:blipFill></p:pic></p:spTree></p:cSld></p:sld>`,
+      "ppt/slides/_rels/slide1.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>`,
+      "ppt/media/image1.png": pngBytes,
+    })) {
+      await writer.add(name, new Uint8ArrayReader(typeof content === "string" ? enc.encode(content) : content));
+    }
+    const pptxFile = new File([await writer.close()], "提案簡報.pptx");
+    const pptxIndex = new MemoryImportIndex();
+    const pptxReader = new NoteImportSession("pptx", [{ path: pptxFile.name, file: pptxFile }], pptxIndex);
+
+    const pdfRaw = Buffer.from(
+      "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 720 Td (First PDF page) Tj ET\nendstream\nendobj\n5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n6 0 obj\n<< /Length 45 >>\nstream\nBT /F1 12 Tf 72 720 Td (Second PDF page) Tj ET\nendstream\nendobj\n7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+      "latin1",
+    );
+    const pdfFile = new File([pdfRaw], "Specification.pdf");
+    const pdfIndex = new MemoryImportIndex();
+    const pdfReader = new NoteImportSession("pdf", [{ path: pdfFile.name, file: pdfFile }], pdfIndex);
+
+    try {
+      expect(await pptxReader.scan()).toMatchObject({ notes: 1, resources: 1, errors: 0 });
+      expect(await executeNoteImport({ reader: pptxReader, index: pptxIndex, client, parentId: notebook.id })).toMatchObject({ completed: 1, resources: 1, failed: 0 });
+      const [pptxRes] = await pptxIndex.page("result");
+      const { memo: pptxMemo } = await client.getMemo(pptxRes.memo.id);
+      expect(pptxMemo.title).toBe("提案簡報");
+      expect(pptxMemo.contentMarkdown).toContain("空間規劃簡報");
+      expect(pptxMemo.contentMarkdown).not.toContain("pptx:");
+      const uploadedUrl = Object.values(pptxRes.urls)[0];
+      expect(pptxMemo.contentJson.content.some(node => node.type === "image" && node.attrs.src === uploadedUrl)).toBe(true);
+
+      expect(await pdfReader.scan()).toMatchObject({ notes: 1, resources: 0, errors: 0 });
+      expect(await executeNoteImport({ reader: pdfReader, index: pdfIndex, client, parentId: notebook.id })).toMatchObject({ completed: 1, resources: 0, failed: 0 });
+      const [pdfRes] = await pdfIndex.page("result");
+      const { memo: pdfMemo } = await client.getMemo(pdfRes.memo.id);
+      expect(pdfMemo.title).toBe("Specification");
+      expect(pdfMemo.contentMarkdown).toContain("First PDF page");
+      expect(pdfMemo.contentMarkdown).toContain("Second PDF page");
+    } finally {
+      await pptxReader.close();
+      await pdfReader.close();
+      db.close();
+    }
+  });
+
   test("a lost spreadsheet create response resumes with the same shared records and completes the remaining sheets", async () => {
     const { client, db, intercept } = await target();
     db.exec("INSERT INTO ee_table_activation VALUES (1, 'sheet-import', 0, 0)");

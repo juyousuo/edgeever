@@ -7,8 +7,26 @@ import { getResourceRow, mapResource } from "./resource-service";
 import { assertNotebookAccess, type NotebookAccess } from "./token-notebook-access";
 
 export const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_DOCUMENT_EXTRACT_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_TEXT_READ_BYTES = 64 * 1024;
 export const MAX_TEXT_READ_BYTES = 256 * 1024;
+
+type ExtractableDocumentFormat = "docx" | "pptx" | "xlsx" | "pdf";
+
+const DOCUMENT_MIME_TO_FORMAT = new Map<string, ExtractableDocumentFormat>([
+  ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx"],
+  ["application/vnd.openxmlformats-officedocument.presentationml.slideshow", "pptx"],
+  ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"],
+  ["application/pdf", "pdf"],
+]);
+
+const DOCUMENT_EXT_TO_FORMAT = new Map<string, ExtractableDocumentFormat>([
+  ["docx", "docx"],
+  ["pptx", "pptx"],
+  ["xlsx", "xlsx"],
+  ["pdf", "pdf"],
+]);
 
 const INLINE_IMAGE_MIME_TYPES = new Set([
   "image/png",
@@ -85,6 +103,9 @@ export type ReadResourceResult =
     mode: "unavailable";
     reason:
       | "image_too_large"
+      | "document_too_large"
+      | "no_text_layer"
+      | "invalid_document"
       | "unsupported_media_type"
       | "binary_content"
       | "non_utf8_content"
@@ -110,6 +131,20 @@ export const isInlineTextResource = (mimeType: string, filename: string | null):
   }
 
   return false;
+};
+
+export const detectExtractableDocumentFormat = (
+  mimeType: string,
+  filename: string | null,
+): ExtractableDocumentFormat | null => {
+  const normalizedMime = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  const fromMime = DOCUMENT_MIME_TO_FORMAT.get(normalizedMime);
+  if (fromMime) return fromMime;
+  if (!normalizedMime || normalizedMime === "application/octet-stream" || normalizedMime === "application/zip") {
+    const ext = /\.([a-z0-9]+)$/i.exec((filename ?? "").trim())?.[1]?.toLowerCase();
+    if (ext && DOCUMENT_EXT_TO_FORMAT.has(ext)) return DOCUMENT_EXT_TO_FORMAT.get(ext)!;
+  }
+  return null;
 };
 
 /**
@@ -423,6 +458,184 @@ export const readWorkspaceResource = async (
       mode: "text",
       resource,
       mimeType,
+      encoding: "utf-8",
+      text,
+      offset,
+      bytesRead,
+      totalBytes,
+      truncated: hasMore,
+      hasMore,
+      nextOffset: hasMore ? offset + bytesRead : null,
+    };
+  }
+
+  const documentFormat = detectExtractableDocumentFormat(mimeType, row.filename);
+  if (documentFormat) {
+    if (row.byte_size <= 0) {
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "empty_resource",
+        message: "This document resource is empty.",
+        resource,
+        canDownload: false,
+      };
+    }
+    if (row.byte_size > MAX_DOCUMENT_EXTRACT_BYTES) {
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "document_too_large",
+        message: `Document exceeds the 16 MiB inline extraction limit (${row.byte_size} bytes). Call create_resource_download_url to download it locally.`,
+        resource,
+        canDownload: true,
+        maxBytes: MAX_DOCUMENT_EXTRACT_BYTES,
+      };
+    }
+
+    const storage = await resolveObjectStorage(context.env, row.storage_config_id);
+    const object = await storage.store.get(row.object_key);
+    if (!object) {
+      throw new AppError("not_found", "Resource object not found", 404);
+    }
+    if (object.size > MAX_DOCUMENT_EXTRACT_BYTES) {
+      await object.body.cancel().catch(() => undefined);
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "document_too_large",
+        message: `Document exceeds the 16 MiB inline extraction limit (${object.size} bytes). Call create_resource_download_url to download it locally.`,
+        resource,
+        canDownload: true,
+        maxBytes: MAX_DOCUMENT_EXTRACT_BYTES,
+      };
+    }
+
+    const { bytes, overflowed } = await readBoundedStream(object.body, MAX_DOCUMENT_EXTRACT_BYTES, true);
+    if (overflowed) {
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "document_too_large",
+        message: "Document exceeds the 16 MiB inline extraction limit. Call create_resource_download_url to download it locally.",
+        resource,
+        canDownload: true,
+        maxBytes: MAX_DOCUMENT_EXTRACT_BYTES,
+      };
+    }
+    if (bytes.byteLength === 0) {
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "empty_resource",
+        message: "This document resource is empty.",
+        resource,
+        canDownload: false,
+      };
+    }
+
+    let markdown: string | undefined;
+    if (documentFormat === "pdf" && typeof context.env.AI?.toMarkdown === "function") {
+      try {
+        const aiResult = await context.env.AI.toMarkdown([
+          {
+            name: row.filename?.trim() || `${resource.id}.pdf`,
+            blob: new Blob([new Uint8Array(bytes)], { type: "application/pdf" }),
+          },
+        ]);
+        const entry = Array.isArray(aiResult) ? aiResult[0] : aiResult;
+        if (entry && entry.format !== "error") {
+          const textCandidate = typeof entry.data === "string"
+            ? entry.data
+            : typeof entry.markdown === "string"
+              ? entry.markdown
+              : undefined;
+          if (textCandidate !== undefined && textCandidate.trim().length > 0) {
+            markdown = textCandidate.trim();
+          }
+        }
+      } catch {
+        // Fall back to the pure-JS PDF text-layer extractor when Workers AI is unbound or fails.
+      }
+    }
+
+    if (markdown === undefined) {
+      try {
+        const { extractDocumentMarkdown } = await import("@edgeever/shared/note-import/document-markdown");
+        markdown = await extractDocumentMarkdown({ bytes, format: documentFormat });
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (code === "pdfNoTextLayer") {
+          return {
+            available: false,
+            mode: "unavailable",
+            reason: "no_text_layer",
+            message: "This PDF has no extractable text layer (for example, a scanned image or drawing). Call create_resource_download_url to download it locally.",
+            resource,
+            canDownload: true,
+          };
+        }
+        return {
+          available: false,
+          mode: "unavailable",
+          reason: "invalid_document",
+          message: "This document could not be parsed (it may be encrypted, password-protected, or damaged). Call create_resource_download_url to download it locally.",
+          resource,
+          canDownload: true,
+        };
+      }
+    }
+
+    if (!markdown.trim()) {
+      return {
+        available: false,
+        mode: "unavailable",
+        reason: "no_text_layer",
+        message: "This document contains no extractable text. Call create_resource_download_url to download it locally.",
+        resource,
+        canDownload: true,
+      };
+    }
+
+    const fullBytes = new TextEncoder().encode(markdown);
+    const totalBytes = fullBytes.byteLength;
+    if (offset >= totalBytes) {
+      return {
+        available: true,
+        mode: "text",
+        resource,
+        mimeType: "text/markdown",
+        encoding: "utf-8",
+        text: "",
+        offset,
+        bytesRead: 0,
+        totalBytes,
+        truncated: false,
+        hasMore: false,
+        nextOffset: null,
+      };
+    }
+
+    const requestLength = Math.min(maxBytes, totalBytes - offset);
+    const fetchLength = Math.min(Math.max(requestLength, 4), totalBytes - offset);
+    const fetchedBytes = fullBytes.subarray(offset, offset + fetchLength);
+    const firstCharLength = fetchedBytes.byteLength > 0 ? utf8LeadSequenceLength(fetchedBytes[0]!) : 0;
+    const effectiveLimit = firstCharLength > requestLength
+      ? Math.min(firstCharLength, fetchedBytes.byteLength)
+      : Math.min(requestLength, fetchedBytes.byteLength);
+    const rawBytes = fetchedBytes.subarray(0, effectiveLimit);
+    const hasMoreRaw = offset + rawBytes.byteLength < totalBytes;
+    const alignedBytes = hasMoreRaw ? trimIncompleteTrailingUtf8(rawBytes) : rawBytes;
+    const decodable = offset > 0 ? skipLeadingUtf8Continuations(alignedBytes) : alignedBytes;
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(decodable);
+    const bytesRead = alignedBytes.byteLength;
+    const hasMore = offset + bytesRead < totalBytes;
+
+    return {
+      available: true,
+      mode: "text",
+      resource,
+      mimeType: "text/markdown",
       encoding: "utf-8",
       text,
       offset,

@@ -93,17 +93,22 @@ export class NoteImportSession {
   }
   async scan(signal?: AbortSignal, progress?: (path: string) => void): Promise<ImportSummary> {
     try {
-      if (this.format === "docx") {
-        const { readDocx } = await import("./docx");
+      if (this.format === "docx" || this.format === "pptx" || this.format === "pdf") {
+        const readDocument = this.format === "docx"
+          ? (await import("./docx")).readDocx
+          : this.format === "pptx"
+            ? (await import("./pptx")).readPptx
+            : (i: number, sources: ImportSources, index: ImportIndex, sig?: AbortSignal) =>
+                import("./pdf").then(({ readPdf }) => readPdf(i, sources, index, sig, this.options));
         for (const [i, { path }] of this.sources.files.entries()) {
           signal?.throwIfAborted();
           progress?.(path);
-          const document = await readDocx(i, this.sources, this.index, signal);
+          const document = await readDocument(i, this.sources, this.index, signal);
           if (!document) continue;
           const { entryKey, contentMarkdown, resources, references } = document;
           const note = { key: "", path, entryKey, notebookKey: "", title: stem(path), tags: [], resources, references };
           await this.saveNote(note);
-          await this.index.put("raw", `docx:${note.key}`, contentMarkdown);
+          await this.index.put("raw", `${this.format}:${note.key}`, contentMarkdown);
         }
         return this.summary();
       }
@@ -399,7 +404,7 @@ export class NoteImportSession {
     if (this.prepared?.note.key === key) return this.prepared;
     const note = await this.index.get<ImportNote>("note", key);
     if (!note) throw new Error("missingNote");
-    if (this.format === "flomo" || this.format === "docx") {
+    if (this.format === "flomo" || this.format === "docx" || this.format === "pptx" || this.format === "pdf") {
       const contentMarkdown = await this.index.get<string>("raw", `${this.format}:${key}`);
       if (contentMarkdown === undefined) throw new Error("missingNote");
       return { note, contentMarkdown };

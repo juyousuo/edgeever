@@ -3,10 +3,11 @@ import { Database } from "bun:sqlite";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from "@zip.js/zip.js/index-native.js";
 import { sha256 } from "./hash-utils.ts";
 import { fetchEdgeEverApp } from "./index.ts";
 import { COMPANION_MCP_TOOLS } from "./companion-tool-catalog.ts";
-import { MAX_INLINE_IMAGE_BYTES } from "./resource-read-service.ts";
+import { MAX_DOCUMENT_EXTRACT_BYTES, MAX_INLINE_IMAGE_BYTES } from "./resource-read-service.ts";
 import { RESOURCE_DOWNLOAD_OPEN_LIMIT } from "./resource-download-service.ts";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
 
@@ -26,7 +27,7 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
-const createInstance = async () => {
+const createInstance = async (extraEnvironment = {}) => {
   const directory = await mkdtemp(`${tmpdir()}/edgeever-resource-read-download-`);
   temporaryDirectories.push(directory);
   const sqlite = new Database(join(directory, "edgeever.sqlite"), { create: true });
@@ -68,6 +69,7 @@ const createInstance = async () => {
     storage,
     EDGE_EVER_AUTH_PASSWORD: "configured",
     EDGE_EVER_RUNTIME: "self-hosted-bun",
+    ...extraEnvironment,
   };
   const fetchApp = (path, init) => fetchEdgeEverApp(
     new Request(path.startsWith("http") ? path : `${ORIGIN}${path}`, init),
@@ -264,14 +266,161 @@ describe("MCP read_resource and create_resource_download_url", () => {
     const pdfRes = await instance.insertMemoWithResource({
       kind: "attachment",
       mimeType: "application/pdf",
-      filename: "report.pdf",
+      filename: "corrupt.pdf",
       bytes: Buffer.from("%PDF-1.7\nbody"),
     });
     const pdfResult = await instance.callTool("read_resource", { resourceId: pdfRes.resourceId });
     expect(pdfResult.structuredContent).toMatchObject({
       available: false,
       mode: "unavailable",
+      reason: "invalid_document",
+      canDownload: true,
+    });
+
+    const mp4Res = await instance.insertMemoWithResource({
+      kind: "attachment",
+      mimeType: "video/mp4",
+      filename: "demo.mp4",
+      bytes: Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]),
+    });
+    const mp4Result = await instance.callTool("read_resource", { resourceId: mp4Res.resourceId });
+    expect(mp4Result.structuredContent).toMatchObject({
+      available: false,
+      mode: "unavailable",
       reason: "unsupported_media_type",
+      canDownload: true,
+    });
+  });
+
+  test("extracts DOCX, PPTX, XLSX, and text-layer PDF resources as paginated UTF-8 Markdown with Workers AI and pure-JS fallback", async () => {
+    const aiCalls = [];
+    const instance = await createInstance({
+      AI: {
+        toMarkdown: async (files) => {
+          aiCalls.push(files.map(f => f.name));
+          if (files[0]?.name === "fallback.pdf") {
+            throw new Error("Simulated Workers AI outage");
+          }
+          return [{ name: files[0]?.name ?? "doc.pdf", mimeType: "application/pdf", format: "markdown", tokens: 12, data: "# Workers AI Extracted\n\n專案進度 100%" }];
+        },
+      },
+    });
+
+    // 1. Real DOCX fixture
+    const docxBytes = await readFile(new URL("../../../tests/fixtures/note-import/docx/温室记录.docx", import.meta.url));
+    const docxRes = await instance.insertMemoWithResource({
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      filename: "温室记录.docx",
+      bytes: docxBytes,
+    });
+    const docxOut = await instance.callTool("read_resource", { resourceId: docxRes.resourceId });
+    expect(docxOut.isError).toBe(false);
+    expect(docxOut.structuredContent).toMatchObject({
+      available: true,
+      mode: "text",
+      mimeType: "text/markdown",
+    });
+    expect(docxOut.structuredContent.text).toContain("每日上午复核温度和湿度。");
+    expect(aiCalls).toHaveLength(0);
+
+    // 2. Synthetic PPTX
+    const pptxWriter = new ZipWriter(new Uint8ArrayWriter());
+    const enc = new TextEncoder();
+    for (const [k, v] of Object.entries({
+      "[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
+      "_rels/.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+      "ppt/presentation.xml": `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+      "ppt/slides/slide1.xml": `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>週會簡報</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="B"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:t>完成 MarkItDown 整合</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+    })) {
+      await pptxWriter.add(k, new Uint8ArrayReader(enc.encode(v)));
+    }
+    const pptxRes = await instance.insertMemoWithResource({
+      mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      filename: "deck.pptx",
+      bytes: Buffer.from(await pptxWriter.close()),
+    });
+    const pptxOut = await instance.callTool("read_resource", { resourceId: pptxRes.resourceId });
+    expect(pptxOut.structuredContent).toMatchObject({ available: true, mode: "text", mimeType: "text/markdown" });
+    expect(pptxOut.structuredContent.text).toContain("## 週會簡報");
+    expect(pptxOut.structuredContent.text).toContain("- 完成 MarkItDown 整合");
+
+    // 3. Synthetic XLSX
+    const xlsxWriter = new ZipWriter(new Uint8ArrayWriter());
+    for (const [k, v] of Object.entries({
+      "[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>`,
+      "_rels/.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`,
+      "xl/workbook.xml": `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="排程" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/worksheets/sheet1.xml": `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>項目</t></is></c><c r="B1" t="inlineStr"><is><t>狀態</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>驗收</t></is></c><c r="B2" t="inlineStr"><is><t>通過</t></is></c></row></sheetData></worksheet>`,
+    })) {
+      await xlsxWriter.add(k, new Uint8ArrayReader(enc.encode(v)));
+    }
+    const xlsxRes = await instance.insertMemoWithResource({
+      mimeType: "application/octet-stream",
+      filename: "schedule.xlsx",
+      bytes: Buffer.from(await xlsxWriter.close()),
+    });
+    const xlsxOut = await instance.callTool("read_resource", { resourceId: xlsxRes.resourceId });
+    expect(xlsxOut.structuredContent.text).toContain("## 排程");
+    expect(xlsxOut.structuredContent.text).toContain("| 驗收 | 通過 |");
+
+    // 4. PDF via Cloudflare Workers AI binding + UTF-8 pagination
+    const minimalPdf = Buffer.from(
+      "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n5 0 obj\n<< /Length 36 >>\nstream\nBT /F1 12 Tf 72 720 Td (Fallback) Tj ET\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+      "latin1",
+    );
+    const aiPdfRes = await instance.insertMemoWithResource({
+      mimeType: "application/pdf",
+      filename: "ai-bound.pdf",
+      bytes: minimalPdf,
+    });
+    const page1 = await instance.callTool("read_resource", { resourceId: aiPdfRes.resourceId, offset: 0, maxBytes: 12 });
+    expect(page1.structuredContent.available).toBe(true);
+    expect(page1.structuredContent.hasMore).toBe(true);
+    const page2 = await instance.callTool("read_resource", { resourceId: aiPdfRes.resourceId, offset: page1.structuredContent.nextOffset });
+    expect(page1.structuredContent.text + page2.structuredContent.text).toBe("# Workers AI Extracted\n\n專案進度 100%");
+    expect(aiCalls).toEqual([["ai-bound.pdf"], ["ai-bound.pdf"]]);
+
+    // 5. PDF falls back to pure-JS extraction when Workers AI throws or is unbound
+    const fallbackPdfRes = await instance.insertMemoWithResource({
+      mimeType: "application/pdf",
+      filename: "fallback.pdf",
+      bytes: minimalPdf,
+    });
+    const fallbackOut = await instance.callTool("read_resource", { resourceId: fallbackPdfRes.resourceId });
+    expect(fallbackOut.structuredContent).toMatchObject({ available: true, mode: "text", mimeType: "text/markdown", text: "Fallback" });
+
+    // 6. Scanned PDF with no text layer returns no_text_layer without paid vision guessing
+    const scannedInstance = await createInstance();
+    const scannedPdf = Buffer.from(
+      "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 18 >>\nstream\nq 100 0 0 100 0 0 cm Q\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
+      "latin1",
+    );
+    const scannedRes = await scannedInstance.insertMemoWithResource({
+      mimeType: "application/pdf",
+      filename: "scan.pdf",
+      bytes: scannedPdf,
+    });
+    expect((await scannedInstance.callTool("read_resource", { resourceId: scannedRes.resourceId })).structuredContent).toMatchObject({
+      available: false,
+      mode: "unavailable",
+      reason: "no_text_layer",
+      canDownload: true,
+    });
+
+    // 7. Oversized >16 MiB document rejected before buffering
+    const hugeDocRes = await scannedInstance.insertMemoWithResource({
+      mimeType: "application/pdf",
+      filename: "huge.pdf",
+      bytes: minimalPdf,
+      declaredByteSize: MAX_DOCUMENT_EXTRACT_BYTES + 1,
+    });
+    expect((await scannedInstance.callTool("read_resource", { resourceId: hugeDocRes.resourceId })).structuredContent).toMatchObject({
+      available: false,
+      mode: "unavailable",
+      reason: "document_too_large",
+      maxBytes: MAX_DOCUMENT_EXTRACT_BYTES,
       canDownload: true,
     });
   });

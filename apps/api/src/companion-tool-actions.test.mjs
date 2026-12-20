@@ -783,6 +783,7 @@ describe("shared companion MCP adapter", () => {
     await addResource("res_img", "image", "image/png", "screenshot.png", largeImageBytes);
     await addResource("res_log", "attachment", "text/plain", "trace.log", new TextEncoder().encode("🚀".repeat(3000)));
     await addResource("res_pdf", "attachment", "application/pdf", "spec.pdf", new TextEncoder().encode("%PDF-1.7"));
+    await addResource("res_zip", "attachment", "application/zip", "archive.zip", new Uint8Array([0x50, 0x4b, 0x03, 0x04]));
 
     const run = { tools: [], todos: [], questions: [], pause: { ask: false } };
     const session = { calls: 0, consecutiveErrors: 0, lastErrorTool: "", noteRemaining: 10, metadataRemaining: 12000, imageReads: 0, cursor: null, inspected: {} };
@@ -820,9 +821,13 @@ describe("shared companion MCP adapter", () => {
     expect(exhausted.text).toBe("");
     expect(exhausted.nextOffset).toBeNull();
 
-    // PDF returns unavailable without suggesting create_resource_download_url.
+    // Corrupt PDF and unsupported archive return unavailable without suggesting create_resource_download_url.
     const pdfResult = await tools.read_resource.execute({ resourceId: "res_pdf" });
-    expect(pdfResult).toMatchObject({ available: false, mode: "unavailable", reason: "unsupported_media_type", canDownload: false });
+    expect(pdfResult).toMatchObject({ available: false, mode: "unavailable", reason: "invalid_document", canDownload: false });
     expect(pdfResult.message).not.toContain("create_resource_download_url");
+
+    const zipResult = await tools.read_resource.execute({ resourceId: "res_zip" });
+    expect(zipResult).toMatchObject({ available: false, mode: "unavailable", reason: "unsupported_media_type", canDownload: false });
+    expect(zipResult.message).not.toContain("create_resource_download_url");
   });
 });

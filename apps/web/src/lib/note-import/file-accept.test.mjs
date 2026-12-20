@@ -16,6 +16,8 @@ describe("getImportFileAccept", () => {
     expect(getImportFileAccept("flomo", macSafari)).toBe(".html,.htm,.zip");
     expect(getImportFileAccept("obsidian", macSafari)).toBe(".zip");
     expect(getImportFileAccept("docx", macSafari)).toBe(".docx");
+    expect(getImportFileAccept("pptx", macSafari)).toBe(".pptx");
+    expect(getImportFileAccept("pdf", macSafari)).toBe(".pdf");
     expect(getImportFileAccept("markdown", macSafari)).toBe(".md,.markdown");
   });
 
@@ -45,6 +47,8 @@ describe("getImportFileAccept", () => {
       expect(getImportFileAccept("siyuan", env)).toBe(".md,.markdown,.zip");
       expect(getImportFileAccept("flomo", env)).toBe(".html,.htm,.zip");
       expect(getImportFileAccept("obsidian", env)).toBe(".zip");
+      expect(getImportFileAccept("pptx", env)).toBe(".pptx");
+      expect(getImportFileAccept("pdf", env)).toBe(".pdf");
       expect(getImportFileAccept("markdown", env)).toBe(".md,.markdown");
     }
   });

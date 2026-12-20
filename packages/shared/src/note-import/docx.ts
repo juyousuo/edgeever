@@ -1,4 +1,4 @@
-import { BlobReader, type FileEntry } from "@zip.js/zip.js/index-native.js";
+import { BlobReader, Uint8ArrayReader, ZipReader, type FileEntry } from "@zip.js/zip.js/index-native.js";
 import sax, { type QualifiedTag } from "sax";
 import { detectPublishImageMimeType, PUBLISH_IMAGE_EXTENSIONS } from "../publish-image";
 import { invalidImportResourceSize } from "./metadata";
@@ -289,5 +289,31 @@ export async function readDocx(fileIndex: number, sources: ImportSources, index:
     signal?.throwIfAborted();
     const code = error instanceof Error && ["missingResource", "resourceSize", "noNotes", "invalidDocxImage"].includes(error.message) ? error.message : "invalidDocx";
     await addIssue(index, code, path);
+  }
+}
+
+export async function extractDocxMarkdownFromBytes(bytes: Uint8Array, signal?: AbortSignal): Promise<string> {
+  const reader = new ZipReader(new Uint8ArrayReader(bytes), { useWebWorkers: false });
+  const parts: Parts = new Map();
+  try {
+    for await (const entry of reader.getEntriesGenerator()) {
+      signal?.throwIfAborted();
+      if (entry.directory) continue;
+      const name = normalPath(entry.filename);
+      if (entry.encrypted || parts.has(name) || (entry.unixMode && (entry.unixMode & 0xf000) === 0xa000)) invalid();
+      parts.set(name, entry);
+    }
+    const root = await readRelations(parts, "", signal);
+    const main = [...root.values()].find(rel => rel.type === "officeDocument");
+    if (!main) invalid();
+    const documentPath = partPath("", main!);
+    await checkDocumentType(parts, documentPath, signal);
+    const relations = await readRelations(parts, documentPath, signal);
+    const style = [...relations.values()].find(rel => rel.type === "styles");
+    const styles = style && !style.external ? await readStyles(parts.get(partPath(documentPath, style)), signal) : new Map<string, Style>();
+    const warnings = new Set<string>();
+    return await readBody(parts.get(documentPath), styles, () => "", warnings, signal);
+  } finally {
+    await reader.close().catch(() => {});
   }
 }

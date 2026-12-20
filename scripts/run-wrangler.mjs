@@ -396,6 +396,13 @@ if (localDemoSeed && !["true", "false"].includes(localDemoSeed)) {
 config = configureDemoAssetRouting(config, demoMode === "true");
 
 const settings = parseToml(config);
+const workersAi = envValue("WORKERS_AI")?.toLowerCase();
+if (workersAi && !["true", "false"].includes(workersAi)) {
+  throw new Error("EDGE_EVER_WORKERS_AI must be true or false.");
+}
+if (workersAi === "true" || (isRemoteCommand && workersAi !== "false")) {
+  settings.ai ??= { binding: "AI" };
+}
 settings.vars = { ...settings.vars, ...Object.fromEntries(Object.entries(runtimeVars).filter(([, value]) => Boolean(value))) };
 if (isDeployCommand && envValue("DISABLE_MANAGED_WORK_ITEM_LANE") === "true") {
   for (const variables of [settings.vars, ...Object.values(settings.env ?? {}).map(env => env.vars)]) {
