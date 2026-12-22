@@ -118,7 +118,7 @@ export const generateDirectAiTextFetch = async (
       max_tokens: prepared.maxOutputTokens,
       system: prepared.system,
       messages: [{ role: "user", content: prepared.prompt }],
-      ...(prepared.temperature == null ? {} : { temperature: prepared.temperature }),
+      // Never send temperature: Claude Opus 4.7 and later models reject it with a 400. The AI SDK path strips it too.
     };
   } else if (prepared.provider === "google") {
     const modelId = prepared.modelId.replace(/^models\//, "");
