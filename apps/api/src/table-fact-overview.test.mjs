@@ -26,7 +26,7 @@ const LOG = [
   row("a1", "2026-01-05 09:00", "會議室", "決定", "櫃台登記"),
   row("a2", "2026-02-10 14:30", "會議室", "決定", "改成線上登記。取代 rec_a1"),
   row("a3", "2026-03-15 10:00", "會議室", "進度", "線上登記頁面做到一半"),
-  row("a4", "2026-03-16 10:00", "會議室", "決定", "[提案] 改成抽籤（取代 rec_a2）"),
+  row("a4", "2026-03-16 10:00", "會議室", "決定", "[提案] 改成抽籤。（取代 rec_a2）"),
   row("b1", "2026-01-08 08:00", "停車", "決定", "地下二樓"),
   row("b2", "2026-04-01 08:00", "訪客與貨車停車", "決定", "地下一樓。（取代：rec_b1；依據：主管會議）"),
   row("c1", "2026-01-20 09:00", "倉庫鑰匙", "決定", "[已作廢] 放在警衛室"),
@@ -66,34 +66,56 @@ const ids = (items) => items.map((item) => item.recordId.slice(4));
 describe("replacements written in a text", () => {
   const named = (text) => recordsNamedAfter(text, ["取代", "replaces"]);
 
-  test("are read as a note of its own, with one record ID or a list", () => {
+  test("are read as a complete note, with one record ID or a list", () => {
     for (const [text, ...found] of [
-      ["取代 rec_1a-2b｜依會議", "rec_1a-2b"], ["[已決定] 取代 rec_1 的待辦：改線上", "rec_1"], ["【已決定】[急] 取代：rec_1", "rec_1"],
-      ["改線上登記。（取代 rec_1；來源：會議）", "rec_1"], ["改線上登記。取代 rec_1 中「地點」一項", "rec_1"], ["改線上登記\n取代rec_1", "rec_1"],
-      ["取代rec_1、rec_2 和 rec_3 的做法", "rec_1", "rec_2", "rec_3"], ["（取代 rec_1, 取代 rec_2，取代 rec_3）", "rec_1", "rec_2", "rec_3"],
-      ["Approved. Replaces rec_1 and rec_2.", "rec_1", "rec_2"], ["Book online (replaces rec_1). Shall we tell them?", "rec_1"],
-      // A Chinese comma starts a new clause, and a question mark in an address asks nothing.
-      ["取代 rec_1，rec_2 照舊", "rec_1"], ["取代 rec_1，見 https://example.com/?page=2", "rec_1"],
+      ["取代 rec_1a-2b", "rec_1a-2b"], ["取代rec_1", "rec_1"], ["[已決定] 取代 rec_1｜依會議：改線上", "rec_1"], ["【已決定】[急] 取代：rec_1。改線上", "rec_1"],
+      ["改線上登記。（取代 rec_1；來源：會議）", "rec_1"], ["改線上登記。取代 rec_1", "rec_1"], ["改線上登記\n取代 rec_1 \n會議決定", "rec_1"], ["改線上。（取代 rec_1）（來源：會議）", "rec_1"], ["改線上（來源：會議）（取代 rec_1）", "rec_1"],
+      ["取代rec_1、rec_2 和 rec_3", "rec_1", "rec_2", "rec_3"], ["（取代 rec_1, 取代 rec_2，取代 rec_3）", "rec_1", "rec_2", "rec_3"],
+      ["Approved. Replaces rec_1 and rec_2.", "rec_1", "rec_2"], ["Book online. (Replaces rec_1). Shall we tell them?", "rec_1"], ["replaces rec_1; see https://example.com/?page=2", "rec_1"],
     ]) expect({ text, found: named(text) }).toEqual({ text, found });
   });
 
-  test("are not read out of a sentence, which can say no, if or whether", () => {
+  test("are not read out of a sentence that says more, before or behind them", () => {
     for (const text of [
       "不取代 rec_1", "不會再取代 rec_1", "不要取代 rec_1", "尚未取代 rec_1", "沒有取代 rec_1", "暫不考慮取代 rec_1", "（不再取代 rec_1）", "[已決定] 不會取代 rec_1",
-      "討論是否取代 rec_1", "（是否取代 rec_1 待議）", "可能取代 rec_1", "擬取代 rec_1", "未決：取代 rec_1", "如果通過，取代 rec_1", "是否依 [第 3 條] 取代 rec_1",
-      "取代 rec_1？", "取代 rec_1 嗎？", "取代 rec_1、rec_2？", "取代 rec_12，好不好？", "（取代 rec_1 還是保留？）", "Replaces rec_12?", "replaces rec_1, or not?",
+      "討論是否取代 rec_1", "（是否取代 rec_1）", "可能取代 rec_1", "擬取代 rec_1", "未決：取代 rec_1", "如果通過，取代 rec_1", "是否依 [第 3 條] 取代 rec_1",
+      "取代 rec_1？", "取代 rec_1?", "取代 rec_1 嗎", "取代 rec_1 嗎？", "取代 rec_1、rec_2？", "取代 rec_1、rec_2 嗎", "取代 rec_12，好不好？", "取代 rec_1 還是保留", "（取代 rec_1 還是保留？）",
+      "取代 rec_1 已否決", "取代 rec_1 待討論。", "取代 rec_1（待確認）", "取代 rec_1，尚未拍板", "取代 rec_1：否決", "取代 rec_1 的提案沒有通過", "取代 rec_1, 取代 rec_2 都不通過",
+      "擬改線上（取代 rec_1）", "如果通過就改線上（取代 rec_1；依會議）", "改線上。（取代 rec_1）已否決", "改線上。（取代 rec_1），尚未拍板", "Book online. (Replaces rec_1) was rejected", "Plan: book online (replaces rec_1)",
+      // Only a part is replaced, so the rest still applies.
+      "取代 rec_1 中「地點」一項", "取代 rec_1 的週末時段。其餘照舊",
+      "Replaces rec_12?", "replaces rec_1, or not?", "replaces rec_1 once approved", "Replaces rec_1 and rec_2 was rejected.",
       "never replaces rec_1", "This may replace rec_1", "whether it replaces rec_1", "Once approved, replaces rec_1", "misreplaces rec_1", "Replacesrec rec_1",
       "接續 rec_1", "見 rec_1", "取代舊做法，見 rec_1", "取代 10/21 的價格", "rec_1 被取代", "規則寫「取代 rec_1」時",
     ]) expect({ text, found: named(text) }).toEqual({ text, found: [] });
+  });
+
+  test("are told by what may stand next to them, not by a list of words that deny them", () => {
+    const signs = Array.from({ length: 0xffef - 0x20 }, (_, index) => String.fromCharCode(index + 0x20))
+      .filter((sign) => /[\p{L}\p{N}\p{P}\p{S}\p{Zs}]/u.test(sign));
+    expect(signs.length).toBeGreaterThan(50_000);
+    const counted = (toText) => signs.filter((sign) => named(toText(sign)).length).join("");
+    // In front of the note, in the middle of a text.
+    expect(counted((sign) => `前文${sign}取代 rec_1`)).toBe(";。；");
+    expect(counted((sign) => `前文${sign}（取代 rec_1）`)).toBe(");。）；");
+    // Behind it, with more text to come.
+    expect(counted((sign) => `取代 rec_1${sign}後文`)).toBe(";|。；｜");
+    expect(counted((sign) => `取代 rec_1 ${sign}後文`)).toBe(";|。；｜");
+    expect(counted((sign) => `（取代 rec_1）${sign}後文`)).toBe("(;|。（；｜");
+    for (const tail of ["嗎", "已否決", "還是保留", "未定", "作廢", "待核准", "再議", "不成立", "只是提案", "maybe", "pending", "x"]) {
+      // Latin letters right behind an ID would belong to it.
+      for (const gap of [...(/[a-z]/.test(tail) ? [] : [""]), " ", "　", "，", "、", "：", "—", "（", "「"]) expect({ tail, gap, found: named(`[已決定] 取代 rec_1、rec_2${gap}${tail}`) }).toEqual({ tail, gap, found: [] });
+    }
   });
 
   test("leave a decision in force that is only denied or discussed to be replaced", async () => {
     const { overview, call, memoId, summary } = await ready([
       row("p1", "2026-01-05 09:00", "會議室", "決定", "櫃台登記"), row("p2", "2026-02-05 09:00", "停車", "決定", "地下二樓"),
       row("p3", "2026-03-05 09:00", "會議室討論", "進度", "討論是否取代 rec_p1"), row("p4", "2026-03-06 09:00", "停車討論", "決定", "維持原案，不會再取代 rec_p2"),
+      row("p5", "2026-03-07 09:00", "停車提案", "進度", "取代 rec_p2 已否決"), row("p6", "2026-03-08 09:00", "會議室假日", "決定", "取代 rec_p1 的假日部分：假日不開放"),
     ]);
-    expect(summary).toMatchObject({ entries: 4, replacedEntries: 0 });
-    expect(await overview()).toMatchObject({ inForce: 4, leftOut: { replaced: 0, pending: 0, startingLater: 0 } });
+    expect(summary).toMatchObject({ entries: 6, replacedEntries: 0 });
+    expect(await overview()).toMatchObject({ inForce: 6, leftOut: { replaced: 0, pending: 0, startingLater: 0 } });
     for (const [subject, id] of [["會議室", "rec_p1"], ["停車", "rec_p2"]]) {
       const [fact] = (await call("query_table_facts", { memoId, subject })).facts;
       expect(fact.recordId).toBe(id);
@@ -159,7 +181,7 @@ describe("the overview", () => {
     const { overview } = await ready([
       row("x1", "2026-02-01 09:00", "A", "決定", `${"很長的一句話。".repeat(40)}`),
       row("y1", "2026-02-05 09:00", "B", "決定", "新的"),
-      row("y2", "2026-01-01 09:00", "B", "決定", "日期比較早（取代 rec_y1）"),
+      row("y2", "2026-01-01 09:00", "B", "決定", "日期比較早。（取代 rec_y1）"),
     ]);
     const page = await overview();
     expect([...page.items.find((item) => item.recordId === "rec_x1").value].length).toBe(120);
@@ -180,7 +202,7 @@ describe("the overview", () => {
         const links = Array.from({ length: pick(4) === 0 ? 1 + pick(2) : 0 }, () => `rec_${round}x${pick(size)}`);
         const open = pick(12) === 0 ? "[提案] " : pick(15) === 0 ? "[已作廢] " : "";
         return row(`${round}x${index}`, pick(30) === 0 ? "" : clock(minutes), pick(20) === 0 ? "" : `Topic ${pick(18)}`, ["決定", "進度", "教訓"][pick(3)],
-          `${open}v${index}${links.length ? `（取代 ${links.join("、")}）` : ""}${pick(9) === 0 ? `，接續 rec_${round}x${pick(size)}` : ""}`);
+          `${open}v${index}${links.length ? `。（取代 ${links.join("、")}）` : ""}${pick(9) === 0 ? `。接續 rec_${round}x${pick(size)}` : ""}`);
       });
       // The rules said again, without any of the index code: from the cells, straight in memory.
       const now = Date.now();
@@ -263,9 +285,9 @@ describe("keeping the overview current", () => {
     try {
       await context.overview();
       const { revision } = await context.call("get_table_records", { memoId: context.memoId, limit: 1 });
-      await request("add_table_record", { memoId: context.memoId, expectedRevision: revision, cells: { when: "2026-06-01 09:00", topic: "會議室", kind: "決定", said: "取代 rec_a2，改回櫃台" } });
+      await request("add_table_record", { memoId: context.memoId, expectedRevision: revision, cells: { when: "2026-06-01 09:00", topic: "會議室", kind: "決定", said: "取代 rec_a2。改回櫃台" } });
       const prepared = stored(context);
-      expect(JSON.parse(prepared.body_json).items[0]).toMatchObject({ value: "取代 rec_a2，改回櫃台", others: 1 });
+      expect(JSON.parse(prepared.body_json).items[0]).toMatchObject({ value: "取代 rec_a2。改回櫃台", others: 1 });
       context.log.length = 0;
       expect(await context.overview()).toMatchObject({ inForce: 5, leftOut: { replaced: 4, pending: 1 }, items: [{ subject: "會議室" }, {}, {}] });
       expect(context.log.filter((sql) => /table_fact|ee_table|memo_contents/.test(sql)).length).toBe(1);
@@ -296,12 +318,12 @@ describe("keeping the overview current", () => {
 
   test("changes by itself when an entry starts to apply", async () => {
     setSystemTime(new Date("2026-06-01T00:00:00Z"));
-    const context = await ready([row("a1", "2026-01-01 09:00", "Hours", "決定", "9 to 5"), row("a2", "2026-06-02 09:00", "Hours", "決定", "10 to 6 (replaces rec_a1)")]);
+    const context = await ready([row("a1", "2026-01-01 09:00", "Hours", "決定", "9 to 5"), row("a2", "2026-06-02 09:00", "Hours", "決定", "10 to 6. (replaces rec_a1)")]);
     expect(await context.overview()).toMatchObject({ items: [{ value: "9 to 5" }], leftOut: { replaced: 0, startingLater: 1 } });
     expect(stored(context).next_change_at).toBe("2026-06-02T01:00:00.000Z");
     expect(await refreshFactOverviews(context.db)).toEqual({ refreshed: 0 });
     setSystemTime(new Date("2026-06-02T01:00:00Z"));
-    expect((await context.overview()).items).toMatchObject([{ value: "10 to 6 (replaces rec_a1)" }]);
+    expect((await context.overview()).items).toMatchObject([{ value: "10 to 6. (replaces rec_a1)" }]);
     setSystemTime(new Date("2026-06-03T00:00:00Z"));
     expect(await refreshFactOverviews(context.db)).toEqual({ refreshed: 0 });
   });
