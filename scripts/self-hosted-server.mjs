@@ -1,6 +1,7 @@
 import { backfillMemoTitleFeed } from "../apps/api/src/memo-title-backfill.ts";
 import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
 import { backfillSearchDocumentsBatch } from "../apps/api/src/memo-search-index.ts";
+import { refreshMemoFingerprints } from "../apps/api/src/memo-similarity-service.ts";
 import { readSharedMemoMarkdown } from "../apps/api/src/table-memo-storage.ts";
 import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile } from "node:fs/promises";
@@ -176,9 +177,14 @@ const migrateTables = () => {
     },
   );
 };
+// Kept apart so that a failure here never pauses the search backfill.
+const refreshFingerprints = () => refreshMemoFingerprints(storage.db).catch((error) => {
+  console.warn("[self-hosted] near-duplicate index paused", error);
+  return { complete: true };
+});
 const backfillSearchIndex = () => {
-  searchBackfillTick = Promise.all([backfillSearchDocumentsBatch(storage.db), backfillMemoTitleFeed(storage.db)]).then(
-    ([state, pendingTitles]) => { if (!shuttingDown && (state.remaining || pendingTitles)) searchBackfillTimer = setTimeout(backfillSearchIndex, 1000); },
+  searchBackfillTick = Promise.all([backfillSearchDocumentsBatch(storage.db), backfillMemoTitleFeed(storage.db), refreshFingerprints()]).then(
+    ([state, pendingTitles, fingerprints]) => { if (!shuttingDown && (state.remaining || pendingTitles || !fingerprints.complete)) searchBackfillTimer = setTimeout(backfillSearchIndex, 1000); },
     (error) => {
       console.warn("[self-hosted] search segmentation backfill paused", error);
       if (!shuttingDown) searchBackfillTimer = setTimeout(backfillSearchIndex, 60_000);

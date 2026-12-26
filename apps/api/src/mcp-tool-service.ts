@@ -2,6 +2,7 @@ import { requestPosterRender, readPosterRenderJob, posterRenderJob } from "./pos
 import { applyPosterEdits, compilePosterMemo, posterCapabilities } from "./mcp-poster-tools";
 import { CONNECTOR_MCP_TOOL_NAMES, callConnectorMcpTool } from "./mcp-connector-tools";
 import { scheduleSearchBackfillFromContext } from "./memo-search-index";
+import { checkBeforeCreate, findSimilarMemos, findSimilarTableRecords, importSimilarityCheck, parseOnSimilar, similarityLimits, type ImportSimilarityCheck } from "./memo-similarity-service";
 import { resolveObjectStorage } from "./object-storage";
 import { hasPosterDocumentMarker, hasWhiteboardDocumentMarker, parsePosterDocument, renderTemplateTitle, serializePosterDocument } from "@edgeever/shared";
 import {
@@ -166,6 +167,7 @@ export type McpToolDependencies = {
       actor: AuditActor;
       actorLabel: string;
       notebookAccess?: NotebookAccess;
+      checkSimilar?: ImportSimilarityCheck;
     },
   ) => Promise<unknown>;
   listMemosForMcp: typeof import("./memo-service").listMemosForMcp;
@@ -407,6 +409,51 @@ export const callMcpTool = async (
         ...(recordId ? {} : { offset, limit }),
       };
     }
+    case "find_similar_memos": {
+      assertScope(auth, "read:memos");
+      const memoId = getOptionalString(args.memoId);
+      let contentMarkdown = getOptionalString(args.contentMarkdown) ?? "";
+      if (Boolean(memoId) === Boolean(contentMarkdown)) {
+        throw new AppError("invalid_params", "Pass either contentMarkdown or memoId", 400);
+      }
+      if (memoId) {
+        const memo = await getMemoDetail(c.env.storage.db, auth.workspaceId, memoId);
+        if (!memo) throw new AppError("not_found", "Memo not found", 404);
+        assertMemoAccess(memo, "read", "read this memo");
+        contentMarkdown = memo.contentMarkdown;
+      }
+      return await findSimilarMemos(c.env.storage.db, {
+        workspaceId: auth.workspaceId,
+        contentMarkdown,
+        excludeMemoId: memoId,
+        notebookId: getOptionalString(args.notebookId),
+        notebookAccess,
+        limits: similarityLimits(args),
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+      });
+    }
+    case "find_similar_table_records": {
+      assertScope(auth, "read:memos");
+      const memoId = getRequiredString(args.memoId, "memoId");
+      const memo = await getTableMemoSource(c.env.storage.db, auth.workspaceId, memoId);
+      if (!memo) throw new AppError("not_found", "Memo not found", 404);
+      assertMemoAccess(memo, "read", "read this table");
+      const document = parseTableDocument(memo.contentMarkdown);
+      if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
+      if (!args.cells || typeof args.cells !== "object" || Array.isArray(args.cells)) {
+        throw new AppError("invalid_params", "cells must map field IDs to values", 400);
+      }
+      return {
+        memoId,
+        revision: memo.revision,
+        ...findSimilarTableRecords(document, args.cells as Record<string, unknown>, {
+          fieldIds: args.fieldIds === undefined ? undefined : getRequiredStringArray(args.fieldIds, "fieldIds"),
+          excludeRecordId: getOptionalString(args.excludeRecordId),
+          limits: similarityLimits(args),
+          limit: args.limit === undefined ? undefined : Number(args.limit),
+        }),
+      };
+    }
     case "create_table_memo": {
       assertScope(auth, "write:memos");
       const notebookId = getRequiredString(args.notebookId, "notebookId");
@@ -546,6 +593,9 @@ export const callMcpTool = async (
       const includeAllFormats = includeAllMemoFormats(args.format);
       const notebookId = getRequiredString(args.notebookId, "notebookId");
       assertNotebookAccess(notebookAccess, "write", notebookId, "create a memo");
+      const contentMarkdown = getOptionalString(args.contentMarkdown) ?? "";
+      const similar = await checkBeforeCreate(c.env.storage.db, auth, parseOnSimilar(args.onSimilar, "report"), contentMarkdown, notebookAccess);
+      if (similar.stop) return { created: false, ...similar.found };
       const actor = getAuditActor(c);
       const actorLabel = getActorLabel(c);
       const resourceIds = parseResourceIds(args.resourceIds) ?? [];
@@ -553,7 +603,7 @@ export const callMcpTool = async (
       const memo = await withBindingConflict(Boolean(bind), () => createMemoRecord(c.env.storage.db, auth.workspaceId, {
         notebookId,
         title: getOptionalString(args.title) ?? undefined,
-        contentMarkdown: getOptionalString(args.contentMarkdown) ?? "",
+        contentMarkdown,
         tags: getOptionalStringArray(args.tags),
         createdAt: getOptionalString(args.createdAt) ?? undefined,
         updatedAt: getOptionalString(args.updatedAt) ?? undefined,
@@ -561,6 +611,7 @@ export const callMcpTool = async (
 
       return {
         memo: includeAllFormats ? memo : projectMcpMemo(memo),
+        ...similar.found,
         ...(resourceIds.length ? { resources: await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memo.id) } : {}),
       };
     }
@@ -796,6 +847,7 @@ export const callMcpTool = async (
         actor: getAuditActor(c),
         actorLabel: getActorLabel(c),
         notebookAccess,
+        checkSimilar: importSimilarityCheck(c.env.storage.db, auth, args.onSimilar, notebookAccess),
       });
     }
     case "update_memo": {

@@ -10,6 +10,7 @@
     "./diagram-canvas": "./src/diagram-canvas.ts",
     "./public-demo": "./src/public-demo.ts",
     "./memo-title": "./src/memo-title.ts",
+    "./near-duplicate": "./src/near-duplicate.ts",
     "./share-slug": "./src/share-slug.ts",
     "./ai-generation": "./src/ai-generation.ts",
     "./ai-generation-segments": "./src/ai-generation-segments.ts",

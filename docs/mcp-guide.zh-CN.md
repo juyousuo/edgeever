@@ -112,7 +112,34 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
    - 将 `<path-to-file>` 替换为本地输出路径后执行即可通过 `GET /api/public/resource-downloads` 下载（支持 HTTP `Range`），命令中不会出现主 MCP Token。
    - 每次下载都会实时复核权限：若创建它的 Token 被撤销、失去 `read:resources` 权限、笔记本白名单收窄导致不再可读，或资源被删除，该下载 URL 会立即失效。每个工作区最多同时保留 50 个有效下载 URL。
 
-## 5. 管理与使用外部连接器
+## 5. 查找近似重复的笔记
+
+笔记经过少量改写、重新换行或更换 Markdown 格式后，EdgeEver 仍能找出内容几乎相同的笔记。比较在服务端按固定规则完成，不调用任何外部服务。
+
+- **写入前**：调用 `find_similar_memos`，在 `contentMarkdown` 中传入草稿，或在 `memoId` 中传入已保存笔记的 ID。结果在 `similarMemos` 中按接近程度列出候选，每条带有 0 到 1 的 `similarity` 和 0 到 64 的 `hammingDistance`。
+- **写入时**：`create_memo` 默认始终保存笔记，只有找到相似笔记时才在响应中附加 `similarMemos`。传入 `onSimilar: "stop"` 时不保存，返回候选和 `created: false`；传入 `onSimilar: "ignore"` 则跳过检查。`stop` 只有在检查完整且没有匹配时才保存，因此出现下面任何一种 `checkIncomplete` 时同样不会保存。确定仍要保存时，改用 `report` 或 `ignore` 再调用一次。
+- **导入时**：`import_memos` 只在指定时检查。`onSimilar: "report"` 照常导入并列出相似笔记；`onSimilar: "stop"` 在找到匹配或出现任何 `checkIncomplete` 时暂不导入该条，状态为 `needs_review`。两者都可以先用 `dryRun: true` 预览；预览只与已保存的笔记比较，不比较同一批里的其他条目。
+- **表格行**：`find_similar_table_records` 将准备写入的一行文本与同一张表格的现有行比较。`add_table_record` 和 `update_table_record` 从不执行此检查，因此日志等彼此相似的行总会正常写入。
+
+检查不会合并、修改或删除任何内容。请把结果当作候选，读过两篇笔记后再决定。结果只包含 Token 有权读取的笔记，不包含回收站，以及表格、图表、海报等结构化笔记。
+
+默认要求 `similarity` 不低于 0.8，且 `hammingDistance` 不超过 18。提高 `minSimilarity` 或降低 `maxDistance` 可以减少候选。不足约 40 个词或字的文本改动一处影响就很大，可能会有遗漏。
+
+只有结果中没有 `checkIncomplete` 时，空列表才表示“没有近似重复”。否则该字段会说明为什么仍可能有遗漏。它也可能与匹配结果同时出现，这时除了列出的笔记，可能还有别的。`find_similar_memos`、`create_memo` 和 `import_memos` 使用相同的取值；同时符合多项时，返回表中最靠前的一项：
+
+| `checkIncomplete` | 含义 | 处理方式 |
+|---|---|---|
+| `unavailable` | 检查无法执行，或 Token 无权读取笔记。 | 重试，或人工核对。 |
+| `indexing` | 升级后，已有笔记会在后台建立索引（在 Cloudflare 上每五分钟 100 篇），每次检查也会顺带补上一些。 | 稍后再试。 |
+| `more_candidates` | 有些看起来接近的笔记没有比较。检查每次比较 30 篇，最多 90 篇，某一组出现匹配后就提前结束。 | 先看匹配结果，再用 `notebookId` 逐个笔记本检查。 |
+| `too_long` | 只比较了开头部分：这段文本，或仍可能是其副本的某篇笔记，超过 50,000 个词或字，或者连同空格、链接和标记超过 400,000 个字符。 | 其余部分人工核对。 |
+| `too_short` | 文本不足 12 个词或字，或者过短（默认不足 17 个），略短一点的副本就会不足 12 个。 | 人工核对。 |
+
+`find_similar_table_records` 也以同样方式返回 `too_short` 和 `too_long`。
+
+检查只看已经保存的笔记，也不加锁，因此两个代理在同一时刻保存相同内容时，可能都会成功。
+
+## 6. 管理与使用外部连接器
 
 拥有**完整工作区权限**（非指定笔记本白名单受限）的 MCP Token 可以由 Agent 协助配置和操作外部连接器（Notion、飞书文档、IMAP 邮箱及后续生态连接器）：
 
@@ -120,7 +147,7 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 2. 调用 `create_connector` / `update_connector` 写入配置与密钥（密钥只写不读，服务端加密存储，MCP 永不返回明文），并可用 `test_connector` 校验连通性（仅桌面端可用的连接器如 IMAP 需在桌面端测试与拉取）。
 3. 调用 `browse_connector` 浏览远端文档，调用 `create_connector_binding` / `update_connector_binding` / `run_connector_binding` 配置目标笔记本、标签、桌面端定时计划并触发增量拉取；调用 `push_memo_to_connector` 将笔记推送或更新到外部文档（远端存在较新改动时会默认拦截，需显式传 `force: true` 覆盖）。
 
-## 6. 排障
+## 7. 排障
 
 | 现象 | 原因与处理 |
 |---|---|
