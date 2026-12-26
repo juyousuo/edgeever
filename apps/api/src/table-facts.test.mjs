@@ -3,8 +3,9 @@ import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { serializeTableDocument } from "@edgeever/shared";
 import { globSync, readFileSync } from "node:fs";
 import { callMcpTool } from "./index.ts";
+import { AppError } from "./app-error.ts";
 import { createMemoRecord } from "./memo-service.ts";
-import { formatFactTime, parseFactTime } from "./table-fact-rules.ts";
+import { formatFactTime, parseFactTime, parseUtcOffset } from "./table-fact-rules.ts";
 import { runOnlineTableMigration } from "./table-storage-migration.ts";
 
 const migrations = globSync("migrations/*.sql").sort().map((path) => readFileSync(path, "utf8"));
@@ -12,13 +13,16 @@ const migrations = globSync("migrations/*.sql").sort().map((path) => readFileSyn
 class Statement {
   constructor(owner, sql, bindings = []) { Object.assign(this, { owner, sql, bindings }); }
   bind(...bindings) { return new Statement(this.owner, this.sql, bindings); }
-  async all() { this.owner.log.push(this.sql); return { results: this.owner.db.query(this.sql).all(...this.bindings), success: true, meta: {} }; }
+  // Lets a test run something else, such as another caller's write, right before a statement.
+  async interrupt() { await this.owner.before?.(this.sql); }
+  async all() { await this.interrupt(); this.owner.log.push(this.sql); return { results: this.owner.db.query(this.sql).all(...this.bindings), success: true, meta: {} }; }
   async first(column) {
+    await this.interrupt();
     this.owner.log.push(this.sql);
     const row = this.owner.db.query(this.sql).get(...this.bindings) ?? null;
     return column === undefined ? row : row?.[column] ?? null;
   }
-  async run() { this.owner.log.push(this.sql); this.owner.db.query(this.sql).run(...this.bindings); return { results: [], success: true, meta: {} }; }
+  async run() { await this.interrupt(); this.owner.log.push(this.sql); this.owner.db.query(this.sql).run(...this.bindings); return { results: [], success: true, meta: {} }; }
 }
 
 const fixture = async ({ sharedStorage = true } = {}) => {
@@ -50,8 +54,20 @@ const fixture = async ({ sharedStorage = true } = {}) => {
     const context = { env: { storage: { db, resources: {} } }, get: (key) => (key === "auth" ? auth : undefined) };
     return (tool, args = {}) => callMcpTool(context, auth, tool, args);
   };
-  return { sqlite, db, log: owner.log, caller, call: caller() };
+  /** Runs `action` before each statement that matches, `times` times at most. */
+  const interruptBefore = (pattern, action, times = 1) => {
+    owner.before = async (sql) => {
+      if (!pattern.test(sql) || times < 1) return;
+      times--;
+      const { before } = owner;
+      owner.before = undefined;
+      await action();
+      owner.before = before;
+    };
+  };
+  return { sqlite, db, log: owner.log, caller, call: caller(), interruptBefore };
 };
+const ANSWER = /^\s*WITH RECURSIVE scope/;
 
 // An invented decision register. Field names are deliberately not English-only.
 const FIELDS = [
@@ -97,15 +113,21 @@ const local = (text) => {
   return y ? Date.UTC(+y, +m - 1, +d, +hh - 8, +mm) : null;
 };
 const fromRows = (records, at) => {
-  const rows = records.map((record) => record.cells).filter((cells) => !cells.test);
-  if (at === undefined) return rows.filter((cells) => cells.state === "有效").map((cells) => cells.no).sort();
+  const rows = records.map((record) => record.cells).filter((cells) => !cells.test && cells.state !== "待確認");
+  const now = Date.now();
+  const time = at ?? now;
+  const DAY = 86_400_000;
   return rows.filter((cells) => {
-    if (cells.state === "待確認") return false;
-    const from = local(cells.from);
-    if (from !== null && from > at) return false;
+    const start = local(cells.from);
+    if (start !== null && start > time) return false;
     if (cells.state === "有效") return true;
-    const ends = rows.filter((other) => other.state !== "待確認" && other.old.split("、").includes(cells.no)).map((other) => local(other.from));
-    return ends.length === 0 || Math.min(...ends) > at;
+    const ends = rows.filter((other) => other !== cells && other.old.split("、").includes(cells.no)).map((other) => {
+      const end = local(other.from);
+      if (end === null || start === null || end >= start) return end;
+      // Only a day is given, and it is the day on which the replaced entry started.
+      return !other.from.includes(":") && start < end + DAY ? start : null;
+    }).filter((end) => end !== null);
+    return ends.length ? Math.min(...ends) > time : time < now;
   }).map((cells) => cells.no).sort();
 };
 const entries = (result) => result.facts.map((fact) => fact.entry).sort();
@@ -265,10 +287,16 @@ describe("looking up a subject", () => {
 
   test("costs a small part of paging through the table", async () => {
     const context = await ready();
-    const size = (value) => JSON.stringify(value).length;
-    const paged = size(await context.call("get_table_records", { memoId: context.memoId, limit: 100 }));
+    // Under 40% of each kind of character means under 40% of the tokens, whatever a tokenizer spends on each kind.
+    const kinds = [/\p{Script=Han}/gu, /[A-Za-z]/g, /[0-9]/g, /[^\p{Script=Han}A-Za-z0-9]/gu];
+    const sizes = (value) => kinds.map((kind) => JSON.stringify(value).match(kind)?.length ?? 0);
+    const paged = sizes(await context.call("get_table_records", { memoId: context.memoId, limit: 100 }));
     for (const topic of new Set(RECORDS.map((record) => record.cells.topic))) {
-      expect(size(await context.call("query_table_facts", { subject: topic, history: true }))).toBeLessThan(paged * 0.4);
+      const answer = sizes(await context.call("query_table_facts", { subject: topic }));
+      for (const [index, size] of answer.entries()) expect(size).toBeLessThan(paged[index] * 0.4);
+      // Several versions of one topic are a larger share of a table this small, so only the whole is compared.
+      const total = (parts) => parts.reduce((sum, size) => sum + size, 0);
+      expect(total(sizes(await context.call("query_table_facts", { subject: topic, history: true })))).toBeLessThan(total(paged) * 0.4);
     }
   });
 });
@@ -320,6 +348,213 @@ describe("tables without a status, and mistakes in a table", () => {
   });
 });
 
+describe("changes while a question is being answered", () => {
+  const replaceRule = async (call, memoId, no) => {
+    const added = await call("add_table_record", {
+      memoId, expectedRevision: await revisionOf(call, memoId),
+      cells: { no, state: "有效", topic: "會議室借用", rule: `Rule of ${no}`, lead: "Blake", old: "D-003", from: "2026-08-01 09:00" },
+    });
+    await call("update_table_record", { memoId, recordId: "rec_D-003", expectedRevision: added.revision, cells: { state: "已取代" } });
+  };
+
+  for (const sharedStorage of [true, false]) {
+    test(`a table edit after the index was checked is part of the answer (${sharedStorage ? "shared storage" : "memo"})`, async () => {
+      const { call, memoId, interruptBefore } = await ready({ sharedStorage });
+      interruptBefore(ANSWER, () => replaceRule(call, memoId, "D-050"));
+      expect(entries(await call("query_table_facts", { subject: "會議室借用" }))).toEqual(["D-050"]);
+    });
+  }
+
+  test("a new mapping set by someone else is not mixed with the old one", async () => {
+    const { call, memoId, interruptBefore } = await ready();
+    interruptBefore(ANSWER, () => call("set_table_fact_index", { memoId, mapping: { ...MAPPING, attributeFieldIds: ["lead"], utcOffset: "+00:00" } }));
+    const { facts } = await call("query_table_facts", { subject: "會議室借用" });
+    expect(facts).toMatchObject([{ entry: "D-003", facts: { 負責人: "Casey" }, validFrom: "2026-03-15T02:00+00:00" }]);
+    expect(facts[0].facts).not.toHaveProperty("內容");
+  });
+
+  test("a table that never settles gives an error and no old answer", async () => {
+    const { call, memoId, interruptBefore } = await ready();
+    let edits = 0;
+    interruptBefore(ANSWER, async () => {
+      await call("update_table_record", { memoId, recordId: "rec_D-003", expectedRevision: await revisionOf(call, memoId), cells: { rule: `Edit ${++edits}` } });
+    }, Infinity);
+    await expect(call("query_table_facts", { subject: "會議室借用" })).rejects.toMatchObject({ code: "table_changing", status: 409 });
+    expect(edits).toBe(3);
+    interruptBefore(ANSWER, () => {}, 0);
+    expect((await call("query_table_facts", { subject: "會議室借用" })).facts[0].facts.內容).toBe(`Edit ${edits}`);
+  });
+
+  test("an interrupted refresh leaves the old index marked as old", async () => {
+    const { call, memoId, db, sqlite } = await ready();
+    await replaceRule(call, memoId, "D-051");
+    const { batch } = db;
+    db.batch = async () => { throw new Error("connection lost"); };
+    await expect(call("query_table_facts", { subject: "會議室借用" })).rejects.toThrow("connection lost");
+    db.batch = batch;
+    expect(entries(await call("query_table_facts", { subject: "會議室借用" }))).toEqual(["D-051"]);
+    expect(sqlite.query("SELECT COUNT(*) AS n FROM table_fact_entries WHERE entry = 'D-051'").get().n).toBe(1);
+  });
+
+  test("a table that leaves the caller's notebooks meanwhile is not shown", async () => {
+    for (const change of ["notebook_id = 'nb_other'", "is_deleted = 1"]) {
+      const context = await ready();
+      const limited = context.caller({ notebookAccess: [{ notebookId: "nb_a", read: true, write: false }] });
+      const lose = () => { context.sqlite.exec(`UPDATE memos SET ${change} WHERE id = '${context.memoId}'`); };
+      context.interruptBefore(ANSWER, lose);
+      await expect(limited("query_table_facts", { subject: "會議室借用" })).rejects.toMatchObject({ code: "not_found" });
+
+      // The same while a first attempt already failed because the table was being written.
+      context.sqlite.exec("UPDATE memos SET notebook_id = 'nb_a', is_deleted = 0");
+      await replaceRule(context.call, context.memoId, "D-052");
+      context.sqlite.exec("UPDATE table_fact_sources SET built_version = NULL");
+      let failed = false;
+      context.interruptBefore(/FROM ee_table_records\b/, async () => {
+        failed = true;
+        lose();
+        throw Object.assign(new AppError("revision_conflict", "Table changed while it was read", 409));
+      });
+      await expect(limited("query_table_facts", { subject: "會議室借用" })).rejects.toMatchObject({ code: "not_found" });
+      expect(failed).toBe(true);
+    }
+  });
+
+  test("a token that loses the table while setting an index gets no summary of it", async () => {
+    const context = await ready();
+    const limited = context.caller({ notebookAccess: [{ notebookId: "nb_a", read: true, write: true }], notebookAccessLevel: "write" });
+    context.interruptBefore(/INTO table_fact_sources/, () => { context.sqlite.exec(`UPDATE memos SET notebook_id = 'nb_other' WHERE id = '${context.memoId}'`); });
+    await expect(limited("set_table_fact_index", { memoId: context.memoId, mapping: { ...MAPPING, attributeFieldIds: ["lead"] } })).rejects.toMatchObject({ code: "not_found" });
+    expect(JSON.parse(context.sqlite.query("SELECT mapping_json FROM table_fact_sources").get().mapping_json).attributeFieldIds).toEqual(["rule", "lead"]);
+  });
+
+  test("an index built with older rules is rebuilt in both kinds of storage", async () => {
+    for (const sharedStorage of [true, false]) {
+      const { call, sqlite } = await ready({ sharedStorage });
+      sqlite.exec("UPDATE table_fact_sources SET built_layout = json_set(built_layout, '$[0]', 0)");
+      sqlite.exec("UPDATE table_fact_entries SET subject = 'old reading' WHERE entry = 'D-003'");
+      expect((await call("query_table_facts", { subject: "會議室借用" })).facts[0].subject).toBe("會議室借用");
+    }
+  });
+});
+
+describe("when an entry starts and ends", () => {
+  const asked = async (records, args = {}, mapping = MAPPING) => {
+    const context = await fixture();
+    const memoId = await addTable(context, records);
+    const summary = await context.call("set_table_fact_index", { memoId, mapping });
+    const ask = async (more) => (await context.call("query_table_facts", { limit: 100, ...args, ...more })).facts;
+    return { ask, summary, context };
+  };
+  const brief = (facts) => facts.map(({ entry, validFrom, validTo, replacedBy, note, current }) => Object.fromEntries(
+    Object.entries({ entry, validFrom, validTo, replacedBy, note, current }).filter(([, value]) => value !== undefined)));
+
+  test("an entry that starts in the future does not apply yet, and the one it replaces still does", async () => {
+    const { ask, context } = await asked([
+      row("F-1", "已取代", "Fees", "10", "Avery", "", "2026-01-01 09:00"),
+      row("F-2", "有效", "Fees", "20", "Avery", "F-1", "2999-01-01 09:00"),
+      row("F-3", "有效", "Desk", "left", "Avery", "", "2026-01-01 09:00"),
+      row("F-4", "有效", "Desk", "right", "Avery", "F-3", "2999-01-01 09:00"),
+    ]);
+    expect(brief(await ask({ subject: "Fees" }))).toEqual([
+      { entry: "F-1", validFrom: "2026-01-01T09:00+08:00", validTo: "2999-01-01T09:00+08:00", replacedBy: "F-2" },
+    ]);
+    expect(brief(await ask({ subject: "Desk" }))).toEqual([
+      { entry: "F-3", validFrom: "2026-01-01T09:00+08:00", validTo: "2999-01-01T09:00+08:00", replacedBy: "F-4" },
+    ]);
+    expect(brief(await ask({ subject: "Fees", at: "2999-01-01" }))).toMatchObject([{ entry: "F-2" }]);
+    const later = async (more) => (await context.call("query_table_facts", more)).startingLater;
+    expect([await later({ subject: "Fees" }), await later({}), await later({ text: "right" }), await later({ subject: "Desk", history: true })]).toEqual([1, 2, 1, undefined]);
+    expect(brief(await ask({ subject: "Fees", history: true }))).toMatchObject([
+      { entry: "F-2", current: false, note: "not in force yet" }, { entry: "F-1", current: true },
+    ]);
+  });
+
+  test("an entry with several replacements ends at the first one and names them all", async () => {
+    const { ask } = await asked([
+      row("S-1", "已取代", "Shift", "one team", "Avery", "", "2026-01-01 09:00"),
+      row("S-2", "有效", "Late shift", "team two", "Avery", "S-1", "2026-03-01 09:00"),
+      row("S-3", "有效", "Early shift", "team one", "Avery", "S-1", "2026-02-01 09:00"),
+    ]);
+    expect(brief(await ask({ subject: "Shift", at: "2026-01-15" }))).toEqual([{
+      entry: "S-1", validFrom: "2026-01-01T09:00+08:00", validTo: "2026-02-01T09:00+08:00", replacedBy: "S-3", note: "also replaced by S-2",
+    }]);
+    expect((await ask({ subject: "Shift", at: "2026-02-15" })).map((fact) => fact.entry)).toEqual(["S-3"]);
+  });
+
+  test("a replacement dated before the entry it replaces gives no end date", async () => {
+    const { ask } = await asked([
+      row("R-1", "已取代", "Rent", "low", "Avery", "", "2026-05-01 09:00"),
+      row("R-2", "有效", "Rent", "high", "Avery", "R-1", "2026-04-01 09:00"),
+    ]);
+    const note = "R-2 replaces it but starts earlier, so the end is not certain";
+    expect(brief(await ask({ subject: "Rent", at: "2026-06-01" }))).toEqual([
+      { entry: "R-1", validFrom: "2026-05-01T09:00+08:00", replacedBy: "R-2", note },
+      { entry: "R-2", validFrom: "2026-04-01T09:00+08:00" },
+    ]);
+    expect((await ask({ subject: "Rent" })).map((fact) => fact.entry)).toEqual(["R-2"]);
+  });
+
+  test("a replacement written with only a day counts from the same day on", async () => {
+    const { ask } = await asked([
+      row("T-1", "已取代", "Tea", "green", "Avery", "", "2026-05-01 14:30"),
+      row("T-2", "有效", "Tea", "black", "Avery", "T-1", "2026-05-01"),
+      row("T-3", "已取代", "Milk", "cow", "Avery", "", "2026-05-01"),
+      row("T-4", "有效", "Milk", "oat", "Avery", "T-3", "2026-05-01"),
+    ]);
+    for (const at of ["2026-05-01", "2026-05-01 18:00", undefined]) {
+      expect((await ask({ subject: "Tea", at })).map((fact) => [fact.entry, fact.note])).toEqual([["T-2", undefined]]);
+      expect((await ask({ subject: "Milk", at })).map((fact) => [fact.entry, fact.note])).toEqual([["T-4", undefined]]);
+    }
+  });
+
+  test("a date that does not exist is reported and not used", async () => {
+    const { ask, summary } = await asked([
+      row("B-1", "有效", "Bins", "blue", "Avery", "", "2026-02-30 09:00"),
+      row("B-2", "有效", "Bells", "loud", "Avery", "", ""),
+    ]);
+    expect(summary).toMatchObject({ entriesWithoutDate: 1, entriesWithUnreadableDate: 1 });
+    expect((await ask({ subject: "Bins" }))[0].note).toBe("start date cannot be read");
+    expect((await ask({ subject: "Bells" }))[0].note).toBe("start not recorded");
+  });
+
+  test("the set-up answer counts numbers that are used twice", async () => {
+    const records = [row("N-1", "有效", "Keys", "a", "Avery", "", "2026-01-01"), row("n1", "有效", "Locks", "b", "Avery", "", "2026-01-01")];
+    expect((await asked(records)).summary).toMatchObject({ entriesWithSameNumber: 2 });
+    expect((await asked(RECORDS)).summary).not.toHaveProperty("entriesWithSameNumber");
+  });
+
+  test("agrees with a separate reading of random tables", async () => {
+    let seed = 7;
+    const pick = (count) => { seed = (seed * 48271) % 2147483647; return seed % count; };
+    const context = await fixture();
+    const clock = (minutes) => new Date(Date.UTC(2026, 0, 1) + minutes * 60_000).toISOString().slice(0, 16).replace("T", " ");
+    for (let round = 0; round < 25; round++) {
+      const records = Array.from({ length: 14 }, (_, index) => {
+        const minutes = pick(40) === 0 ? null : pick(9) === 0 ? 525_600_000 + pick(5000) : pick(12) * 720 + pick(2) * 75;
+        const start = minutes === null ? "" : pick(4) === 0 ? clock(minutes).slice(0, 10) : clock(minutes);
+        const old = Array.from({ length: pick(3) }, () => `E-${round}-${pick(14)}`).join("、");
+        return row(`E-${round}-${index}`, ["有效", "有效", "已取代", "已取代", "已取代", "待確認"][pick(6)], `Topic ${pick(4)}`, `v${index}`, "Avery", old, start);
+      });
+      const memoId = await addTable(context, records);
+      await context.call("set_table_fact_index", { memoId, mapping: MAPPING });
+      const asks = [undefined, ...Array.from({ length: 12 }, () => pick(13) * 720 + pick(3) * 45)];
+      for (const minutes of asks) {
+        const at = minutes === undefined ? undefined : clock(minutes);
+        const found = entries(await context.call("query_table_facts", { memoId, at, limit: 100 }));
+        expect({ round, at, found }).toEqual({ round, at, found: fromRows(records, at === undefined ? undefined : local(at)) });
+      }
+      const history = await context.call("query_table_facts", { memoId, history: true, limit: 100 });
+      for (const fact of history.facts) {
+        if (!fact.validTo || !fact.validFrom) continue;
+        const shared = Math.min(fact.validTo.length, fact.validFrom.length, 16);
+        expect(fact.validTo.slice(0, shared) >= fact.validFrom.slice(0, shared)).toBe(true);
+      }
+      expect(history.facts.filter((fact) => fact.current).map((fact) => fact.entry).sort()).toEqual(fromRows(records));
+      await context.call("set_table_fact_index", { memoId, mapping: null });
+    }
+  });
+});
+
 describe("safety", () => {
   test("shows only tables that the token can read", async () => {
     const context = await ready();
@@ -350,6 +585,18 @@ describe("safety", () => {
     await expect(call("query_table_facts", {})).rejects.toMatchObject({ code: "not_found" });
   });
 
+  test("a lookup and a refresh after an edit use indexes and do not read the other entries", async () => {
+    const { call, memoId, log, sqlite } = await ready();
+    await call("update_table_record", { memoId, recordId: "rec_D-002", expectedRevision: await revisionOf(call, memoId), cells: { rule: "changed" } });
+    log.length = 0;
+    await call("query_table_facts", { subject: "會議室借用", history: true });
+    const plans = log.filter((sql) => /table_fact_entries/.test(sql)).map((sql) => sqlite.query(`EXPLAIN QUERY PLAN ${sql}`).all().map((step) => step.detail));
+    const steps = plans.flat().filter((step) => /^(SCAN|SEARCH) (e|old|newer|r|table_fact_\w+)\b/.test(step));
+    expect(log.some((sql) => ANSWER.test(sql))).toBe(true);
+    expect(steps.length).toBeGreaterThan(8);
+    expect(steps.filter((step) => step.startsWith("SCAN") || /\(table_id=\?\)/.test(step)).filter((step) => !/table_fact_sources/.test(step))).toEqual([]);
+  });
+
   test("makes no network request", async () => {
     const network = spyOn(globalThis, "fetch");
     const { call } = await ready();
@@ -375,5 +622,13 @@ describe("dates in cells", () => {
   });
   test("does not make a date out of something else", () => {
     for (const text of ["", "soon", "2026-02-30", "2026-13-01", "2026-01-31 25:00", "D-20260131-01", "12026-01-31"]) expect(utc(text)).toBeNull();
+  });
+  test("refuses times and offsets that do not exist", () => {
+    for (const text of [
+      "2026-01-31 09:60", "2026-01-31 24:00", "2026-01-31 09:30:60", "2026-01-31T09:30:75Z", "0026-01-31",
+      "2026-01-31 09:30 (UTC+8:75)", "2026-01-31T09:30+08:75", "2026-01-31 09:30 UTC+15", "2026-01-31 09:30 UTC+88888",
+    ]) expect({ text, at: utc(text) }).toEqual({ text, at: null });
+    expect(["+08:75", "+14:01", "-12:30", "+15", "8"].map(parseUtcOffset)).toEqual([null, null, null, null, null]);
+    expect(["+08:00", "+5:30", "+0545", "-12", "+14:00"].map(parseUtcOffset)).toEqual([480, 330, 345, -720, 840]);
   });
 });

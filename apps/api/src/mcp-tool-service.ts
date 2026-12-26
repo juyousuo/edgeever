@@ -453,7 +453,7 @@ export const callMcpTool = async (
       assertMemoAccess(memo, "write", "set the fact index of this table");
       const document = parseTableDocument(memo.contentMarkdown);
       if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
-      return await setTableFactIndex(c.env.storage.db, auth.workspaceId, memoId, document, args.mapping);
+      return await setTableFactIndex(c.env.storage.db, auth.workspaceId, memoId, document, args.mapping, notebookAccess);
     }
     case "update_table_schema": {
       assertScope(auth, "write:memos");

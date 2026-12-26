@@ -23,6 +23,7 @@ CREATE TABLE table_fact_entries (
   state TEXT CHECK (state IN ('current', 'replaced', 'other')),
   valid_from TEXT,
   valid_from_day INTEGER NOT NULL DEFAULT 0,
+  valid_from_unreadable INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (table_id, record_id)
 ) WITHOUT ROWID;
 

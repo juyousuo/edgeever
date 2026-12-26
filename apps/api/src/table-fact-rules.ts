@@ -2,7 +2,7 @@ import type { TableCellValue, TableDocument, TableField, TableRecord } from "@ed
 import { AppError } from "./app-error";
 
 /** Bump when a rule below changes, so every index is rebuilt. */
-const RULES_VERSION = 1;
+const RULES_VERSION = 2;
 const ATTRIBUTE_LIMIT = 10;
 const REPLACES_LIMIT = 20;
 
@@ -43,6 +43,8 @@ export type TableFactEntry = {
   validFrom: string | null;
   /** The cell held a day without a time. */
   validFromDay: boolean;
+  /** The cell holds something, but no date that exists. */
+  validFromUnreadable: boolean;
   replaces: string[];
 };
 
@@ -51,16 +53,20 @@ const FIELD_ROLES = [
 ] as const;
 const MAPPING_KEYS = new Set<string>([...FIELD_ROLES, "attributeFieldIds", "currentValues", "replacedValues", "utcOffset"]);
 
-/** Same subject or number in any case, width, spacing or punctuation. */
-export const factKey = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, "");
+/** Same subject or number in any case, width, spacing or punctuation. Digits stay apart, so 1-12 is not 11-2. */
+export const factKey = (value: string) => value.normalize("NFKC").toLowerCase()
+  .replace(/(?<=\p{N})[^\p{L}\p{N}\p{M}]+(?=\p{N})/gu, "-")
+  .replace(/(?!(?<=\p{N})-(?=\p{N}))[^\p{L}\p{N}\p{M}]/gu, "");
 
 const invalid = (message: string) => new AppError("invalid_params", message, 400);
 
+/** Minutes for an offset in use somewhere, from -12:00 to +14:00. */
 export const parseUtcOffset = (value: string): number | null => {
-  const match = /^([+-])(\d{1,2}):?(\d{2})?$/.exec(value.trim());
+  const match = /^([+-]\d{1,2}):?([0-5]\d)?$/.exec(value.trim());
   if (!match) return null;
-  const minutes = Number(match[2]) * 60 + Number(match[3] ?? 0);
-  return minutes <= 14 * 60 ? (match[1] === "-" ? -minutes : minutes) : null;
+  const size = Math.abs(Number(match[1])) * 60 + Number(match[2] ?? 0);
+  if (size > (match[1].startsWith("-") ? 12 : 14) * 60) return null;
+  return match[1].startsWith("-") && size ? -size : size;
 };
 
 export const parseTableFactMapping = (value: unknown, document: TableDocument): TableFactMapping => {
@@ -113,6 +119,8 @@ export const parseTableFactMapping = (value: unknown, document: TableDocument): 
 
 const DATE_RE = /(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)日?(?:[T\s]*(\d{1,2})[:：](\d{2})(?!\d)(?:[:：](\d{2})(?:\.\d+)?)?)?(?:\s*[(（]?\s*(?:(Z)(?![A-Za-z])|(?:UTC|GMT)\s*(?:([+-]\d{1,2}(?::?\d{2})?)(?!\d))?|([+-]\d{2}:?\d{2})(?!\d)))?/i;
 
+const two = (value: number) => String(value).padStart(2, "0");
+
 /** First date in a cell, such as "2026-01-31 09:30 (UTC+8)", "2026/1/31" or an ISO time. */
 export const parseFactTime = (value: string, offsetMinutes: number): { at: string; day: boolean } | null => {
   const match = DATE_RE.exec(value.normalize("NFKC"));
@@ -121,12 +129,15 @@ export const parseFactTime = (value: string, offsetMinutes: number): { at: strin
   const day = hour === undefined;
   // "10:00-12:30" is a time range. Only an ISO time carries a bare minus offset.
   const offset = named ?? (numeric?.startsWith("-") && !/\dT\d/i.test(text) ? undefined : numeric);
-  const minutes = offset ? parseUtcOffset(offset) : zulu || /UTC|GMT/i.test(text) ? 0 : offsetMinutes;
+  const utc = /UTC|GMT/i.test(text);
+  // "UTC+8888" names an offset, but none that exists. Reading it as UTC would be a guess.
+  if (utc && !offset && /^\s*[+-]\s*\d/.test(match.input.slice(match.index + text.length))) return null;
+  const minutes = offset ? parseUtcOffset(offset) : zulu || utc ? 0 : offsetMinutes;
   if (minutes === null) return null;
   const parts = [year, month, date, hour ?? 0, minute ?? 0, second ?? 0].map(Number);
   const local = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]));
-  // Date.UTC rolls 31 February over to March; such a cell holds no date.
-  if (local.getUTCMonth() !== parts[1] - 1 || local.getUTCDate() !== parts[2] || parts[3] > 23 || parts[4] > 59) return null;
+  // Date.UTC rolls 31 February over to March and 09:60 over to 10:00; such a cell holds no date.
+  if (local.toISOString().slice(0, 19) !== `${year}-${parts.slice(1, 3).map(two).join("-")}T${parts.slice(3).map(two).join(":")}`) return null;
   return { at: new Date(local.getTime() - minutes * 60_000).toISOString(), day };
 };
 
@@ -134,7 +145,7 @@ export const formatFactTime = (at: string, day: boolean, offsetMinutes: number) 
   const local = new Date(Date.parse(at) + offsetMinutes * 60_000).toISOString();
   if (day) return local.slice(0, 10);
   const size = Math.abs(offsetMinutes);
-  const zone = `${offsetMinutes < 0 ? "-" : "+"}${String(Math.floor(size / 60)).padStart(2, "0")}:${String(size % 60).padStart(2, "0")}`;
+  const zone = `${offsetMinutes < 0 ? "-" : "+"}${two(Math.floor(size / 60))}:${two(size % 60)}`;
   return `${local.slice(0, local.slice(17, 19) === "00" ? 16 : 19)}${zone}`;
 };
 
@@ -168,7 +179,8 @@ export const tableFactEntry = (document: Pick<TableDocument, "fields">, record: 
   const entryKey = factKey(entry);
   const subject = text(mapping.subjectFieldId);
   const status = text(mapping.statusFieldId);
-  const from = parseFactTime(text(mapping.validFromFieldId), mappingOffset(mapping));
+  const start = text(mapping.validFromFieldId);
+  const from = parseFactTime(start, mappingOffset(mapping));
   return {
     recordId: record.id,
     entry,
@@ -182,6 +194,7 @@ export const tableFactEntry = (document: Pick<TableDocument, "fields">, record: 
         : mapping.replacedValues!.includes(status) ? "replaced" : "other",
     validFrom: from?.at ?? null,
     validFromDay: from?.day ?? false,
+    validFromUnreadable: Boolean(start && !from),
     replaces: replacedKeys(text(mapping.replacesFieldId), entryKey),
   };
 };
@@ -194,6 +207,12 @@ export const tableFactLayout = (document: Pick<TableDocument, "fields">, mapping
   RULES_VERSION, mapping,
   mappedFieldIds(mapping).map((id) => document.fields.find((field) => field.id === id)?.name ?? null),
 ]);
+
+/** Whether a layout was made by the present rules for this mapping, whatever the fields are called now. */
+export const layoutFollowsRules = (layout: string, mappingJson: string) => {
+  const [version, mapping] = JSON.parse(layout) as [number, TableFactMapping];
+  return version === RULES_VERSION && JSON.stringify(mapping) === mappingJson;
+};
 
 /** Mapped fields that were deleted from the table, read from the layout of its last build. */
 export const missingMappedFields = (layout: string) => {
