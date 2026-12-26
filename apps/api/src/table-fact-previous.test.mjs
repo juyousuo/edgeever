@@ -56,7 +56,7 @@ describe("the entry before", () => {
     }],
     "a log that says it in its text": [LOG, (chain, version) => {
       const { id, topic, said, from } = chain[version];
-      return { id, cells: { topic, from, said: version ? `${said}（取代 ${chain[version - 1].id}）` : said } };
+      return { id, cells: { topic, from, said: version ? `${said}。（取代 ${chain[version - 1].id}）` : said } };
     }],
   };
   for (const [name, [kind, toRecord]] of Object.entries(kinds)) {
@@ -110,7 +110,7 @@ describe("the entry before", () => {
         const minutes = pick(20) === 0 ? 525_600_000 + pick(5000) : index * 90 + pick(300);
         const links = [...new Set(Array.from({ length: pick(3) === 0 ? 1 + pick(3) : 0 }, () => `rec_${round}x${pick(SIZE)}`))];
         const open = pick(12) === 0 ? "[提案] " : pick(15) === 0 ? "[已作廢] " : "";
-        return line(`${round}x${index}`, pick(30) === 0 ? "" : clock(minutes), `Topic ${pick(12)}`, `${open}v${index}w${links.length ? `（取代 ${links.join("、")}）` : ""}`);
+        return line(`${round}x${index}`, pick(30) === 0 ? "" : clock(minutes), `Topic ${pick(12)}`, `${open}v${index}w${links.length ? `。（取代 ${links.join("、")}）` : ""}`);
       });
       const memoId = await addTable(context, LOG, records);
       // The rules said again from the cells, without any of the index code.
