@@ -451,6 +451,8 @@ export const callMcpTool = async (
       const memo = await getTableMemoSource(c.env.storage.db, auth.workspaceId, memoId);
       if (!memo) throw new AppError("not_found", "Memo not found", 404);
       assertMemoAccess(memo, "write", "set the fact index of this table");
+      // The answer shows status values from the table.
+      if (args.mapping !== null) assertScope(auth, "read:memos");
       const document = parseTableDocument(memo.contentMarkdown);
       if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
       return await setTableFactIndex(c.env.storage.db, auth.workspaceId, memoId, document, args.mapping, notebookAccess);

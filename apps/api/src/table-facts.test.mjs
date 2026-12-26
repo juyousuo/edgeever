@@ -5,7 +5,7 @@ import { globSync, readFileSync } from "node:fs";
 import { callMcpTool } from "./index.ts";
 import { AppError } from "./app-error.ts";
 import { createMemoRecord } from "./memo-service.ts";
-import { formatFactTime, parseFactTime, parseUtcOffset } from "./table-fact-rules.ts";
+import { formatFactTime, parseFactTime, parseUtcOffset, parseWholeFactTime } from "./table-fact-rules.ts";
 import { runOnlineTableMigration } from "./table-storage-migration.ts";
 
 const migrations = globSync("migrations/*.sql").sort().map((path) => readFileSync(path, "utf8"));
@@ -25,10 +25,11 @@ class Statement {
   async run() { await this.interrupt(); this.owner.log.push(this.sql); this.owner.db.query(this.sql).run(...this.bindings); return { results: [], success: true, meta: {} }; }
 }
 
-const fixture = async ({ sharedStorage = true } = {}) => {
-  const sqlite = new Database(":memory:");
+/** `copyOf` starts from another fixture as it stands, which is much faster than a new one. */
+const fixture = async ({ sharedStorage = true, copyOf } = {}) => {
+  const sqlite = copyOf ? Database.deserialize(copyOf.sqlite.serialize()) : new Database(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
-  for (const sql of migrations) sqlite.exec(sql);
+  if (!copyOf) for (const sql of migrations) sqlite.exec(sql);
   const now = new Date().toISOString();
   sqlite.query("INSERT OR IGNORE INTO workspaces (id, name, is_personal) VALUES ('ws_a', 'A', 1), ('ws_b', 'B', 1)").run();
   for (const [id, workspace] of [["nb_a", "ws_a"], ["nb_other", "ws_a"], ["nb_b", "ws_b"]]) {
@@ -38,14 +39,14 @@ const fixture = async ({ sharedStorage = true } = {}) => {
   const owner = { db: sqlite, log: [] };
   const db = {
     prepare: (sql) => new Statement(owner, sql),
-    batch: async (statements) => sqlite.transaction(() => statements.map((s) => {
+    batch: async (statements) => (await owner.before?.("BATCH"), sqlite.transaction(() => statements.map((s) => {
       owner.log.push(s.sql);
       const results = /^\s*(SELECT|WITH)/i.test(s.sql) || /\bRETURNING\b/i.test(s.sql) ? sqlite.query(s.sql).all(...s.bindings) : [];
       const changes = results.length ? 0 : sqlite.query(s.sql).run(...s.bindings).changes;
       return { results, success: true, meta: { changes } };
-    }))(),
+    }))()),
   };
-  if (sharedStorage) for (let step = 0; step < 20; step++) if ((await runOnlineTableMigration(db, 100)).phase === "active") break;
+  if (sharedStorage && !copyOf) for (let step = 0; step < 20; step++) if ((await runOnlineTableMigration(db, 100)).phase === "active") break;
   const caller = (options = {}) => {
     const auth = {
       kind: "agent", actorType: "agent", actorId: "tok", username: "agent", displayName: null,
@@ -427,6 +428,140 @@ describe("changes while a question is being answered", () => {
     expect(JSON.parse(context.sqlite.query("SELECT mapping_json FROM table_fact_sources").get().mapping_json).attributeFieldIds).toEqual(["rule", "lead"]);
   });
 
+  // Runs a call again and again. Each time something else happens one statement later,
+  // until it happens only after the call is over.
+  const atEveryStep = async (sharedStorage, prepare, event, call, check) => {
+    const start = await ready({ sharedStorage });
+    await prepare?.(start);
+    let steps = 0;
+    for (let step = 0, over = false; !over; step++) {
+      const context = { ...await fixture({ copyOf: start }), memoId: start.memoId };
+      let seen = 0;
+      let state = null;
+      context.interruptBefore(/./, async () => {
+        if (seen++ !== step) return;
+        await event(context);
+        state = index(context);
+      }, Infinity);
+      const result = await call(context).catch((error) => ({ error: error.code ?? String(error) }));
+      context.interruptBefore(/./, () => {}, 0);
+      over = seen <= step;
+      if (!over) await check(context, result, state, step);
+      steps = step;
+    }
+    // Every reading and writing step was tried.
+    expect(steps).toBeGreaterThan(2);
+  };
+  const index = ({ sqlite }) => JSON.stringify([
+    sqlite.query("SELECT * FROM table_fact_sources ORDER BY table_id").all(), sqlite.query("SELECT * FROM table_fact_entries ORDER BY table_id, record_id").all(),
+  ]);
+  const limitedTo = (context) => context.caller({ notebookAccess: [{ notebookId: "nb_a", read: true, write: true }], notebookAccessLevel: "write" });
+  const PROSE = "Only prose now";
+  const events = {
+    "moves out of reach": ({ sqlite, memoId }) => { sqlite.query("UPDATE memos SET notebook_id = 'nb_other' WHERE id = ?").run(memoId); },
+    "goes to the trash": ({ sqlite, memoId }) => { sqlite.query("UPDATE memos SET is_deleted = 1 WHERE id = ?").run(memoId); },
+    "is deleted": ({ sqlite, memoId }) => { sqlite.query("DELETE FROM memos WHERE id = ?").run(memoId); },
+    "stops being a table": ({ sqlite, memoId }) => {
+      sqlite.query("DELETE FROM ee_table_heads WHERE table_id = ?").run(memoId);
+      sqlite.query("UPDATE memo_contents SET content_markdown = ?, shared_table_revision = NULL, revision = revision + 1 WHERE memo_id = ?").run(PROSE, memoId);
+    },
+  };
+  const states = {
+    "an index that is up to date": undefined,
+    "an index that is behind": (context) => replaceRule(context.call, context.memoId, "D-060"),
+    "no index yet": ({ sqlite }) => { sqlite.exec("DELETE FROM table_fact_entries; UPDATE table_fact_sources SET built_version = NULL, built_layout = NULL"); },
+    "a memo that is no table": (context) => events["stops being a table"](context),
+  };
+
+  for (const sharedStorage of [true, false]) {
+    const kind = sharedStorage ? "shared storage" : "memo";
+    for (const [name, event] of Object.entries(events)) {
+      test(`${kind}: whenever a table ${name}, the answer is the one that holds afterwards`, async () => {
+        for (const prepare of Object.values(states)) {
+          for (const args of [{ subject: "會議室借用" }, {}]) {
+            const ask = async (context) => {
+              const id = JSON.stringify(context.memoId);
+              const found = await limitedTo(context)("query_table_facts", args).catch((error) => ({ error: error.code }));
+              return JSON.parse(JSON.stringify(found).replaceAll(id, '"it"'));
+            };
+            await atEveryStep(sharedStorage, prepare, event, ask, async (context, result, atEvent) => {
+              // A caller who cannot reach the table any more learns nothing, and changes nothing in the index either.
+              if (name !== "stops being a table") {
+                expect(result).toEqual({ error: "not_found" });
+                expect(index(context)).toBe(atEvent);
+              }
+              expect(result).toEqual(await ask(context));
+            });
+          }
+        }
+      }, 60_000);
+
+      test(`${kind}: whenever a table ${name} while its index is set, there is no summary`, async () => {
+        const next = { ...MAPPING, attributeFieldIds: ["lead"] };
+        for (const prepare of [states["an index that is up to date"], ({ sqlite }) => { sqlite.exec("DELETE FROM table_fact_sources"); }]) {
+          await atEveryStep(sharedStorage, prepare, event, (context) => limitedTo(context)("set_table_fact_index", { memoId: context.memoId, mapping: next }), async (context, result, atEvent) => {
+            // revision_conflict comes from the first read of the table, as in every other table tool.
+            expect(["not_found", "notebook_access_denied", "not_table", "revision_conflict"]).toContain(result.error);
+            if (name !== "stops being a table") expect(index(context)).toBe(atEvent);
+          });
+        }
+      }, 60_000);
+    }
+
+    test(`${kind}: whenever someone else sets or removes the mapping, a summary only ever describes the mapping it came with`, async () => {
+      const mine = { ...MAPPING, attributeFieldIds: ["lead"], currentValues: ["有效", "待確認"] };
+      const theirs = { ...MAPPING, attributeFieldIds: ["rule"], currentValues: ["待確認"], replacedValues: ["有效"] };
+      const set = (context, mapping) => context.call("set_table_fact_index", { memoId: context.memoId, mapping });
+      const expected = await set(await ready({ sharedStorage }), mine);
+      const outcomes = new Set();
+      for (const other of [theirs, null, mine]) {
+        await atEveryStep(sharedStorage, undefined, (context) => set(context, other), (context) => set(context, mine), async (context, result) => {
+          const { mapping_json: stored } = context.sqlite.query("SELECT mapping_json FROM table_fact_sources").get() ?? {};
+          if (result.error) {
+            outcomes.add(result.error);
+            expect({ [result.error]: stored && JSON.parse(stored) }).toEqual(other ? { mapping_conflict: theirs } : { not_found: undefined });
+          } else {
+            outcomes.add("saved");
+            expect({ ...result, memoId: expected.memoId }).toEqual(expected);
+            expect(JSON.parse(stored)).toEqual(mine);
+          }
+        });
+      }
+      expect([...outcomes].sort()).toEqual(["mapping_conflict", "not_found", "saved"]);
+    }, 60_000);
+
+    test(`${kind}: whenever a mapped field is deleted, the summary names it`, async () => {
+      const drop = async (context) => {
+        const { memoId } = context;
+        const page = await context.call("get_table_records", { memoId, limit: 1 });
+        await context.call("update_table_schema", { memoId, expectedRevision: page.revision, operations: [{ op: "delete_field", fieldId: "lead" }] });
+      };
+      await atEveryStep(sharedStorage, undefined, drop, (context) => context.call("set_table_fact_index", { memoId: context.memoId, mapping: MAPPING }), async (context, result) => {
+        if (result.error) expect(result.error).toBe("invalid_params");
+        else expect(result.missingFieldIds).toEqual(["lead"]);
+      });
+    }, 60_000);
+  }
+
+  test("a table that never settles while its index is set gives no summary and says that the mapping is saved", async () => {
+    const { call, memoId, interruptBefore, sqlite } = await ready();
+    interruptBefore(/^\s*WITH scope/, async () => {
+      await call("update_table_record", { memoId, recordId: "rec_D-003", expectedRevision: await revisionOf(call, memoId), cells: { rule: `${Math.random()}` } });
+    }, Infinity);
+    const mapping = { ...MAPPING, attributeFieldIds: ["lead"] };
+    await expect(call("set_table_fact_index", { memoId, mapping })).rejects.toMatchObject({ code: "table_changing", message: expect.stringContaining("mapping is saved") });
+    expect(JSON.parse(sqlite.query("SELECT mapping_json FROM table_fact_sources").get().mapping_json)).toEqual(mapping);
+  });
+
+  test("a table that goes away does not take the answer from the others", async () => {
+    const context = await ready();
+    const other = await addTable(context, [row("X-1", "有效", "會議室借用", "Other table", "Avery", "", "2026-01-01")]);
+    await context.call("set_table_fact_index", { memoId: other, mapping: MAPPING });
+    await context.call("update_table_record", { memoId: other, recordId: "rec_X-1", expectedRevision: await revisionOf(context.call, other), cells: { lead: "Blake" } });
+    context.interruptBefore(/FROM ee_table_heads h/, () => { context.sqlite.query("DELETE FROM memos WHERE id = ?").run(other); });
+    expect(entries(await context.call("query_table_facts", { subject: "會議室借用" }))).toEqual(["D-003"]);
+  });
+
   test("an index built with older rules is rebuilt in both kinds of storage", async () => {
     for (const sharedStorage of [true, false]) {
       const { call, sqlite } = await ready({ sharedStorage });
@@ -566,7 +701,9 @@ describe("safety", () => {
     await expect(limited("query_table_facts", { memoId: other })).rejects.toMatchObject({ code: "not_found" });
     await expect(limited("set_table_fact_index", { memoId: context.memoId, mapping: null })).rejects.toMatchObject({ status: 403 });
     await expect(context.caller({ workspaceId: "ws_b" })("query_table_facts", {})).rejects.toMatchObject({ code: "not_found" });
-    await expect(context.caller({ scopes: ["read:memos"] })("set_table_fact_index", { memoId: context.memoId, mapping: MAPPING })).rejects.toMatchObject({ status: 403 });
+    for (const scopes of [["read:memos"], ["write:memos"]]) {
+      await expect(context.caller({ scopes })("set_table_fact_index", { memoId: context.memoId, mapping: MAPPING })).rejects.toMatchObject({ status: 403 });
+    }
     context.sqlite.query("UPDATE memos SET is_deleted = 1 WHERE id = ?").run(other);
     expect((await context.call("query_table_facts", { subject: "Secret" })).total).toBe(0);
   });
@@ -578,7 +715,10 @@ describe("safety", () => {
       { ...MAPPING, ignoreFieldId: "topic" }, { ...MAPPING, subjectFieldId: "test" }, { ...MAPPING, replacedValues: ["有效"] },
       { ...MAPPING, currentValues: undefined }, { ...MAPPING, entryFieldId: undefined }, { ...MAPPING, utcOffset: "Taipei" }, { ...MAPPING, extra: 1 },
     ]) await expect(call("set_table_fact_index", { memoId, mapping })).rejects.toMatchObject({ code: "invalid_params" });
-    await expect(call("query_table_facts", { at: "someday soon" })).rejects.toMatchObject({ code: "invalid_params" });
+    for (const at of [
+      "someday soon", "2026-01-31 or so", "on 2026-01-31", "2026-01-31 9", "2026-01-31 10:00-12:30", "2026-01-31 - 2026-02-05",
+      "2026-01-31T09:30+8:00", "2026-01-31T09:30+25:00", "2026-01-31 09:30 JST", "2026-01-31 09:30 pm", "2026-01-31 09:30 UTC+8 (noon)",
+    ]) await expect(call("query_table_facts", { at })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(call("query_table_facts", { at: "2026-01-01", history: true })).rejects.toMatchObject({ code: "invalid_params" });
     expect(entries(await call("query_table_facts", { subject: "會議室借用" }))).toEqual(["D-003"]);
     expect(await call("set_table_fact_index", { memoId, mapping: null })).toEqual({ memoId, removed: true });
@@ -628,7 +768,41 @@ describe("dates in cells", () => {
       "2026-01-31 09:60", "2026-01-31 24:00", "2026-01-31 09:30:60", "2026-01-31T09:30:75Z", "0026-01-31",
       "2026-01-31 09:30 (UTC+8:75)", "2026-01-31T09:30+08:75", "2026-01-31 09:30 UTC+15", "2026-01-31 09:30 UTC+88888",
     ]) expect({ text, at: utc(text) }).toEqual({ text, at: null });
-    expect(["+08:75", "+14:01", "-12:30", "+15", "8"].map(parseUtcOffset)).toEqual([null, null, null, null, null]);
-    expect(["+08:00", "+5:30", "+0545", "-12", "+14:00"].map(parseUtcOffset)).toEqual([480, 330, 345, -720, 840]);
+    expect(["+08:75", "+14:01", "-12:30", "+15", "8", "+08:", "+8:0", "+080", "+800", "+08:10", "+08:00:00", "08:00", "+ 8"].map(parseUtcOffset)).toEqual(Array(13).fill(null));
+    expect(["+08:00", "+5:30", "+0545", "-12", "+14:00", "-00:00"].map(parseUtcOffset)).toEqual([480, 330, 345, -720, 840, 0]);
+  });
+  test("an offset or a time that is written but cannot be read is never dropped", () => {
+    for (const text of [
+      "2026-01-31T09:30+8:00", "2026-01-31T09:30+8", "2026-01-31T09:30+080", "2026-01-31T09:30+08:", "2026-01-31T09:30+08:0", "2026-01-31T09:30+08:00:00",
+      "2026-01-31T09:30+25:00", "2026-01-31T09:30-25:00", "2026-01-31T09:30-8:00", "2026-01-31T09:30Z+8", "2026-01-31 09:30 +8", "2026-01-31 09:30 UTC8",
+      "2026-01-31 09:30 UTC+", "2026-01-31 09:30 UTC+13:37", "2026-01-31 09:30 (GMT+8:0)", "2026-01-31 UTC+99", "2026-01-31+99:00", "2026-01-31 +3 days",
+      "2026-01-31 09:30-08:00", "2026-01-31 09:30 -0800", "2026-01-31 22:00-02:00",
+      "2026-01-31 09:30 JST", "2026-01-31 09:30 (EST)", "2026-01-31 09:30 [Asia/Tokyo]", "2026-01-31 09:30 (日本時間)", "2026-01-31 09:30 美東時間",
+      "2026-01-31 09:30 PM", "2026-01-31 9:30 p.m.", "2026-01-31T9", "2026-01-31T09", "2026-01-31 10:0", "2026-01-31 10:000", "2026-01-31 10:00:5", "2026-01-31 10:00:599",
+    ]) expect({ text, cell: utc(text) }).toEqual({ text, cell: null });
+  });
+  test("reads every way to write an offset that exists, and leaves other text alone", () => {
+    for (const [text, at] of [
+      ["2026-01-31T09:30+08", "01:30"], ["2026-01-31 09:30 +0800", "01:30"], ["2026-01-31 09:30 GMT+08:00", "01:30"], ["2026-01-31 09:30（UTC＋8）", "01:30"],
+      ["2026-01-31 09:30 UTC\u22125", "14:30"], ["2026-01-31T09:30-0530", "15:00"], ["2026-01-31T09:30:00z", "09:30"], ["2026-01-31 09:30 UTC, Avery", "09:30"],
+      ["2026-01-31 09:30 UTC+8 Avery", "01:30"], ["2026-01-31 09:30 UTC+8, 3 votes", "01:30"], ["2026-01-31 09:30 +08|Avery", "01:30"],
+    ]) for (const offset of [0, 480]) expect({ text, at: utc(text, offset) }).toEqual({ text, at: `2026-01-31T${at}:00.000Z` });
+    for (const text of [
+      "2026-01-31 09:30 Avery/Blake", "2026-01-31 09:30-10:15", "2026-01-31 09:30\u201312:30", "2026-01-31 09:30 - 2026-02-01 08:00", "2026-01-31 09:30: noted",
+      "2026-01-31 09:30 (3 votes)", "2026-01-31 09:30 會議時間", "2026-01-31 09:30 TBD", "2026-01-31 09:30 - noted",
+    ]) expect({ text, at: utc(text) }).toEqual({ text, at: "2026-01-31T01:30:00.000Z" });
+    for (const text of ["2026-01-31：noted", "2026-01-31 - 2026-02-05", "2026-01-31~2026-02-05", "2026-01-31 (3 votes)", "2026-01-31 Avery"]) {
+      expect({ text, ...parseFactTime(text, 480) }).toEqual({ text, at: "2026-01-30T16:00:00.000Z", day: true });
+    }
+  });
+  test("a day or time that is asked about has to be nothing else", () => {
+    const asked = (text) => parseWholeFactTime(text, 480)?.at ?? null;
+    expect(["2026-01-31", " 2026/1/31 ", "2026年1月31日"].map(asked)).toEqual(Array(3).fill("2026-01-30T16:00:00.000Z"));
+    expect(["2026-01-31 09:30", "2026-01-31T09:30+08:00", "2026-01-31 09:30 (UTC+8)", "2026-01-31T01:30Z"].map(asked)).toEqual(Array(4).fill("2026-01-31T01:30:00.000Z"));
+    // Nobody asks about a range, so here a minus is always an offset.
+    expect(asked("2026-01-31 09:30 -08:00")).toBe("2026-01-31T17:30:00.000Z");
+    for (const text of ["2026-01-31x", "x2026-01-31", "2026-01-31 09:30 Avery", "2026-01-31 2026-02-01", "2026-01-31 09:30 UTC+8 UTC+9", "2026-01-31 0930", "2026-01-31 -8:00"]) {
+      expect({ text, at: asked(text) }).toEqual({ text, at: null });
+    }
   });
 });

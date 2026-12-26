@@ -332,7 +332,7 @@ const MCP_TOOL_DEFINITIONS = [
       properties: {
         subject: { type: "string", minLength: 1, description: "Topic to look up. An exact subject wins; otherwise subjects that contain every word." },
         text: { type: "string", minLength: 1, description: "Words that must all appear in the subject or in a value." },
-        at: { type: "string", minLength: 8, description: "Day or time to look back to, such as 2026-01-31 or 2026-01-31 09:30, in the table's own time zone. A day means the end of that day. Leave out for now." },
+        at: { type: "string", minLength: 8, description: "Day or time to look back to, such as 2026-01-31 or 2026-01-31 09:30, in the table's own time zone. A day means the end of that day. Nothing else may stand in it, such as a range or a zone name. Leave out for now." },
         history: { type: "boolean", description: "Return every version with its period, newest first, including replaced and pending entries." },
         attributes: { type: "array", maxItems: 10, items: { type: "string", minLength: 1 }, description: "Only these attribute names. Pass [] to list subjects without values." },
         memoId: { type: "string", minLength: 1, description: "Only this table." },
@@ -343,7 +343,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "set_table_fact_index",
-    description: "Say which fields of a structured table hold the subject, its attributes, status, start date and the number of the entry it replaces, so query_table_facts can answer from it. Read the field IDs with get_table_records first. Never changes the table itself. Returns how each status was read and which dates or numbers are unusable, so check it. mapping=null removes the index.",
+    description: "Say which fields of a structured table hold the subject, its attributes, status, start date and the number of the entry it replaces, so query_table_facts can answer from it. Read the field IDs with get_table_records first. Never changes the table itself. Returns how each status was read and which dates or numbers are unusable, so check it. mapping_conflict means someone else has set a different mapping meanwhile, and theirs is in use. mapping=null removes the index.",
     inputSchema: {
       type: "object", required: ["memoId", "mapping"], additionalProperties: false,
       properties: {

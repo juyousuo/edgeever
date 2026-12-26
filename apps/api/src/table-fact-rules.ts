@@ -2,7 +2,7 @@ import type { TableCellValue, TableDocument, TableField, TableRecord } from "@ed
 import { AppError } from "./app-error";
 
 /** Bump when a rule below changes, so every index is rebuilt. */
-const RULES_VERSION = 2;
+const RULES_VERSION = 3;
 const ATTRIBUTE_LIMIT = 10;
 const REPLACES_LIMIT = 20;
 
@@ -60,10 +60,10 @@ export const factKey = (value: string) => value.normalize("NFKC").toLowerCase()
 
 const invalid = (message: string) => new AppError("invalid_params", message, 400);
 
-/** Minutes for an offset in use somewhere, from -12:00 to +14:00. */
+/** Minutes for an offset such as +08:00, +0800 or +8. They run from -12:00 to +14:00 in steps of a quarter. */
 export const parseUtcOffset = (value: string): number | null => {
-  const match = /^([+-]\d{1,2}):?([0-5]\d)?$/.exec(value.trim());
-  if (!match) return null;
+  const match = /^([+-]\d{1,2})(?::(\d{2}))?$/.exec(value) ?? /^([+-]\d{2})(\d{2})$/.exec(value);
+  if (!match || !["00", "15", "30", "45"].includes(match[2] ?? "00")) return null;
   const size = Math.abs(Number(match[1])) * 60 + Number(match[2] ?? 0);
   if (size > (match[1].startsWith("-") ? 12 : 14) * 60) return null;
   return match[1].startsWith("-") && size ? -size : size;
@@ -109,7 +109,7 @@ export const parseTableFactMapping = (value: unknown, document: TableDocument): 
   }
   if (mapping.replacesFieldId && !mapping.entryFieldId) throw invalid("replacesFieldId needs entryFieldId");
   if (input.utcOffset !== undefined) {
-    if (typeof input.utcOffset !== "string" || parseUtcOffset(input.utcOffset) === null) {
+    if (typeof input.utcOffset !== "string" || parseUtcOffset(input.utcOffset.trim()) === null) {
       throw invalid('utcOffset must look like "+08:00"');
     }
     mapping.utcOffset = input.utcOffset.trim();
@@ -117,29 +117,75 @@ export const parseTableFactMapping = (value: unknown, document: TableDocument): 
   return mapping;
 };
 
-const DATE_RE = /(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)日?(?:[T\s]*(\d{1,2})[:：](\d{2})(?!\d)(?:[:：](\d{2})(?:\.\d+)?)?)?(?:\s*[(（]?\s*(?:(Z)(?![A-Za-z])|(?:UTC|GMT)\s*(?:([+-]\d{1,2}(?::?\d{2})?)(?!\d))?|([+-]\d{2}:?\d{2})(?!\d)))?/i;
+const DATE_RE = /(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)日?(?:(T|\s*)(\d{1,2}):(\d{2})(?!\d)(?::(\d{2})(?!\d)(?:\.\d+)?)?)?/i;
+/** Behind a day: a time that could not be read. Behind a time: more of it, or a 12-hour mark. */
+const BROKEN_DAY_RE = /^(?:\s*\d{1,2}\s*:|T\s*\d)/i;
+const BROKEN_TIME_RE = /^(?::\d|\s*[ap]\.?m\b)/i;
+/** Zones by name. Their offset can depend on the date, and CST or IST stand for several, so none is read. */
+const ZONE_NAME_RE = new RegExp(`^(?:${[
+  "(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific)/[A-Z]",
+  "(?:[ECMP][SD]?T|AK[SD]T|A[CEW][SD]T|NZ[SD]T|[CEW]ES?T|[BHIJK]ST|HKT|SGT|PHT|ICT|WIB|MSK)(?![A-Za-z])",
+  "(?:[台臺][灣北]|北京|中[國国]|香港|日本|[東东]京|[韓韩][國国]|首[爾尔]|新加坡|美[國国]|美[東东]|美西|太平洋|格林[威尼]治|[倫伦]敦|[歐欧]洲|[當当]地|本地|世界)(?:[標标][準准])?(?:[時时][間间]|[時时][區区])",
+].join("|")})`);
+
+type Zone = { minutes: number; length: number };
+
+/**
+ * Reads the zone at the start of `rest`, the text behind a date or a time. Returns
+ * undefined when there is none, and null when one is written that cannot be read:
+ * falling back to the table's own offset would then move the time without a word.
+ */
+const readZone = (rest: string, time: { iso: boolean; minutes: number | null }, whole: boolean): Zone | null | undefined => {
+  const lead = /^\s*[([]?\s*/.exec(rest)![0].length;
+  const text = rest.slice(lead);
+  const zone = (minutes: number | null, length: number) => (minutes === null ? null : { minutes, length: lead + length });
+  if (ZONE_NAME_RE.test(text)) return null;
+  const utc = /^(?:Z(?![A-Za-z0-9])|(?:UTC|GMT)(?![A-Za-z]))/i.exec(text)?.[0] ?? "";
+  // Any run of digits and colons behind a sign belongs to the offset, so a wrong one is not cut down to a right one.
+  const signed = /^\s*([+-])\s*(\d[\d:]*)/.exec(text.slice(utc.length));
+  if (utc) {
+    if (signed && /^z$/i.test(utc)) return null;
+    if (signed) return zone(parseUtcOffset(signed[1] + signed[2]), utc.length + signed[0].length);
+    // "UTC8" or "UTC+" names an offset that was not finished.
+    return /^(?:\s*\+|\s*\d)/.test(text.slice(utc.length)) ? null : zone(0, utc.length);
+  }
+  if (!signed) return undefined;
+  const [all, sign, digits] = signed;
+  if (sign === "-" && !time.iso && !whole) {
+    // In a cell this is a range, such as "10:00-12:30" or "2026-01-31 - 2026-02-05", if it can be one.
+    if (time.minutes === null || /^\s*[-/.年]/.test(text.slice(all.length))) return undefined;
+    const end = /^(\d{1,2})(?::(\d{2}))?$/.exec(digits);
+    return end && Number(end[1]) * 60 + Number(end[2] ?? 0) > time.minutes ? undefined : null;
+  }
+  // Without UTC in front, +8 could mean anything.
+  return /^\d{2}(?::?\d{2})?$/.test(digits) ? zone(parseUtcOffset(sign + digits), all.length) : null;
+};
 
 const two = (value: number) => String(value).padStart(2, "0");
 
-/** First date in a cell, such as "2026-01-31 09:30 (UTC+8)", "2026/1/31" or an ISO time. */
-export const parseFactTime = (value: string, offsetMinutes: number): { at: string; day: boolean } | null => {
-  const match = DATE_RE.exec(value.normalize("NFKC"));
-  if (!match) return null;
-  const [text, year, month, date, hour, minute, second, zulu, named, numeric] = match;
+const readFactTime = (value: string, offsetMinutes: number, whole: boolean): { at: string; day: boolean } | null => {
+  // People and editors also write the minus as a dash.
+  const input = value.normalize("NFKC").replace(/[\u2010-\u2015\u2212]/g, "-").trim();
+  const match = DATE_RE.exec(input);
+  if (!match || (whole && match.index > 0)) return null;
+  const [text, year, month, date, separator, hour, minute, second] = match;
   const day = hour === undefined;
-  // "10:00-12:30" is a time range. Only an ISO time carries a bare minus offset.
-  const offset = named ?? (numeric?.startsWith("-") && !/\dT\d/i.test(text) ? undefined : numeric);
-  const utc = /UTC|GMT/i.test(text);
-  // "UTC+8888" names an offset, but none that exists. Reading it as UTC would be a guess.
-  if (utc && !offset && /^\s*[+-]\s*\d/.test(match.input.slice(match.index + text.length))) return null;
-  const minutes = offset ? parseUtcOffset(offset) : zulu || utc ? 0 : offsetMinutes;
-  if (minutes === null) return null;
+  const rest = input.slice(match.index + text.length);
+  if ((day ? BROKEN_DAY_RE : BROKEN_TIME_RE).test(rest)) return null;
+  const zone = readZone(rest, { iso: /t/i.test(separator ?? ""), minutes: day ? null : Number(hour) * 60 + Number(minute) }, whole);
+  if (zone === null || (whole && !/^\s*[)\]]?$/.test(rest.slice(zone?.length ?? 0)))) return null;
   const parts = [year, month, date, hour ?? 0, minute ?? 0, second ?? 0].map(Number);
   const local = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]));
   // Date.UTC rolls 31 February over to March and 09:60 over to 10:00; such a cell holds no date.
   if (local.toISOString().slice(0, 19) !== `${year}-${parts.slice(1, 3).map(two).join("-")}T${parts.slice(3).map(two).join(":")}`) return null;
-  return { at: new Date(local.getTime() - minutes * 60_000).toISOString(), day };
+  return { at: new Date(local.getTime() - (zone?.minutes ?? offsetMinutes) * 60_000).toISOString(), day };
 };
+
+/** First date in a cell, such as "2026-01-31 09:30 (UTC+8)", "2026/1/31" or an ISO time. Other text may stand around it. */
+export const parseFactTime = (value: string, offsetMinutes: number) => readFactTime(value, offsetMinutes, false);
+
+/** A date that a caller asks about. It has to be nothing but a date, so a slip is refused and not answered for another day. */
+export const parseWholeFactTime = (value: string, offsetMinutes: number) => readFactTime(value, offsetMinutes, true);
 
 export const formatFactTime = (at: string, day: boolean, offsetMinutes: number) => {
   const local = new Date(Date.parse(at) + offsetMinutes * 60_000).toISOString();

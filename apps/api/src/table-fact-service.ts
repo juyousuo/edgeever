@@ -5,7 +5,7 @@ import { getTableMemoSource } from "./memo-service";
 import { SharedTableStore } from "./shared-table-store";
 import type { DatabaseAdapter, PreparedStatementAdapter } from "./storage-contract";
 import {
-  factKey, formatFactTime, layoutFollowsRules, mappingOffset, missingMappedFields, parseFactTime, parseTableFactMapping, tableFactEntry, tableFactLayout,
+  factKey, formatFactTime, layoutFollowsRules, mappingOffset, missingMappedFields, parseTableFactMapping, parseWholeFactTime, tableFactEntry, tableFactLayout,
   type TableFactEntry, type TableFactMapping,
 } from "./table-fact-rules";
 import { memoNotebookAccessSql, notebookAccessBinds, type NotebookAccess } from "./token-notebook-access";
@@ -19,6 +19,9 @@ const RESULT_LIMIT = 100;
 /** Times a question is started over because a table changed while it was answered. */
 const ATTEMPTS = 3;
 const REPLACEMENTS_SHOWN = 5;
+
+/** Whose question it is. Every statement that reads or writes for it applies the same access. */
+type Caller = { workspaceId: string; access: NotebookAccess | undefined };
 
 type FactSource = {
   table_id: string;
@@ -37,7 +40,7 @@ const accessBinds = (access: NotebookAccess | undefined, level: "read" | "write"
   access?.restricted ? notebookAccessBinds(access, level) : [];
 
 const listSources = async (
-  db: DatabaseAdapter, workspaceId: string, access: NotebookAccess | undefined, tableId: string | null,
+  db: DatabaseAdapter, { workspaceId, access }: Caller, tableId: string | null,
 ): Promise<FactSource[]> => (await db.prepare(
   `SELECT s.table_id, m.title, s.mapping_json, s.built_layout, s.built_version, c.revision, c.shared_table_revision, h.header_json
    FROM table_fact_sources s
@@ -54,13 +57,17 @@ const versionOf = (source: Pick<FactSource, "revision" | "shared_table_revision"
   source.shared_table_revision === null ? `memo:${source.revision}` : `table:${source.shared_table_revision}`;
 const VERSION_SQL = `CASE WHEN c.shared_table_revision IS NULL THEN 'memo:' || c.revision ELSE 'table:' || c.shared_table_revision END`;
 
-/** Writes only what differs, in one transaction that gives way to any build that finished first. */
+/**
+ * Writes only what differs, in one transaction. It writes nothing when another build
+ * finished first, the mapping changed, or the caller can no longer read the table.
+ */
 const writeEntries = async (
-  db: DatabaseAdapter, source: FactSource, layout: string, entries: TableFactEntry[], changedIds: string[] | null,
+  db: DatabaseAdapter, caller: Caller, source: FactSource, layout: string, entries: TableFactEntry[], changedIds: string[] | null,
 ) => {
   const table = source.table_id;
-  const stillCurrent = `EXISTS (SELECT 1 FROM table_fact_sources WHERE table_id = ? AND mapping_json = ? AND built_version IS ?)`;
-  const guard = [table, source.mapping_json, source.built_version];
+  const stillCurrent = `EXISTS (SELECT 1 FROM table_fact_sources s JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+    WHERE s.table_id = ? AND s.mapping_json = ? AND s.built_version IS ? AND s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")})`;
+  const guard = [table, source.mapping_json, source.built_version, caller.workspaceId, ...accessBinds(caller.access, "read")];
   const ids = JSON.stringify(entries.map((entry) => entry.recordId));
   const statements: PreparedStatementAdapter[] = [
     db.prepare(
@@ -93,8 +100,8 @@ const writeEntries = async (
     );
   }
   statements.push(db.prepare(
-    `UPDATE table_fact_sources SET built_layout = ?, built_version = ? WHERE table_id = ? AND mapping_json = ? AND built_version IS ?`,
-  ).bind(layout, versionOf(source), ...guard));
+    `UPDATE table_fact_sources SET built_layout = ?, built_version = ? WHERE table_id = ? AND ${stillCurrent}`,
+  ).bind(layout, versionOf(source), table, ...guard));
   await db.batch(statements);
 };
 
@@ -115,52 +122,68 @@ const readChanges = async (db: DatabaseAdapter, workspaceId: string, source: Fac
   return null;
 };
 
-/** Brings one table's entries up to its current revision. Returns the layout they were read with, or null when it is no table any more. */
-const refreshSource = async (db: DatabaseAdapter, workspaceId: string, source: FactSource): Promise<string | null> => {
+/** What a table was read with. Without a layout the memo is no table any more. */
+type Refreshed = { version: string; layout: string | null };
+
+/** Brings one table's entries up to its current revision. Returns null when the table went out of the caller's reach. */
+const refreshSource = async (db: DatabaseAdapter, caller: Caller, source: FactSource): Promise<Refreshed | null> => {
   const mapping = JSON.parse(source.mapping_json) as TableFactMapping;
   const header = source.header_json ? JSON.parse(source.header_json) as TableDocument : null;
+  const version = versionOf(source);
   if (header && source.built_layout === tableFactLayout(header, mapping)) {
-    if (source.built_version === versionOf(source)) return source.built_layout;
-    const changes = await readChanges(db, workspaceId, source);
+    if (source.built_version === version) return { version, layout: source.built_layout };
+    const changes = await readChanges(db, caller.workspaceId, source);
     if (changes) {
       const entries = [...changes].flatMap(([id, cells]) => (cells && tableFactEntry(header, { id, cells }, mapping)) || []);
-      await writeEntries(db, source, source.built_layout, entries, [...changes.keys()]);
-      return source.built_layout;
+      await writeEntries(db, caller, source, source.built_layout, entries, [...changes.keys()]);
+      return { version, layout: source.built_layout };
     }
-  } else if (!header && source.built_layout && source.built_version === versionOf(source) && layoutFollowsRules(source.built_layout, source.mapping_json)) {
+  } else if (!header && source.built_layout && source.built_version === version && layoutFollowsRules(source.built_layout, source.mapping_json)) {
     // Without table storage the field names are part of the memo body, so an unchanged revision covers them.
-    return source.built_layout;
+    return { version, layout: source.built_layout };
   }
-  const memo = await getTableMemoSource(db, workspaceId, source.table_id);
-  const document = parseTableDocument(memo?.contentMarkdown);
-  if (!memo || !document) return null;
+  const memo = await getTableMemoSource(db, caller.workspaceId, source.table_id);
+  if (!memo || (caller.access?.restricted && !caller.access.readableNotebookIds.includes(memo.notebookId))) return null;
+  const read = { ...source, revision: memo.revision, shared_table_revision: memo.shared_table_revision ?? null };
+  const document = parseTableDocument(memo.contentMarkdown);
+  if (!document) return { version: versionOf(read), layout: null };
   const layout = tableFactLayout(document, mapping);
   const entries = document.records.flatMap((record) => tableFactEntry(document, record, mapping) ?? []);
-  await writeEntries(
-    db,
-    { ...source, revision: memo.revision, shared_table_revision: memo.shared_table_revision ?? null },
-    layout, entries, null,
-  );
-  return layout;
+  await writeEntries(db, caller, read, layout, entries, null);
+  return { version: versionOf(read), layout };
 };
 
-type Scope = { sql: string; binds: (string | number | null)[]; mappings: Map<string, TableFactMapping>; layouts: Map<string, string> };
+type Scope = {
+  /**
+   * WITH items for the statement that reads the answer: `scope` holds the tables to read
+   * from, `gone` the memos that are no table any more. Both hold only what the caller can
+   * read and what still is as it was read.
+   */
+  sql: string;
+  /** Counts both. The answer stands only when this equals `expected`. */
+  count: string;
+  expected: number;
+  binds: (string | number | null)[];
+  mappings: Map<string, TableFactMapping>;
+};
 
 /**
  * Refreshes the entries and reads from them. Tables, mappings and permissions can
- * change in between, so the statement that reads the answer selects from `scope.sql`.
- * That holds a table only while the caller can read it and its entries match its
- * present revision, mapping and rules. If fewer tables come back than were
- * refreshed, the answer is dropped and everything starts over.
+ * change in between, so the statement that reads the answer checks all of them again,
+ * for the tables it reports as broken too. If one does not come back as it was read,
+ * the answer is dropped and everything starts over.
  */
 const readCurrentFacts = async <T>(
   db: DatabaseAdapter,
-  workspaceId: string,
-  options: { notebookAccess?: NotebookAccess; memoId?: string | null; at?: (mapping: TableFactMapping) => string },
+  caller: Caller,
+  options: { memoId?: string | null; at?: (mapping: TableFactMapping) => string; mappingJson?: string },
   read: (scope: Scope) => Promise<{ tables: number; answer: T }>,
 ): Promise<{ answer: T; layouts: Map<string, string>; unreadable: string[] }> => {
   for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    const sources = await listSources(db, workspaceId, options.notebookAccess, options.memoId ?? null);
+    const sources = await listSources(db, caller, options.memoId ?? null);
+    if (options.mappingJson !== undefined && sources[0] && sources[0].mapping_json !== options.mappingJson) {
+      throw new AppError("mapping_conflict", "Another caller has set a different mapping for this table since. Theirs is in use. Agree on one, then set it again.", 409);
+    }
     if (!sources.length) {
       throw new AppError("not_found", options.memoId
         ? "This table has no fact index. Set one with set_table_fact_index."
@@ -169,32 +192,46 @@ const readCurrentFacts = async <T>(
     const mappings = new Map(sources.map((source) => [source.table_id, JSON.parse(source.mapping_json) as TableFactMapping]));
     const times = new Map([...mappings].map(([id, mapping]) => [id, options.at?.(mapping) ?? null]));
     const layouts = new Map<string, string>();
-    const unreadable: string[] = [];
+    const gone = new Map<string, string>();
     try {
       for (const source of sources) {
-        const layout = await refreshSource(db, workspaceId, source);
-        if (layout) layouts.set(source.table_id, layout);
-        else unreadable.push(source.table_id);
+        const refreshed = await refreshSource(db, caller, source);
+        if (refreshed?.layout) layouts.set(source.table_id, refreshed.layout);
+        else if (refreshed) gone.set(source.table_id, refreshed.version);
       }
     } catch (error) {
-      if (!(error instanceof AppError) || error.code !== "revision_conflict") throw error;
+      // The table was written, deleted or moved while its rows were read.
+      if (!(error instanceof AppError) || !["revision_conflict", "not_found"].includes(error.code)) throw error;
       continue;
     }
+    if (layouts.size + gone.size < sources.length) continue;
+    const readable = `JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+        JOIN memo_contents_for_read c ON c.memo_id = m.id
+        WHERE s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")}`;
+    const readableBinds = [caller.workspaceId, ...accessBinds(caller.access, "read")];
     const { tables, answer } = await read({
       mappings,
-      layouts,
-      sql: `SELECT s.table_id, item.value ->> 2 AS at FROM json_each(?) item
+      expected: sources.length,
+      count: "(SELECT COUNT(*) FROM scope) + (SELECT COUNT(*) FROM gone)",
+      sql: `scope AS MATERIALIZED (
+        SELECT s.table_id, item.value ->> 2 AS at FROM json_each(?) item
         JOIN table_fact_sources s ON s.table_id = item.value ->> 0 AND s.built_layout = item.value ->> 1
-        JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
-        JOIN memo_contents_for_read c ON c.memo_id = m.id
-        WHERE s.workspace_id = ? AND m.is_deleted = 0 AND s.built_version = ${VERSION_SQL} ${accessSql(options.notebookAccess, "read")}`,
+        ${readable} AND s.built_version = ${VERSION_SQL}
+      ), gone AS MATERIALIZED (
+        SELECT s.table_id FROM json_each(?) item
+        JOIN table_fact_sources s ON s.table_id = item.value ->> 0
+        ${readable} AND item.value ->> 1 = ${VERSION_SQL}
+      )`,
       binds: [
-        JSON.stringify([...layouts].map(([id, layout]) => [id, layout, times.get(id)])), workspaceId, ...accessBinds(options.notebookAccess, "read"),
+        JSON.stringify([...layouts].map(([id, layout]) => [id, layout, times.get(id)])), ...readableBinds,
+        JSON.stringify([...gone]), ...readableBinds,
       ],
     });
-    if (tables === layouts.size) return { answer, layouts, unreadable };
+    if (tables === sources.length) return { answer, layouts, unreadable: [...gone.keys()] };
   }
-  throw new AppError("table_changing", "A table kept changing while it was read, so no answer is given. Try again.", 409);
+  throw new AppError("table_changing", options.mappingJson === undefined
+    ? "A table kept changing while it was read, so no answer is given. Try again."
+    : "The mapping is saved, but the table kept changing while it was read, so there is no summary. Try again.", 409);
 };
 
 /** Sets or removes the mapping of a table, builds its entries and says how the records were read. */
@@ -210,6 +247,8 @@ export const setTableFactIndex = async (
     return { memoId, removed: removed.results.length > 0 };
   }
   const mapping = parseTableFactMapping(mappingInput, document);
+  const mappingJson = JSON.stringify(mapping);
+  const caller = { workspaceId, access: notebookAccess };
   const others = await db.prepare(`SELECT COUNT(*) AS n FROM table_fact_sources WHERE workspace_id = ? AND table_id <> ?`)
     .bind(workspaceId, memoId).first<{ n: number }>();
   if ((others?.n ?? 0) >= TABLE_LIMIT) throw new AppError("fact_index_limit", `At most ${TABLE_LIMIT} tables can have a fact index`, 409);
@@ -217,14 +256,15 @@ export const setTableFactIndex = async (
     `INSERT INTO table_fact_sources (table_id, workspace_id, mapping_json) SELECT id, ?, ? FROM (${writable}) WHERE true
      ON CONFLICT(table_id) DO UPDATE SET mapping_json = excluded.mapping_json, built_layout = NULL, built_version = NULL
      RETURNING table_id`,
-  ).bind(workspaceId, JSON.stringify(mapping), ...writableBinds).all();
+  ).bind(workspaceId, mappingJson, ...writableBinds).all();
   if (!saved.results.length) throw new AppError("not_found", "Memo not found", 404);
   type Row = { tables: number; status: string | null; state: TableFactEntry["state"]; n: number; undated: number; unreadable: number; unnamed: number; repeated: number };
-  const { answer: rows } = await readCurrentFacts(db, workspaceId, { notebookAccess, memoId }, async (scope) => {
+  // The summary belongs to this mapping. If someone else sets another one meanwhile, there is a conflict and no summary.
+  const { answer: rows, layouts, unreadable } = await readCurrentFacts(db, caller, { memoId, mappingJson }, async (scope) => {
     const found = (await db.prepare(
-      `WITH scope AS MATERIALIZED (${scope.sql}),
+      `WITH ${scope.sql},
        entries AS (SELECT e.* FROM scope s JOIN table_fact_entries e ON e.table_id = s.table_id)
-       SELECT (SELECT COUNT(*) FROM scope) AS tables, groups.*,
+       SELECT ${scope.count} AS tables, groups.*,
          (SELECT COUNT(*) FROM entries WHERE entry_key <> '' AND entry_key IN (SELECT entry_key FROM entries GROUP BY entry_key HAVING COUNT(*) > 1)) AS repeated
        FROM (SELECT 1) LEFT JOIN (
          SELECT status, state, COUNT(*) AS n, SUM(valid_from IS NULL AND NOT valid_from_unreadable) AS undated,
@@ -234,6 +274,8 @@ export const setTableFactIndex = async (
     ).bind(...scope.binds).all<Row>()).results;
     return { tables: found[0]?.tables ?? 0, answer: found };
   });
+  if (unreadable.length) throw new AppError("not_table", "This memo stopped being a structured table meanwhile, so there is nothing to index", 409);
+  const missingFieldIds = missingMappedFields(layouts.get(memoId)!);
   const groups = rows.filter((row) => row.status !== null);
   const sum = (key: "n" | "undated" | "unreadable" | "unnamed") => groups.reduce((total, row) => total + row[key], 0);
   const repeated = rows[0]?.repeated ?? 0;
@@ -246,6 +288,7 @@ export const setTableFactIndex = async (
     ...(sum("unreadable") ? { entriesWithUnreadableDate: sum("unreadable") } : {}),
     ...(sum("unnamed") ? { entriesWithoutSubject: sum("unnamed") } : {}),
     ...(repeated ? { entriesWithSameNumber: repeated } : {}),
+    ...(missingFieldIds.length ? { missingFieldIds } : {}),
   };
 };
 
@@ -316,17 +359,18 @@ export const queryTableFacts = async (
   const now = new Date().toISOString();
   const at = (mapping: TableFactMapping) => {
     if (!options.at) return now;
-    const time = parseFactTime(options.at, mappingOffset(mapping));
+    const time = parseWholeFactTime(options.at, mappingOffset(mapping));
     if (!time) throw new AppError("invalid_params", 'at must be a day or a time, such as "2026-01-31" or "2026-01-31 09:30"', 400);
     // A day means how things stood when that day ended.
     return time.day ? new Date(Date.parse(time.at) + 86_399_999).toISOString() : time.at;
   };
 
-  const { answer, layouts, unreadable } = await readCurrentFacts(db, workspaceId, { ...options, at }, async (scope) => {
+  const caller = { workspaceId, access: options.notebookAccess };
+  const { answer, layouts, unreadable } = await readCurrentFacts(db, caller, { memoId: options.memoId, at }, async (scope) => {
     // A topic can be renamed when an entry replaces an older one. The old name
     // therefore also finds the newer entries, and the new name the older ones.
     const find = async (terms: string[] | null) => (await db.prepare(
-      `WITH RECURSIVE scope AS MATERIALIZED (${scope.sql}),
+      `WITH RECURSIVE ${scope.sql},
        found(table_id, record_id, direction) AS (
          SELECT e.table_id, e.record_id, 0 FROM scope s CROSS JOIN table_fact_entries e ON e.table_id = s.table_id
          WHERE ${terms ? terms.map(() => "instr(e.subject_key, ?) > 0").join(" AND ") : subject ? "e.subject_key = ?" : "1 = 1"}
@@ -382,7 +426,7 @@ export const queryTableFacts = async (
        listed AS MATERIALIZED (
          SELECT * FROM result WHERE ${options.history ? "1 = 1" : "in_force"}
        )
-       SELECT (SELECT COUNT(*) FROM scope) AS tables, EXISTS (SELECT 1 FROM found) AS matched, (SELECT COUNT(*) FROM listed) AS total,
+       SELECT ${scope.count} AS tables, EXISTS (SELECT 1 FROM found) AS matched, (SELECT COUNT(*) FROM listed) AS total,
          (SELECT COUNT(*) FROM result WHERE NOT started AND state IS NOT 'other') AS starting_later, page.*
        FROM (SELECT 1) LEFT JOIN (
          SELECT * FROM listed ORDER BY valid_from IS NULL, valid_from DESC, entry DESC, record_id LIMIT ? OFFSET ?
@@ -393,7 +437,7 @@ export const queryTableFacts = async (
     let rows = await find(null);
     // An exact subject is an index lookup. Only without one are subjects searched by their words.
     const exact = !subject || Boolean(rows[0]?.matched);
-    if (!exact && rows[0]?.tables === scope.layouts.size) rows = await find(words(subject));
+    if (!exact && rows[0]?.tables === scope.expected) rows = await find(words(subject));
     return { tables: rows[0]?.tables ?? 0, answer: { rows, exact, mappings: scope.mappings } };
   });
   const { rows, exact, mappings } = answer;
