@@ -15,6 +15,7 @@ import { audit } from "./audit";
 import { createId } from "./entity-utils";
 import { sha256 } from "./hash-utils";
 import { upsertMemoSearchDocumentStatement } from "./memo-search-index";
+import { restoredMarks } from "./original-texts";
 import type { DatabaseAdapter } from "./storage-contract";
 import { SharedTableStore } from "./shared-table-store";
 import { compactSharedMemo, readActiveTableStorage } from "./table-memo-storage";
@@ -75,7 +76,7 @@ export const restoreJsonNotebooks = async (
     .filter((id): id is string => Boolean(id) && !importedIds.has(id as string));
   await assertNotebookIdsInWorkspace(db, workspaceId, externalParentIds);
 
-  await db.batch(notebooks.map((notebook) => db.prepare(
+  await db.batch([...notebooks.map((notebook) => db.prepare(
     `INSERT INTO notebooks (
       id, workspace_id, parent_id, name, slug, icon, color, text_color, color_target, is_bold, icon_inverted, row_inverted, sort_order, is_deleted, created_at, updated_at, deleted_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
@@ -110,7 +111,7 @@ export const restoreJsonNotebooks = async (
     notebook.sortOrder,
     notebook.createdAt,
     notebook.updatedAt,
-  )));
+  )), ...restoredMarks(db, workspaceId, "notebook", notebooks)]);
 };
 
 export const restoreJsonMemos = async (
@@ -245,6 +246,7 @@ export const restoreJsonMemos = async (
       ),
       upsertMemoSearchDocumentStatement(db, memo.id, title, stored.content_text, tags.join(" ")),
       db.prepare("DELETE FROM memo_revisions WHERE memo_id = ?").bind(memo.id),
+      ...restoredMarks(db, workspaceId, "memo", [memo]),
       ...(shared ? [...shared.statements, ...revisionStatements] : []),
     ]);
 

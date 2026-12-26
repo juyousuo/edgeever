@@ -5,6 +5,7 @@ import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts
 import { getDiscoverySettings, saveDiscoverySettings, checkDiscoveries, listDiscoveries, acknowledgeDiscovery } from "./companion-discovery.ts";
 import { createMemoRecord, getMemoDetail, updateMemoRecord } from "./memo-service.ts";
 import { applyCompanionAction, getCompanionAction } from "./companion-actions.ts";
+import { setMemoOriginal } from "./original-texts.ts";
 import { CompanionDiscoverySettingsInputSchema } from "@edgeever/shared";
 import { MockLanguageModelV4 } from "ai/test";
 import { generateCompanionDiscovery } from "../../../packages/client/src/discovery-direct.ts";
@@ -44,6 +45,20 @@ async function setup(kind = "merge") {
 }
 
 describe("quiet discoveries", () => {
+  test("a merge that the assistant proposed takes no original apart, also when a person confirms it", async () => {
+    for (const [first, code] of [[true, "original_text"], [false, "companion_action_conflict"]]) {
+      const f = await setup(); await f.enable();
+      const mark = () => setMemoOriginal(f.db, scope.workspaceId, f.notes[1].id, true, actor);
+      if (first) await mark();
+      await f.run();
+      const [item] = await listDiscoveries(f.db, scope);
+      // Marked after the proposal, which is then no longer current.
+      if (!first) await mark();
+      await expect(applyCompanionAction(f.db, scope, item.action.id, f.context)).rejects.toMatchObject({ code });
+      for (const note of f.notes) expect(await getMemoDetail(f.db, scope.workspaceId, note.id)).toMatchObject({ contentMarkdown: note.contentMarkdown, isDeleted: false });
+      expect((await getCompanionAction(f.db, scope, item.action.id)).status).not.toBe("applied");
+    }
+  });
   test("is off by default and neither loads a model nor reads candidate bodies", async () => {
     const f = await setup();
     expect(await getDiscoverySettings(f.db, scope)).toMatchObject({ enabled: false, version: 0 });

@@ -119,6 +119,7 @@ describe("resource service contracts", () => {
         };
         return statement;
       },
+      batch: async (statements) => Promise.all(statements.map((statement) => statement.run())),
     };
     const context = {
       get: () => ({ workspaceId: "ws_1" }),

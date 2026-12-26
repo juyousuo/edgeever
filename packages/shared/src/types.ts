@@ -23,6 +23,8 @@ export type Notebook = {
   iconInverted?: boolean;
   rowInverted?: boolean;
   hiddenFromAllNotes?: boolean;
+  /** Holds original texts, together with the notebooks below it. */
+  markedOriginal?: boolean;
   sortOrder: number;
   memoCount: number;
   lastMemoUpdatedAt: string | null;
@@ -61,6 +63,8 @@ export type MemoDetail = MemoSummary & {
   contentText: string;
   contentHash: string;
   sharedTableRevision?: number | null;
+  /** Marked itself as an original text. Only backups carry this. */
+  markedOriginal?: boolean;
   sourceMemoIds: string[];
   mergeSourceCount: number;
   mergedIntoMemoId: string | null;

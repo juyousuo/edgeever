@@ -10,6 +10,7 @@ import { sha256 } from "./hash-utils";
 import { upsertMemoSearchDocumentStatement } from "./memo-search-index";
 import { indexStatements, type SharedFieldIndex } from "./shared-table-index";
 import { normalizeSharedRecord, recordProjection, tableHeader } from "./shared-table-store";
+import { restoredMarks } from "./original-texts";
 import type { DatabaseAdapter } from "./storage-contract";
 import { compactSharedMemo } from "./table-memo-storage";
 import { tableStatement } from "./table-query-sql";
@@ -274,6 +275,7 @@ export class ChunkedTableRestore {
           VALUES(${memoId},${stored.content_json},${stored.content_markdown},${stored.content_text},${memo.contentHash},${memo.revision},${reference},${memo.createdAt},${memo.updatedAt})
           ON CONFLICT(memo_id) DO UPDATE SET content_json = excluded.content_json,content_markdown = excluded.content_markdown,content_text = excluded.content_text,
             content_hash = excluded.content_hash,revision = excluded.revision,shared_table_revision = excluded.shared_table_revision,updated_at = excluded.updated_at`,
+        ...restoredMarks(this.db, workspace, "memo", [memo]),
         sql`DELETE FROM memo_revisions WHERE memo_id = ${memoId}`,
         sql`INSERT INTO memo_revisions(id,memo_id,revision,title,tags_json,content_json,content_markdown,content_text,content_hash,created_by,created_at,shared_table_revision)
           SELECT revision_id,${memoId},json_extract(revision_json,'$.revision'),json_extract(revision_json,'$.title'),json_extract(revision_json,'$.tags'),

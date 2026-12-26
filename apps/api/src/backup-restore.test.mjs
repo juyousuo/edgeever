@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { DEFAULT_MEMO_TITLE, emptyDoc } from "@edgeever/shared";
+import { createEdgeEverZip, parseEdgeEverZip } from "@edgeever/shared/backup-archive";
 import { AppError } from "./app-error.ts";
 import { registerBackupRoutes } from "./backup-routes.ts";
 import { apiError } from "./http-errors.ts";
 import { restoreJsonMemos, restoreJsonNotebooks } from "./backup-service.ts";
 import { sha256, sha256Bytes } from "./hash-utils.ts";
 import { createMemoRecord, getMemoDetail, mapMemoDetail } from "./memo-service.ts";
+import { listNotebooks } from "./notebook-service.ts";
 import { createImageResource } from "./resource-service.ts";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
 
@@ -232,6 +234,34 @@ describe("JSON backup and restore", () => {
       .toEqual([plan.id]);
     expect(target.sqlite.query("SELECT name FROM memo_tags WHERE memo_id = ? ORDER BY name").all(plan.id).map((row) => row.name))
       .toEqual(["2026", "travel"]);
+  });
+
+  test("brings the marks of original texts along, and never takes one off", async () => {
+    const source = installation();
+    const { plan, notes } = await populate(source);
+    const marks = ({ sqlite }) => ({
+      notebooks: sqlite.query("SELECT notebook_id AS id FROM original_notebooks").all().map((row) => row.id),
+      notes: sqlite.query("SELECT memo_id AS id FROM original_memos ORDER BY id").all().map((row) => row.id),
+    });
+    source.sqlite.exec("INSERT INTO original_notebooks VALUES ('nb_trips')");
+    source.sqlite.query("INSERT INTO original_memos VALUES (?)").run(notes[0].id);
+    const backup = await exportBackup(source);
+    expect(backup.memos.filter(({ memo }) => memo.markedOriginal).map(({ memo }) => memo.id)).toEqual([notes[0].id]);
+    // Written and read as the file that a person downloads.
+    const listed = await listNotebooks(source.storage.db, WORKSPACE_ID);
+    const { notebooks } = await parseEdgeEverZip(await createEdgeEverZip({
+      listNotebooks: async () => ({ notebooks: listed }), listPrompts: async () => ({ prompts: [] }),
+      getPage: async () => ({ memos: [], resources: [], revisions: [], totalCount: 0, nextOffset: null }),
+    }, { edgeeverVersion: "1.0.0", buildId: "test" }));
+    expect(notebooks.filter((notebook) => notebook.markedOriginal).map((notebook) => notebook.id)).toEqual(["nb_trips"]);
+
+    const target = installation();
+    await restoreBackup(target, { ...backup, notebooks });
+    expect(marks(target)).toEqual({ notebooks: ["nb_trips"], notes: [notes[0].id] });
+    // An older backup knows no marks. What was marked since then stays marked.
+    target.sqlite.query("INSERT INTO original_memos VALUES (?)").run(plan.id);
+    await restoreBackup(target, { ...backup, memos: backup.memos.map(({ memo: { markedOriginal: _mark, ...memo }, ...rest }) => ({ memo, ...rest })) });
+    expect(marks(target)).toEqual({ notebooks: ["nb_trips"], notes: [notes[0].id, plan.id].sort() });
   });
 
   test("restoring the same backup twice changes nothing and keeps one copy of each file", async () => {

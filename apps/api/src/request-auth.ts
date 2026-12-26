@@ -22,6 +22,7 @@ export const getAuditActor = (c: AppContext): AuditActor => {
   return {
     actorType: auth?.actorType ?? "user",
     actorId: auth?.actorId ?? null,
+    ...(auth?.viaTool ? { viaTool: true } : {}),
   };
 };
 

@@ -6,7 +6,9 @@ import { createMemoRecord, deleteMemosRecord, getCurrentWorkspaceIdentity, getMe
   restoreMemosRecord, searchMemoSummaries, updateMemoRecord } from "./memo-service";
 
 // Both remote MCP and the built-in companion use this exact dispatcher.
-export const executeWorkspaceTool = (context: AppContext, auth: AuthContext, name: string, args: Record<string, unknown>) =>
-  callMcpTool(context, auth, name, args, { clampNumber, createMemoRecord, deleteMemosRecord,
+export const executeWorkspaceTool = (context: AppContext, auth: AuthContext, name: string, args: Record<string, unknown>) => {
+  context.set?.("auth", { ...auth, viaTool: true });
+  return callMcpTool(context, auth, name, args, { clampNumber, createMemoRecord, deleteMemosRecord,
     getCurrentWorkspaceIdentity, getMemoDetail, getMemoDetailRow, getTableMemoSource, getMemosForBulkAction, importMemosRecord,
     listMemosForMcp, mergeMemosRecord, moveMemosToNotebook, restoreMemosRecord, searchMemoSummaries, updateMemoRecord });
+};

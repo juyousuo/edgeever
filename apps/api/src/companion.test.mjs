@@ -14,6 +14,7 @@ import { applyCompanionAction, proposeCompanionAction, listCompanionActions, dis
 import { createMemoRecord, getMemoDetail, updateMemoRecord } from "./memo-service.ts";
 import { COMPANION_MCP_TOOLS } from "./companion-tool-catalog.ts";
 import { AppError } from "./app-error.ts";
+import { setMemoOriginal } from "./original-texts.ts";
 
 const databases = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -230,6 +231,19 @@ describe("companion organization proposals", () => {
     expect((await getMemoDetail(db, scope.workspaceId, notes[0].id, true)).isDeleted).toBe(true);
     expect((await applyCompanionAction(db, scope, proposalId)).resultMemoId).toBe(merged.id);
     expect(sqlite.query("SELECT COUNT(*) AS count FROM companion_action_checks").get().count).toBe(0);
+  });
+
+  test("a confirmed merge does not take an original apart", async () => {
+    const { db, sqlite, notes, row, inspected, complete } = await organizationFixture();
+    const { proposalId } = await proposeCompanionAction(db, scope, row.id, { kind: "merge", memoIds: notes.map(n => n.id), title: "Collected ideas", reason: "One idea" }, inspected);
+    await complete();
+    const person = { actorType: "user", actorId: scope.ownerId };
+    await setMemoOriginal(db, scope.workspaceId, notes[1].id, true, person);
+    await expect(applyCompanionAction(db, scope, proposalId)).rejects.toMatchObject({ code: "original_text", status: 403 });
+    for (const note of notes) expect(await getMemoDetail(db, scope.workspaceId, note.id)).toMatchObject({ contentMarkdown: note.contentMarkdown, revision: note.revision });
+    expect(sqlite.query("SELECT COUNT(*) AS count FROM memos WHERE workspace_id = ?").get(scope.workspaceId).count).toBe(2);
+    await setMemoOriginal(db, scope.workspaceId, notes[1].id, false, person);
+    expect((await applyCompanionAction(db, scope, proposalId)).status).toBe("applied");
   });
 
   test("rejects uninspected, duplicate, stale or foreign source notes and caps proposals", async () => {

@@ -71,7 +71,7 @@ describe("rows read by table facts in the local D1 emulator", () => {
       expect(result.overviews[0].items.length).toBe(5);
       // A limited token resolves its notebooks first.
       expect(queries).toBeLessThanOrEqual(caller === auth ? 1 : 3);
-      expect(rowsRead).toBeLessThanOrEqual(caller === auth ? 8 : 20);
+      expect(rowsRead).toBeLessThanOrEqual(caller === auth ? 10 : 20);
     }
     const { rowsRead, rowsWritten, result } = await local.measure(() => refreshFactOverviews(local.db));
     expect(result).toEqual({ refreshed: 0 });
@@ -93,5 +93,24 @@ describe("rows read by table facts in the local D1 emulator", () => {
     const { rowsRead, result } = await local.measure(() => call("query_table_facts", { subject: "Topic 3" }));
     expect(result.facts[0].facts).toEqual({ rule: "Changed" });
     expect(rowsRead).toBeLessThan(NOTES / 2);
+  });
+
+  test("original texts are found, kept and left out without reading the other notes", async () => {
+    const { db } = local;
+    await db.batch([
+      db.prepare("INSERT INTO notebooks (id, workspace_id, name, sort_order, created_at, updated_at) VALUES ('nb_laws', 'ws', 'Laws', 0, '', '')"),
+      db.prepare("INSERT INTO original_notebooks (notebook_id) VALUES ('nb_laws')"),
+    ]);
+    const law = (await createMemoRecord(db, "ws", { notebookId: "nb_laws", title: "Law", contentMarkdown: "## Page 2\n\nArticle 1\nThe wording." }, { actorType: "user", actorId: "u" }, "test")).id;
+    for (const [tool, args] of [
+      ["find_original_passages", { query: "wording" }], ["find_original_passages", { memoId: law, page: 2 }], ["get_memo", { memoId: law }], ["query_table_facts", { subject: "Topic 3" }],
+    ]) {
+      const { rowsRead } = await local.measure(() => call(tool, args));
+      expect({ tool, few: rowsRead < NOTES / 10 || rowsRead }).toEqual({ tool, few: true });
+    }
+    for (const memoId of [law, "memo_1"]) {
+      const { rowsRead } = await local.measure(() => call("update_memo", { memoId, contentMarkdown: "Changed" }).catch((error) => expect(error.code).toBe("original_text")));
+      expect(rowsRead).toBeLessThan(NOTES / 2);
+    }
   });
 });

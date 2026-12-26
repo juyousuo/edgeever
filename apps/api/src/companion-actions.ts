@@ -3,6 +3,7 @@ import { CompanionActionPlanSchema, normalizeTags, type CompanionAction, type Co
   type CompanionActionPlan } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { getMemoDetail, mergeMemosRecord, updateMemoRecord, type MemoMutationCommit } from "./memo-service";
+import { explainOriginal, keepOriginals } from "./original-texts";
 import type { CompanionScope } from "./companion-service";
 import type { DatabaseAdapter } from "./storage-contract";
 import type { AppContext } from "./api-context";
@@ -112,6 +113,8 @@ export const applyCompanionAction = async (db: DatabaseAdapter, scope: Companion
   try {
     const actor = { actorType: "user" as const, actorId: scope.ownerId };
     if (action.plan.kind === "merge") {
+      // Proposed by the assistant, so what agents may not do to an original stays closed here as well.
+      commit.before.push(...keepOriginals(db, scope.workspaceId, { actorType: "agent" }, action.plan.memoIds));
       await mergeMemosRecord(db, scope.workspaceId, { memoIds: action.plan.memoIds,
         title: action.plan.title, notebookId: action.notes[0].notebookId }, actor, scope.ownerId, commit);
     } else {
@@ -123,9 +126,11 @@ export const applyCompanionAction = async (db: DatabaseAdapter, scope: Companion
     const completed = await getCompanionAction(db, scope, id);
     if (completed?.status !== "applied") throw conflict();
     return completed;
-  } catch (error) {
+  } catch (failure) {
+    const error = explainOriginal(failure);
     const recovered = await getCompanionAction(db, scope, id);
     if (recovered?.status === "applied") return recovered;
+    if (error instanceof AppError && error.code === "original_text") throw error;
     if (error instanceof AppError || /constraint/i.test(String(error))) throw conflict();
     throw error;
   }

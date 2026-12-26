@@ -117,6 +117,7 @@ export const JsonBackupNotebookSchema = z.object({
   isBold: z.boolean().optional(),
   iconInverted: z.boolean().optional(),
   rowInverted: z.boolean().optional(),
+  markedOriginal: z.boolean().optional(),
   sortOrder: z.number().int(),
   createdAt: DateTimeSchema,
   updatedAt: DateTimeSchema,
@@ -159,6 +160,7 @@ export const BackupMemoDetailSchema = z.object({
   mergeSourceCount: z.number().int().min(0),
   mergedIntoMemoId: z.string().nullable(),
   sharedTableRevision: z.number().int().positive().optional(),
+  markedOriginal: z.boolean().optional(),
 });
 
 export const JsonBackupMemoSchema = z.object({

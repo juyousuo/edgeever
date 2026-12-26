@@ -8,6 +8,7 @@ import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
 import { isoNow } from "./entity-utils";
 import { apiError, badRequest, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
+import { refuseOriginals } from "./original-texts";
 import { getSharedWithMeResourceRow } from "./internal-share-service";
 import { getPendingResourceBlobRow } from "./pending-resource-service";
 import {
@@ -598,12 +599,17 @@ export const registerResourceRoutes = (
       return appErrorResponse(context, error);
     }
 
+    const actor = getAuditActor(context);
+    try {
+      await refuseOriginals(context.env.storage.db, getWorkspaceId(context), actor, [resource.memo_id]);
+    } catch (error) {
+      return appErrorResponse(context, error);
+    }
     const source = await resolveObjectStorage(context.env, resource.storage_config_id);
     await source.store.delete(resource.object_key);
 
     if (!resource.is_deleted) {
       const now = isoNow();
-      const actor = getAuditActor(context);
       await context.env.storage.db.batch([
         context.env.storage.db.prepare(
           `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?`,

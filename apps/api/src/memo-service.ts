@@ -46,6 +46,7 @@ import { isTableMigrationPausedError } from "./database-errors";
 import { clampNumber, createId, isoNow, parseJsonArray } from "./entity-utils";
 import { notebookExists, workspaceInboxId } from "./notebook-service";
 import { softDeleteMemoStatements } from "./memo-trash-statements";
+import { explainOriginal, guarded, keepOriginals, keepOriginalsInPlace, keepOriginalsInTrash, refuseOriginals, refuseOriginalsInTrash } from "./original-texts";
 import { sha256 } from "./hash-utils";
 import { getRequiredString } from "./mcp-json-rpc";
 import {
@@ -100,6 +101,7 @@ export type MemoDetailRow = MemoSummaryRow & {
   content_hash: string;
   shared_table_revision?: number | null;
   stored_shared_table_revision?: number | null;
+  marked_original?: number;
 };
 
 type MemoEditSessionRow = {
@@ -136,6 +138,7 @@ export const mapMemoDetail = (row: MemoDetailRow): MemoDetail => ({
   contentText: row.content_text,
   contentHash: row.content_hash,
   ...(row.shared_table_revision != null ? { sharedTableRevision: row.shared_table_revision } : {}),
+  ...(row.marked_original ? { markedOriginal: true } : {}),
   sourceMemoIds: parseJsonArray(row.source_memo_ids),
   mergeSourceCount: row.merge_source_count,
   mergedIntoMemoId: row.merged_into_memo_id,
@@ -592,6 +595,7 @@ export const applySharedMemoRecords = async (
       expectedRevision: current.shared_table_revision, ...changes,
     }, [
       cas,
+      ...keepOriginals(db, workspaceId, actor, [current.id]),
       ...(keepRevision ? [createMemoRevisionStatementService(db, savedRevision, actorLabel, now)] : []),
       db.prepare(`UPDATE memo_contents SET content_json = ?, content_markdown = ?, content_text = ?,
         content_hash = ?, revision = ?, shared_table_revision = ?, updated_at = ? WHERE memo_id = ?`)
@@ -604,7 +608,8 @@ export const applySharedMemoRecords = async (
       upsertMemoSearchDocumentStatement(db, current.id, current.title ?? "", stored.content_text, parseJsonArray(current.tags_json).join(" ")),
       auditStatement(db, actor.actorType, actor.actorId, "memo.update", "memo", current.id, { revision: nextRevision }),
     ]);
-  } catch (error) {
+  } catch (failure) {
+    const error = explainOriginal(failure);
     if (error instanceof AppError) throw error;
     const latest = await getSharedMemoWriteState(db, workspaceId, current.id);
     if (!latest || latest.revision !== current.revision || latest.notebook_id !== current.notebook_id) {
@@ -734,9 +739,10 @@ export const deleteMemosRecord = async (
   }
 
   const now = isoNow();
-  const statements: PreparedStatementAdapter[] = [];
+  const statements = keepOriginals(db, workspaceId, actor, uniqueMemoIds);
 
   if (permanent) {
+    await refuseOriginals(db, workspaceId, actor, uniqueMemoIds);
     const resourceRows = await db
       .prepare(
         `SELECT object_key, storage_config_id
@@ -772,7 +778,7 @@ export const deleteMemosRecord = async (
     }
   }
 
-  await db.batch(statements);
+  await guarded(db.batch(statements));
   return uniqueMemoIds.length;
 };
 
@@ -875,7 +881,8 @@ export const restoreMemosRecord = async (
   }
 
   const now = isoNow();
-  const statements: PreparedStatementAdapter[] = [];
+  const homeless = rows.results.filter((row) => !activeNotebookIds.has(row.notebook_id)).map((row) => row.id);
+  const statements: PreparedStatementAdapter[] = inbox ? keepOriginalsInPlace(db, workspaceId, actor, homeless, inbox.id) : [];
 
   for (const row of rows.results) {
     const restoreNotebookId = activeNotebookIds.has(row.notebook_id) ? row.notebook_id : inbox!.id;
@@ -904,7 +911,7 @@ export const restoreMemosRecord = async (
     );
   }
 
-  await db.batch(statements);
+  await guarded(db.batch(statements));
   return uniqueMemoIds.length;
 };
 
@@ -944,6 +951,7 @@ export const emptyTrashMemosRecord = async (
     return 0;
   }
 
+  await refuseOriginalsInTrash(db, workspaceId, actor);
   const resourceRows = await db
     .prepare(
       `SELECT r.object_key, r.storage_config_id
@@ -957,7 +965,8 @@ export const emptyTrashMemosRecord = async (
     await deleteStoredObjects(env, resourceRows.results);
   }
 
-  await db.batch([
+  await guarded(db.batch([
+    ...keepOriginalsInTrash(db, workspaceId, actor),
     ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1`, [workspaceId]),
     db.prepare(`UPDATE resources SET original_memo_id = NULL WHERE original_memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
     db.prepare(`DELETE FROM resources WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
@@ -965,7 +974,7 @@ export const emptyTrashMemosRecord = async (
     db.prepare(`DELETE FROM memo_contents WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
     db.prepare(`DELETE FROM memos WHERE workspace_id = ? AND is_deleted = 1`).bind(workspaceId),
     auditStatement(db, actor.actorType, actor.actorId, "memo.trash_empty", "trash", "memos", { deleted }),
-  ]);
+  ]));
 
   return deleted;
 };
@@ -1000,6 +1009,7 @@ export const moveMemosToNotebook = async (
 
   const now = isoNow();
   const statements: PreparedStatementAdapter[] = [
+    ...keepOriginalsInPlace(db, workspaceId, actor, uniqueMemoIds, notebookId),
     db
       .prepare(
         `UPDATE memos
@@ -1020,7 +1030,7 @@ export const moveMemosToNotebook = async (
     );
   }
 
-  await db.batch(statements);
+  await guarded(db.batch(statements));
   return uniqueMemoIds.length;
 };
 
@@ -1122,8 +1132,9 @@ export const mergeMemosRecord = async (
   const newMemoId = createId("memo");
   const now = isoNow();
 
-  await db.batch([
+  await guarded(db.batch([
     ...(commit?.before ?? []),
+    ...keepOriginals(db, workspaceId, actor, uniqueMemoIds),
     db
       .prepare(
         `INSERT INTO memos (
@@ -1175,7 +1186,7 @@ export const mergeMemosRecord = async (
       sourceMemoIds: uniqueMemoIds,
     }),
     ...(commit?.after(newMemoId) ?? []),
-  ]);
+  ]));
 
   const memo = await getMemoDetail(db, workspaceId, newMemoId);
 
@@ -1770,6 +1781,8 @@ export const updateMemoRecord = retryAtTableCutover(async (
 
   const statements = [
     ...(commit?.before ?? []),
+    ...(contentHash === current.content_hash ? [] : keepOriginals(db, workspaceId, actor, [id])),
+    ...(notebookId === current.notebook_id ? [] : keepOriginalsInPlace(db, workspaceId, actor, [id], notebookId)),
     ...revisionStatements,
     ...releaseResourceStatements,
     db
@@ -1850,7 +1863,9 @@ export const updateMemoRecord = retryAtTableCutover(async (
         : [];
       await db.batch([...statements, ...initialization]);
     }
-  } catch (error) {
+  } catch (failure) {
+    const error = explainOriginal(failure);
+    if (error !== failure) throw error;
     if (error instanceof AppError && error.code === "revision_conflict") {
       return { error: error.code, message: error.message, status: error.status };
     }

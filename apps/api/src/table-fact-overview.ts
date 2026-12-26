@@ -2,7 +2,7 @@ import { AppError } from "./app-error";
 import type { DatabaseAdapter } from "./storage-contract";
 import { builtAttributeNames, formatFactTime, layoutFollowsRules, mappingOffset, missingMappedFields } from "./table-fact-rules";
 import {
-  accessBinds, accessSql, glance, judgedSql, openPoints, readCurrentFacts, VERSION_SQL, type Caller, type JudgedRow,
+  accessBinds, factAccessSql, glance, judgedSql, openPoints, readCurrentFacts, VERSION_SQL, type Caller, type JudgedRow,
 } from "./table-fact-service";
 import type { NotebookAccess } from "./token-notebook-access";
 
@@ -133,7 +133,7 @@ const storeOverview = async (db: DatabaseAdapter, { workspaceId, access }: Calle
    SELECT s.table_id, ?, ${VERSION_SQL}, ?, ? FROM table_fact_sources s
    CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
    JOIN memo_contents_for_read c ON c.memo_id = m.id
-   WHERE s.table_id = ? AND s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(access, "read")}
+   WHERE s.table_id = ? AND s.workspace_id = ? AND m.is_deleted = 0 ${factAccessSql(access, "read")}
      AND ${body ? `s.built_layout = ? AND s.built_version = ? AND s.built_version = ${VERSION_SQL}` : "s.mapping_json ->> '$.overview' IS NOT NULL"}
    ON CONFLICT(table_id) DO UPDATE SET layout = excluded.layout, version = excluded.version,
      next_change_at = excluded.next_change_at, body_json = excluded.body_json
@@ -151,7 +151,7 @@ const listOverviews = async (db: DatabaseAdapter, { workspaceId, access }: Calle
      LEFT JOIN table_fact_overviews o ON o.table_id = s.table_id AND o.layout = s.built_layout AND o.version = s.built_version
        AND o.version = ${VERSION_SQL} AND (o.next_change_at IS NULL OR o.next_change_at > ?)
      WHERE s.workspace_id = ? AND s.mapping_json ->> '$.overview' IS NOT NULL AND m.is_deleted = 0 AND (? IS NULL OR s.table_id = ?)
-       ${accessSql(access, "read")}
+       ${factAccessSql(access, "read")}
      ORDER BY s.table_id LIMIT ${TABLE_LIMIT}`,
   ).bind(new Date().toISOString(), workspaceId, tableId, tableId, ...accessBinds(access, "read")).all<StoredRow>()).results;
 
@@ -196,7 +196,7 @@ export const refreshFactOverviews = async (db: DatabaseAdapter) => {
      CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
      JOIN memo_contents_for_read c ON c.memo_id = m.id
      LEFT JOIN table_fact_overviews o ON o.table_id = s.table_id
-     WHERE s.mapping_json ->> '$.overview' IS NOT NULL AND m.is_deleted = 0
+     WHERE s.mapping_json ->> '$.overview' IS NOT NULL AND m.is_deleted = 0 ${factAccessSql(undefined, "read")}
        AND (o.version IS NOT ${VERSION_SQL} OR o.next_change_at <= ?) LIMIT ${REFRESH_LIMIT}`,
   ).bind(new Date().toISOString()).all<{ table_id: string; workspace_id: string }>()).results;
   for (const { table_id: tableId, workspace_id: workspaceId } of due) {

@@ -16,6 +16,7 @@ import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
 import { resolveObjectStorage } from "./object-storage";
+import { explainOriginal, keepOriginals } from "./original-texts";
 import { getWorkspaceId } from "./request-auth";
 import {
   memoNotebookAccessSql,
@@ -470,7 +471,8 @@ export const replaceResourceContent = async (
     // A failed database response does not prove that its write failed. Retain
     // bytes once the pointer update is submitted unless it is confirmed unused.
     candidateMayBeLive = true;
-    await context.env.storage.db.prepare(
+    const { db } = context.env.storage;
+    const swap = db.prepare(
       `UPDATE resources
        SET object_key = ?, mime_type = ?, filename = COALESCE(?, filename), byte_size = ?, sha256 = ?, width = NULL, height = NULL, updated_at = ?
        WHERE id = ? AND sha256 = ? AND is_deleted = 0`,
@@ -484,7 +486,9 @@ export const replaceResourceContent = async (
       now,
       current.id,
       input.expectedContentHash,
-    ).run();
+    );
+    const kept = keepOriginals(db, workspaceId, input.actor, [current.memo_id]);
+    await (kept.length ? db.batch([...kept, swap]) : swap.run());
 
     const updated = await getResourceRow(context.env.storage.db, workspaceId, current.id);
     if (!updated || updated.object_key !== nextObjectKey) {
@@ -509,7 +513,9 @@ export const replaceResourceContent = async (
     ).run();
     await source.store.delete(current.object_key).catch(() => undefined);
     return mapResource(updated);
-  } catch (error) {
+  } catch (failure) {
+    const error = explainOriginal(failure);
+    if (error !== failure) candidateMayBeLive = false;
     if (!candidateMayBeLive) await source.store.delete(nextObjectKey).catch(() => undefined);
     throw error;
   }

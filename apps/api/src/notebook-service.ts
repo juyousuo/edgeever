@@ -4,6 +4,7 @@ import { AppError } from "./app-error";
 import { auditStatement } from "./audit";
 import { createId, isoNow, slugify } from "./entity-utils";
 import { softDeleteMemoStatements } from "./memo-trash-statements";
+import { guarded, keepOriginalNotebookInPlace, keepOriginalsBelow, markOriginal } from "./original-texts";
 import { memoNotebookAccessSql, notebookAccessBinds, notebookIdsBind, notebookInListSql, type NotebookAccess } from "./token-notebook-access";
 import type { DatabaseAdapter } from "./storage-contract";
 import { isInboxNotebook, workspaceInboxId } from "./workspace-provisioning";
@@ -36,6 +37,7 @@ export type NotebookRow = {
   icon_inverted?: number;
   row_inverted?: number;
   hidden_from_all_notes?: number;
+  marked_original: number;
   sort_order: number;
   memo_count: number | null;
   last_memo_updated_at: string | null;
@@ -56,6 +58,7 @@ export const mapNotebook = (row: NotebookRow): Notebook => ({
   iconInverted: row.icon_inverted === 1,
   rowInverted: row.row_inverted === 1,
   ...(row.hidden_from_all_notes === undefined ? {} : { hiddenFromAllNotes: row.hidden_from_all_notes === 1 }),
+  markedOriginal: row.marked_original === 1,
   sortOrder: row.sort_order,
   memoCount: row.memo_count ?? 0,
   lastMemoUpdatedAt: row.last_memo_updated_at,
@@ -66,6 +69,7 @@ export const mapNotebook = (row: NotebookRow): Notebook => ({
 export const notebookSelectSql = (tail: string, visibility?: ReturnType<typeof notebookVisibility>) => `
   SELECT n.id,
          ${visibility?.select ?? ""}
+         n.id IN (SELECT notebook_id FROM original_notebooks) AS marked_original,
          n.parent_id,
          n.name,
          n.slug,
@@ -264,21 +268,25 @@ export const updateNotebookRecord = async (
     throw new AppError("not_found", "Notebook not found", 404);
   }
 
-  const { hiddenFromAllNotes, ...metadata } = input;
-  if (hiddenFromAllNotes !== undefined && !userId && !Object.keys(metadata).length) return current;
+  const { hiddenFromAllNotes, markedOriginal, ...metadata } = input;
+  if (hiddenFromAllNotes !== undefined && !userId && Object.keys(input).length === 1) return current;
   const preference = userId && hiddenFromAllNotes !== undefined
     ? hiddenFromAllNotes
       ? db.prepare("INSERT OR IGNORE INTO all_notes_hidden_notebooks (user_id, notebook_id) VALUES (?, ?)").bind(userId, id)
       : db.prepare("DELETE FROM all_notes_hidden_notebooks WHERE user_id = ? AND notebook_id = ?").bind(userId, id)
     : null;
-  if (preference && Object.keys(metadata).length === 0) {
+  const settings = [
+    ...(preference ? [preference] : []),
+    ...(markedOriginal === undefined ? [] : [await markOriginal(db, workspaceId, actor, { notebookId: id }, markedOriginal)]),
+  ];
+  if (settings.length && Object.keys(metadata).length === 0) {
     await db.batch([
-      preference,
+      ...settings,
       db.prepare(`INSERT INTO mobile_sync_changes (workspace_id, entity_type, entity_id, operation)
         VALUES (?, 'notebook', ?, 'upsert')`).bind(workspaceId, id),
       auditStatement(db, actor.actorType, actor.actorId, "notebook.update", "notebook", id, input),
     ]);
-    return { ...current, hiddenFromAllNotes };
+    return { ...current, ...(preference ? { hiddenFromAllNotes } : {}), ...(markedOriginal === undefined ? {} : { markedOriginal }) };
   }
 
   const nextName = input.name ?? current.name;
@@ -301,8 +309,9 @@ export const updateNotebookRecord = async (
     }
   }
 
-  await db.batch([
-    ...(preference ? [preference] : []),
+  await guarded(db.batch([
+    ...settings,
+    ...((nextParentId ?? null) === current.parentId ? [] : keepOriginalNotebookInPlace(db, actor, id, nextParentId ?? null)),
     db
       .prepare(
         `UPDATE notebooks
@@ -315,7 +324,7 @@ export const updateNotebookRecord = async (
         input.textColor === undefined ? current.textColor : input.textColor,
         input.colorTarget ?? current.colorTarget ?? "icon", Number(input.isBold ?? current.isBold ?? false), Number(input.iconInverted ?? current.iconInverted ?? false), Number(input.rowInverted ?? current.rowInverted ?? false), now, id, workspaceId),
     auditStatement(db, actor.actorType, actor.actorId, "notebook.update", "notebook", id, input),
-  ]);
+  ]));
 
   const notebook = await getNotebook(db, workspaceId, id, undefined, userId);
 
@@ -515,7 +524,8 @@ export const trashNotebookTree = async (
     WHERE workspace_id = ? AND is_deleted = 0 AND notebook_id IN (${notebookIdsSql})`;
   const now = isoNow();
   const statements = softDeleteMemoStatements(db, workspaceId, now, memoIdsSql, [workspaceId, ...notebookIdBindings]);
-  const results = await db.batch([
+  const results = await guarded(db.batch([
+    ...keepOriginalsBelow(db, workspaceId, actor, id),
     ...statements,
     db.prepare(
       `UPDATE notebooks INDEXED BY sqlite_autoindex_notebooks_1
@@ -526,7 +536,7 @@ export const trashNotebookTree = async (
       `INSERT INTO audit_events (id, actor_type, actor_id, action, entity_type, entity_id, metadata_json, created_at)
        SELECT ?, ?, ?, 'notebook.delete', 'notebook', ?, ?, ? WHERE changes() > 0`
     ).bind(createId("audit"), actor.actorType, actor.actorId, id, JSON.stringify({ includeNotes: true }), now),
-  ]);
+  ]));
   if (!(Number(results.at(-1)?.meta.changes) > 0) && !(await findRoot())?.is_deleted) {
     throw new AppError("notebook_changed", "The notebook hierarchy contains a protected or inaccessible notebook.", 409);
   }
@@ -556,12 +566,13 @@ export const restoreNotebookRecord = async (
   }
 
   const now = isoNow();
-  await db.batch([
+  await guarded(db.batch([
+    ...(parentId === current.parent_id ? [] : keepOriginalNotebookInPlace(db, actor, id, parentId)),
     db.prepare(
       `UPDATE notebooks SET is_deleted = 0, deleted_at = NULL, parent_id = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`
     ).bind(parentId, now, id, workspaceId),
     auditStatement(db, actor.actorType, actor.actorId, "notebook.restore", "notebook", id, {}),
-  ]);
+  ]));
 
   const notebook = await getNotebook(db, workspaceId, id, undefined, notebookPreferenceUser(actor));
   if (!notebook) throw new AppError("not_found", "Notebook not found after restore", 404);
