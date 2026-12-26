@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { serializeTableDocument } from "@edgeever/shared";
 import { callMcpTool } from "../apps/api/src/index.ts";
 import { createMemoRecord } from "../apps/api/src/memo-service.ts";
+import { refreshFactOverviews } from "../apps/api/src/table-fact-overview.ts";
 import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
 import { openLocalD1 } from "./fixtures/local-d1.mjs";
 
@@ -42,7 +43,8 @@ afterAll(() => local?.dispose());
 describe("rows read by table facts in the local D1 emulator", () => {
   const limited = { ...auth, notebookAccess: [{ notebookId: "nb", read: true, write: true }] };
   const steps = [
-    ["setting the index", () => ["set_table_fact_index", { memoId, mapping: { subjectFieldId: "topic", attributeFieldIds: ["rule"], entryFieldId: "no" } }]],
+    ["setting the index", () => ["set_table_fact_index", { memoId, mapping: { subjectFieldId: "topic", attributeFieldIds: ["rule"], entryFieldId: "no", overview: {} } }]],
+    ["the overview, built by the first reader", () => ["query_table_facts", { overview: true }]],
     ["one subject", () => ["query_table_facts", { memoId, subject: "Topic 3" }]],
     ["one subject in any table", () => ["query_table_facts", { subject: "Topic 3" }]],
     ["one subject, for a token limited to a notebook", () => ["query_table_facts", { subject: "Topic 3" }, limited]],
@@ -57,6 +59,21 @@ describe("rows read by table facts in the local D1 emulator", () => {
       expect(rowsRead).toBeLessThan(NOTES / 2);
     });
   }
+
+  test("a prepared overview reads a few rows, and so does the check for changes that runs after every write", async () => {
+    await call("query_table_facts", { overview: true });
+    for (const caller of [auth, limited]) {
+      const { rowsRead, queries, result } = await local.measure(() => call("query_table_facts", { overview: true }, caller));
+      expect(result.overviews[0].items.length).toBe(5);
+      // A limited token resolves its notebooks first.
+      expect(queries).toBeLessThanOrEqual(caller === auth ? 1 : 3);
+      expect(rowsRead).toBeLessThanOrEqual(caller === auth ? 8 : 20);
+    }
+    const { rowsRead, rowsWritten, result } = await local.measure(() => refreshFactOverviews(local.db));
+    expect(result).toEqual({ refreshed: 0 });
+    expect(rowsRead).toBeLessThanOrEqual(8);
+    expect(rowsWritten).toBe(0);
+  });
 
   test("the first question after an edit does not read the other notes", async () => {
     const { revision } = await call("get_table_records", { memoId, limit: 1 });

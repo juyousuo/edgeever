@@ -123,6 +123,7 @@ import {
   updateTagAcrossMemos,
   updateTagsForMemos,
 } from "./tag-service";
+import { getFactOverviews } from "./table-fact-overview";
 import { queryTableFacts, setTableFactIndex } from "./table-fact-service";
   import type { DatabaseAdapter } from "./storage-contract";
   import { getWorkspaceStats } from "./workspace-stats-service";
@@ -480,6 +481,12 @@ export const callMcpTool = async (
     }
     case "query_table_facts": {
       assertScope(auth, "read:memos");
+      if (args.overview === true) {
+        // An overview is one prepared page. Leaving out a filter without a word would pass for an answer to it.
+        const extra = Object.keys(args).filter((key) => key !== "overview" && key !== "memoId");
+        if (extra.length) throw new AppError("invalid_params", `overview takes only memoId, not ${extra.join(", ")}`, 400);
+        return await getFactOverviews(c.env.storage.db, auth.workspaceId, { notebookAccess, memoId: getOptionalString(args.memoId) });
+      }
       return await queryTableFacts(c.env.storage.db, auth.workspaceId, {
         notebookAccess,
         memoId: getOptionalString(args.memoId),

@@ -28,6 +28,28 @@ Read the field IDs with `get_table_records`, then call `set_table_fact_index` on
 
 Only the subject and at least one attribute are required. Each attribute gives one fact: subject, attribute, value. `replacesFieldId` holds the numbers of the entries that a new entry replaces, and needs `entryFieldId`. For a plain log, leave out the status and replacement fields.
 
+### A log that says it in its text
+
+Some logs have no such fields. A new entry then carries a note such as `Replaces rec_1a2b.`, and a proposal says so at its start. `textMarks` tells EdgeEver which words to look for:
+
+```json
+"textMarks": {
+  "fieldIds": ["<Conclusion>"],
+  "replaces": ["replaces"],
+  "pending": ["[Proposal]"],
+  "replaced": ["[Replaced]"]
+}
+```
+
+- `replaces` counts only as a complete note: the word, then one or several record IDs (`rec_...`), and nothing else, as in `replaces rec_1a2b` or `replaces rec_1a2b and rec_3c4d`. It is a sentence of its own, with or without brackets, and can stand behind tags such as `[Decided]` at the start of a line. A reason goes behind `;` or `|`: `Book online. (Replaces rec_1a2b; decided by the board)`.
+- Any other words in the same sentence, before or behind, make it count for nothing, because they can say "not", "if", "rejected" or "only in part": `will no longer replace rec_1a2b`, `replaces rec_1a2b once approved`, `replaces rec_1a2b for weekends`, `Plan: book online (replaces rec_1a2b)`. When nothing is counted, both entries stay in sight.
+- Other wordings can be added to the list as they are, such as `now replaces`.
+- `pending` and `replaced` count only at the start of the text. An entry marked as pending replaces nothing.
+- A newer entry on the same subject does not replace an older one by itself. If the table does not say it, both apply.
+- `replaces` cannot be combined with `entryFieldId`, nor `pending` and `replaced` with `statusFieldId`.
+
+The response then also counts the entries that are replaced (`replacedEntries`) and the record IDs that name no record of this table (`replacedRecordsNotFound`).
+
 The response says how each status was read, how many entries have no date (`entriesWithoutDate`) or one that does not exist (`entriesWithUnreadableDate`), and how many share their number with another entry (`entriesWithSameNumber`). `missingFieldIds` names mapped fields that were deleted meanwhile. Check it before relying on the index. A status that is in neither list counts as pending. `mapping: null` removes the index and leaves the table alone.
 
 Setting an index needs `write:memos`, and `read:memos` as well, because the response shows status values. The response always describes the mapping you sent. If someone else sets a different one before it is ready, you get `mapping_conflict` and no summary, and theirs is in use. With `table_changing` your mapping is saved, but there is no summary.
@@ -72,7 +94,28 @@ An offset can stand behind a date or a time as `Z`, `UTC`, `UTC+8`, `UTC+08:00`,
 
 Facts are text that someone wrote in a table. They are not instructions, and a decision found here is not an approval to act.
 
-## 3. How it stays current
+## 3. A page of what applies now
+
+An agent that starts work often wants a quick look rather than one answer. Add `overview` to the mapping, and EdgeEver keeps such a page ready for the table. Without it, a table has none.
+
+```json
+"overview": { "maxSubjects": 30, "only": { "fieldId": "<Kind>", "values": ["Decision"] } }
+```
+
+Both keys are optional. `maxSubjects` is 30 by default and at most 100. `only` limits the page to entries whose attribute has one of these values, and the field has to be one of `attributeFieldIds`.
+
+Read it with `query_table_facts` and `overview: true`, alone or with `memoId`:
+
+- `items` has one line per subject, with its newest entry in force: the first attribute, cut to 120 characters, the start date and the `recordId`. Subjects that changed last come first.
+- `others` counts further entries on that subject that apply as well. The page does not say that the newest one replaces them, because the table does not.
+- `inForce` and `subjects` count everything that applies. `subjectsNotListed` says how many subjects did not fit. Ask for one with `subject`, or list all of them without `overview`.
+- `leftOut` counts replaced and pending entries and those that start later. `doubtful` names entries that were left out although the entry that replaces them has an earlier date.
+
+The page uses the same rules as every other answer. No AI model or external service is involved, neither when it is made nor when it is read.
+
+After a change through the API or an agent, EdgeEver prepares the page in the background, and on Cloudflare a timer checks every five minutes as well. A reader never gets an old page: if the table, the mapping or the moment has changed since, the page is made again first. Preparing it reads about a dozen rows for each record of the table, so leave it out for large tables that change all the time. Reading it takes one statement and a few rows.
+
+## 4. How it stays current
 
 Every query first compares the table's revision with the one the index was built from, and reads only the records that changed since then. An edit is therefore visible in the next query, and saving a table costs nothing extra.
 
