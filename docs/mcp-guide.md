@@ -130,7 +130,7 @@ An empty answer means "no near-duplicate" only when it has no `checkIncomplete`.
 | `unavailable` | The check could not run, or the token cannot read notes. | Try again, or check by hand. |
 | `indexing` | After an upgrade, existing notes are indexed in the background (on Cloudflare, 100 every five minutes), and each check indexes a few more. | Try again later. |
 | `more_candidates` | Some notes that look close were not compared. The check compares 30 at a time, at most 90, and ends early once a group holds a match. | Look at the matches first, then check one notebook at a time with `notebookId`. |
-| `too_long` | This text, or a note of about its length, has more than 50,000 words or characters. Only the first part was compared. | Compare the rest by hand. |
+| `too_long` | Only the first part was compared: this text, or a note that can still be a copy of it, has more than 50,000 words or characters, or more than 400,000 characters with spaces, links and markup. | Compare the rest by hand. |
 | `too_short` | The text has fewer than 12 words or characters, or so few (under 17 by default) that a slightly shorter copy would have fewer than 12. | Compare by hand. |
 
 `find_similar_table_records` gives `too_short` and `too_long` in the same way.

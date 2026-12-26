@@ -130,7 +130,7 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 | `unavailable` | 检查无法执行，或 Token 无权读取笔记。 | 重试，或人工核对。 |
 | `indexing` | 升级后，已有笔记会在后台建立索引（在 Cloudflare 上每五分钟 100 篇），每次检查也会顺带补上一些。 | 稍后再试。 |
 | `more_candidates` | 有些看起来接近的笔记没有比较。检查每次比较 30 篇，最多 90 篇，某一组出现匹配后就提前结束。 | 先看匹配结果，再用 `notebookId` 逐个笔记本检查。 |
-| `too_long` | 这段文本，或长度相近的某篇笔记，超过 50,000 个词或字，只比较了开头部分。 | 其余部分人工核对。 |
+| `too_long` | 只比较了开头部分：这段文本，或仍可能是其副本的某篇笔记，超过 50,000 个词或字，或者连同空格、链接和标记超过 400,000 个字符。 | 其余部分人工核对。 |
 | `too_short` | 文本不足 12 个词或字，或者过短（默认不足 17 个），略短一点的副本就会不足 12 个。 | 人工核对。 |
 
 `find_similar_table_records` 也以同样方式返回 `too_short` 和 `too_long`。

@@ -4,7 +4,7 @@ import { globSync, readFileSync } from "node:fs";
 import { createRandom, editWords, reformatNote, renderNote, syntheticWords } from "../../../tests/fixtures/synthetic-notes.mjs";
 import { callMcpTool } from "./index.ts";
 import { nearDuplicateFingerprint, nearDuplicateTokens } from "@edgeever/shared/near-duplicate";
-import { refreshMemoFingerprints } from "./memo-similarity-service.ts";
+import { findSimilarTableRecords, refreshMemoFingerprints } from "./memo-similarity-service.ts";
 
 const migrations = globSync("migrations/*.sql").sort();
 
@@ -385,6 +385,72 @@ describe("a check that did not cover everything", () => {
     context.sqlite.query("UPDATE memo_fingerprints SET simhash_high = ?, simhash_low = ?, pair_count = ?").run(target.high, target.low, target.pairs);
     expect((await context.call("find_similar_memos", { contentMarkdown: original })).checkIncomplete).toBe("more_candidates");
     expect(await restricted("find_similar_memos", { contentMarkdown: original })).toEqual({ similarMemos: [] });
+  });
+
+  // 400,000 characters of a stored note are read. Each of these holds a copy that this part does not show.
+  const wide = (from, to) => Array.from({ length: to - from }, (_, index) => String(from + index).padStart(60, "x")).join(" ");
+  const cutNotes = [
+    ["long words, well under the word limit", wide(0, 8_000), wide(1_500, 8_000)],
+    ["one long run of characters before the text", `${"f".repeat(400_000)} ${original}`, edited],
+    ["a long comment before the text", `<!-- ${wide(0, 7_000)} -->\n\n${original}`, edited],
+    ["characters outside the basic plane", `${"\u{1f600}".repeat(200_001)} ${original}`, edited],
+  ];
+  for (const [name, stored, text] of cutNotes) {
+    test(`a stored note that is cut because of ${name} is never passed over in silence`, async () => {
+      const ready = async (notebook = "nb_a") => {
+        const context = fixture();
+        await create(context.call, stored, { notebookId: notebook, onSimilar: "ignore" });
+        return context;
+      };
+      const { call, sqlite } = await ready();
+      expect(await call("find_similar_memos", { contentMarkdown: text })).toMatchObject({ checkIncomplete: "too_long" });
+      expect(await create(call, text, { onSimilar: "stop" })).toMatchObject({ created: false, checkIncomplete: "too_long" });
+      const args = { source: "inbox", notebookId: "nb_a", items: [{ externalId: "one", contentMarkdown: text }] };
+      expect(await call("import_memos", { ...args, onSimilar: "stop" })).toMatchObject({ created: 0, needsReview: 1, results: [{ checkIncomplete: "too_long" }] });
+      expect(count(sqlite)).toBe(1);
+      expect(await create(call, text)).toMatchObject({ checkIncomplete: "too_long" });
+
+      // Notes that cannot be returned are not mentioned either.
+      const elsewhere = await ready("nb_other");
+      const restricted = elsewhere.caller({ notebookAccess: [{ notebookId: "nb_a" }], notebookAccessLevel: "write" });
+      expect(await restricted("find_similar_memos", { contentMarkdown: text })).toEqual({ similarMemos: [] });
+      expect(await elsewhere.call("find_similar_memos", { contentMarkdown: text, notebookId: "nb_a" })).toEqual({ similarMemos: [] });
+      elsewhere.sqlite.exec("UPDATE memos SET is_deleted = 1");
+      expect(await elsewhere.call("find_similar_memos", { contentMarkdown: text })).toEqual({ similarMemos: [] });
+    });
+  }
+
+  test("a cut note whose first part is already too long for a copy does not hold anything back", async () => {
+    const { call } = fixture();
+    await create(call, wide(0, 8_000), { onSimilar: "ignore" });
+    expect(await call("find_similar_memos", { contentMarkdown: original })).toEqual({ similarMemos: [] });
+    expect(await create(call, original, { onSimilar: "stop" })).toMatchObject({ memo: { id: expect.any(String) } });
+  });
+
+  test("a note that is shortened again counts as covered again", async () => {
+    const { call, sqlite } = fixture();
+    const { memo } = await create(call, `${"f".repeat(400_000)} ${original}`, { onSimilar: "ignore" });
+    expect(await call("find_similar_memos", { contentMarkdown: unrelated() })).toEqual({ similarMemos: [], checkIncomplete: "too_long" });
+    await call("update_memo", { memoId: memo.id, expectedRevision: memo.revision, contentMarkdown: "short" });
+    expect(await call("find_similar_memos", { contentMarkdown: unrelated() })).toEqual({ similarMemos: [] });
+    expect(indexed(sqlite)).toEqual([]);
+  });
+
+  test("a zero character does not end the text that is compared", async () => {
+    const { call } = fixture();
+    await create(call, `Note\u0000 ${original}`, { onSimilar: "ignore" });
+    expect((await call("find_similar_memos", { contentMarkdown: edited })).similarMemos).toHaveLength(1);
+    await create(call, `Note\u0000 ${wide(0, 7_000)}`, { onSimilar: "ignore" });
+    expect(await call("find_similar_memos", { contentMarkdown: unrelated() })).toEqual({ similarMemos: [], checkIncomplete: "too_long" });
+  });
+
+  test("a table row that is cut is never passed over in silence", () => {
+    // Several long text fields can add up to more than is compared.
+    const look = (stored, text) => findSimilarTableRecords(
+      { fields: [{ id: "a", name: "A", type: "text" }], records: [{ id: "one", cells: { a: stored } }] }, { a: text },
+    ).checkIncomplete;
+    for (const [name, stored, text] of cutNotes) expect([name, look(stored, text)]).toEqual([name, "too_long"]);
+    expect(look(cutNotes[0][1], original)).toBeUndefined();
   });
 
   test("a write-only token learns nothing, and stop refuses instead of writing", async () => {

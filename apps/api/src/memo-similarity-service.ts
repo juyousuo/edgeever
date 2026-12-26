@@ -37,8 +37,14 @@ const CONTENT_CHAR_LIMIT = NEAR_DUPLICATE_MAX_TOKENS * 8;
 
 // Tables, diagrams, posters, whiteboards and infographics keep their source in
 // a marker comment. Only prose is compared, so their payload is never loaded.
-const PROSE_SQL = `CASE WHEN instr(c.content_markdown, '<!-- edgeever-') > 0 THEN ''
-  ELSE substr(c.content_markdown, 1, ${CONTENT_CHAR_LIMIT}) END`;
+const IS_PROSE_SQL = `instr(c.content_markdown, '<!-- edgeever-') = 0`;
+const BYTES_SQL = `length(CAST(c.content_markdown AS BLOB))`;
+const FIRST_PART_SQL = `substr(c.content_markdown, 1, ${CONTENT_CHAR_LIMIT})`;
+// substr also ends at a zero character, so a note that fits is returned as it is.
+const PROSE_SQL = `CASE WHEN NOT ${IS_PROSE_SQL} THEN ''
+  WHEN ${BYTES_SQL} <= ${CONTENT_CHAR_LIMIT} THEN c.content_markdown ELSE ${FIRST_PART_SQL} END`;
+/** 1 when the note holds more than PROSE_SQL returns. */
+const PROSE_CUT_SQL = `(${IS_PROSE_SQL} AND ${BYTES_SQL} > ${CONTENT_CHAR_LIMIT} AND ${BYTES_SQL} > length(CAST(${FIRST_PART_SQL} AS BLOB)))`;
 
 export type SimilarMemo = {
   memoId: string;
@@ -58,7 +64,7 @@ export type SimilarMemo = {
  * - unavailable: the check could not run
  * - indexing: older notes are not in the index yet
  * - more_candidates: some notes that look close were not compared, matches or not
- * - too_long: only the first part of this text, or of a note about as long, was compared
+ * - too_long: only the first part was compared, of this text or of a note that can be a copy of it
  * - too_short: this text, or a copy of it that is a little shorter, holds too little to compare
  */
 export type CheckIncomplete = "unavailable" | "indexing" | "more_candidates" | "too_long" | "too_short";
@@ -71,8 +77,27 @@ export type SimilarMemoResult = {
 
 type FingerprintState = { version: number; change_cursor: number; backfill_after: string | null };
 
-const tokensOf = (text: string) => nearDuplicateTokens(text.slice(0, CONTENT_CHAR_LIMIT));
-const isCut = (text: string, tokens: Int32Array) => text.length > CONTENT_CHAR_LIMIT || tokens.length >= NEAR_DUPLICATE_MAX_TOKENS;
+type Compared = { tokens: Int32Array; cut: boolean };
+
+/** `cut` says that the text was already shortened before it came here. */
+const readText = (text: string, cut = false): Compared => {
+  const partial = cut || text.length > CONTENT_CHAR_LIMIT;
+  const tokens = nearDuplicateTokens(partial ? withoutOpenComment(text.slice(0, CONTENT_CHAR_LIMIT)) : text);
+  return { tokens, cut: partial || tokens.length >= NEAR_DUPLICATE_MAX_TOKENS };
+};
+
+/**
+ * Comments are not compared. One that is still open where the text was cut can close later, so
+ * it is left out as well. The whole text then never holds fewer tokens than its first part.
+ */
+const withoutOpenComment = (part: string) => {
+  for (let from = 0; ;) {
+    const open = part.indexOf("<!--", from);
+    const close = open < 0 ? -1 : part.indexOf("-->", open + 4);
+    if (close < 0) return open < 0 ? part : part.slice(0, open);
+    from = close + 3;
+  }
+};
 
 export const similarityLimits = (args: { maxDistance?: unknown; minSimilarity?: unknown }): NearDuplicateLimits => {
   const number = (value: unknown, name: string, min: number, max: number, fallback: number) => {
@@ -110,11 +135,13 @@ const readState = async (db: DatabaseAdapter): Promise<FingerprintState> => {
 const fingerprintStatements = async (db: DatabaseAdapter, memoIds: string[]): Promise<PreparedStatementAdapter[]> => {
   if (!memoIds.length) return [];
   const rows = await db.prepare(
-    `SELECT c.memo_id, c.content_hash, ${PROSE_SQL} AS prose
+    `SELECT c.memo_id, c.content_hash, ${PROSE_SQL} AS prose, ${PROSE_CUT_SQL} AS cut
      FROM memo_contents c WHERE c.memo_id IN (SELECT value FROM json_each(?))`,
-  ).bind(JSON.stringify(memoIds)).all<{ memo_id: string; content_hash: string; prose: string }>();
+  ).bind(JSON.stringify(memoIds)).all<{ memo_id: string; content_hash: string; prose: string; cut: number }>();
   return rows.results.map((row) => {
-    const fingerprint = nearDuplicateFingerprint(tokensOf(row.prose));
+    const { tokens, cut } = readText(row.prose, Boolean(row.cut));
+    // A cut note is kept even when its first part is too short, so that every check knows of it.
+    const fingerprint = nearDuplicateFingerprint(tokens) ?? (cut ? { high: 0, low: 0, pairs: Math.max(tokens.length - 1, 0) } : null);
     // A newer save has its own change entry, and another refresh may already have
     // handled it. Both writes therefore only apply to the text that was read.
     if (!fingerprint) {
@@ -124,13 +151,14 @@ const fingerprintStatements = async (db: DatabaseAdapter, memoIds: string[]): Pr
       ).bind(row.memo_id, row.content_hash);
     }
     return db.prepare(
-      `INSERT INTO memo_fingerprints (memo_id, workspace_id, simhash_high, simhash_low, pair_count)
-       SELECT m.id, m.workspace_id, ?, ?, ? FROM memos m
+      `INSERT INTO memo_fingerprints (memo_id, workspace_id, simhash_high, simhash_low, pair_count, is_cut)
+       SELECT m.id, m.workspace_id, ?, ?, ?, ? FROM memos m
        JOIN memo_contents c ON c.memo_id = m.id
        WHERE m.id = ? AND c.content_hash = ?
        ON CONFLICT(memo_id) DO UPDATE SET workspace_id = excluded.workspace_id,
-         simhash_high = excluded.simhash_high, simhash_low = excluded.simhash_low, pair_count = excluded.pair_count`,
-    ).bind(fingerprint.high, fingerprint.low, fingerprint.pairs, row.memo_id, row.content_hash);
+         simhash_high = excluded.simhash_high, simhash_low = excluded.simhash_low, pair_count = excluded.pair_count,
+         is_cut = excluded.is_cut`,
+    ).bind(fingerprint.high, fingerprint.low, fingerprint.pairs, Number(cut), row.memo_id, row.content_hash);
   });
 };
 
@@ -210,20 +238,23 @@ export const findSimilarMemos = async (db: DatabaseAdapter, options: SimilarMemo
 const compareWithMemos = async (db: DatabaseAdapter, options: SimilarMemoOptions): Promise<SimilarMemoResult> => {
   const limits = options.limits ?? similarityLimits({});
   const limit = clampNumber(options.limit ?? DEFAULT_RESULT_LIMIT, 1, RESULT_LIMIT);
-  const tokens = tokensOf(options.contentMarkdown);
+  const { tokens, cut } = readText(options.contentMarkdown);
   const fingerprint = nearDuplicateFingerprint(tokens);
-  if (!fingerprint) return { similarMemos: [], checkIncomplete: "too_short" };
+  if (!fingerprint) return { similarMemos: [], checkIncomplete: cut ? "too_long" : "too_short" };
 
   const { complete } = await refreshMemoFingerprints(db);
   const range = nearDuplicateLengthRange(fingerprint.pairs, limits.minSimilarity);
+  // Also the cut notes whose first part is shorter: the whole note can still have the right length.
+  const columns = "memo_id, simhash_high AS high, simhash_low AS low, pair_count AS pairs, is_cut AS cut";
   const rows = await db.prepare(
-    `SELECT memo_id, simhash_high AS high, simhash_low AS low, pair_count AS pairs FROM memo_fingerprints
-     WHERE workspace_id = ? AND pair_count BETWEEN ? AND ?`,
-  ).bind(options.workspaceId, range.min, range.max).all<{ memo_id: string; high: number; low: number; pairs: number }>();
+    `SELECT ${columns} FROM memo_fingerprints WHERE workspace_id = ? AND pair_count BETWEEN ? AND ?
+     UNION ALL SELECT ${columns} FROM memo_fingerprints WHERE workspace_id = ? AND is_cut = 1 AND pair_count < ?`,
+  ).bind(options.workspaceId, range.min, range.max, options.workspaceId, range.min)
+    .all<{ memo_id: string; high: number; low: number; pairs: number; cut: number }>();
   const distances = new Map<string, number>();
   let ranked: { id: string; rank: number }[] = [];
   for (const row of rows.results) {
-    if (row.memo_id === options.excludeMemoId) continue;
+    if (row.memo_id === options.excludeMemoId || row.pairs < range.min) continue;
     const distance = nearDuplicateDistance(fingerprint, row);
     if (distance > limits.maxDistance) continue;
     distances.set(row.memo_id, distance);
@@ -260,10 +291,10 @@ const compareWithMemos = async (db: DatabaseAdapter, options: SimilarMemoOptions
     if (!group.length) break;
     compared += group.length;
     const candidates = await db.prepare(
-      `SELECT m.id, m.title, m.notebook_id, m.updated_at, c.revision, ${PROSE_SQL} AS prose
+      `SELECT m.id, m.title, m.notebook_id, m.updated_at, c.revision, ${PROSE_SQL} AS prose, ${PROSE_CUT_SQL} AS cut
        FROM memos m JOIN memo_contents c ON c.memo_id = m.id
        WHERE m.id IN (SELECT value FROM json_each(?)) AND ${inScope}`,
-    ).bind(JSON.stringify(group), ...scopeBinds).all<{ id: string; title: string | null; notebook_id: string; updated_at: string; revision: number; prose: string }>();
+    ).bind(JSON.stringify(group), ...scopeBinds).all<{ id: string; title: string | null; notebook_id: string; updated_at: string; revision: number; prose: string; cut: number }>();
     matches = candidates.results
       .map((row) => ({
         memoId: row.id,
@@ -271,7 +302,7 @@ const compareWithMemos = async (db: DatabaseAdapter, options: SimilarMemoOptions
         notebookId: row.notebook_id,
         revision: row.revision,
         updatedAt: row.updated_at,
-        similarity: score(tokensOf(row.prose)),
+        similarity: score(readText(row.prose, Boolean(row.cut)).tokens),
         hammingDistance: distances.get(row.id)!,
       }))
       .filter((memo) => memo.similarity >= limits.minSimilarity);
@@ -280,13 +311,12 @@ const compareWithMemos = async (db: DatabaseAdapter, options: SimilarMemoOptions
     .sort((left, right) => right.similarity - left.similarity || left.hammingDistance - right.hammingDistance)
     .slice(0, limit)
     .map((memo) => ({ ...memo, similarity: roundDown(memo.similarity) }));
-  // A note that reaches the limit was indexed by its first part.
-  const longIds = rows.results.filter((row) => row.pairs >= NEAR_DUPLICATE_MAX_TOKENS - 1).map((row) => row.memo_id);
-  const cut = isCut(options.contentMarkdown, tokens) || (longIds.length > 0 && (await idsInScope(longIds)).size > 0);
+  const cutIds = rows.results.filter((row) => row.cut && row.memo_id !== options.excludeMemoId).map((row) => row.memo_id);
+  const partly = cut || (cutIds.length > 0 && (await idsInScope(cutIds)).size > 0);
   const checkIncomplete: CheckIncomplete | undefined =
     !complete ? "indexing"
     : compared < ranked.length ? "more_candidates"
-    : cut ? "too_long"
+    : partly ? "too_long"
     : range.min < NEAR_DUPLICATE_MIN_TOKENS - 1 ? "too_short"
     : undefined;
   return { similarMemos, ...(checkIncomplete ? { checkIncomplete } : {}) };
@@ -321,21 +351,21 @@ export const findSimilarTableRecords = (
   const fieldIds = requested.filter((id) => typeof cells[id] === "string" && byId.get(id)!.type === "text");
   const textOf = (record: Record<string, unknown>) =>
     fieldIds.map((id) => (typeof record[id] === "string" ? record[id] : "")).join("\n");
-  const tokens = tokensOf(textOf(cells));
+  const { tokens, cut } = readText(textOf(cells));
   const fingerprint = nearDuplicateFingerprint(tokens);
-  if (!fingerprint) return { similarRecords: [], compared: false, comparedFieldIds: fieldIds, checkIncomplete: "too_short" };
+  if (!fingerprint) return { similarRecords: [], compared: false, comparedFieldIds: fieldIds, checkIncomplete: cut ? "too_long" : "too_short" };
 
   const range = nearDuplicateLengthRange(fingerprint.pairs, limits.minSimilarity);
-  let checkIncomplete: CheckIncomplete | undefined = isCut(textOf(cells), tokens) ? "too_long" : undefined;
+  let checkIncomplete: CheckIncomplete | undefined = cut ? "too_long" : undefined;
   const score = createSimilarityScorer(tokens);
   const matches: SimilarTableRecord[] = [];
   for (const record of document.records as TableRecord[]) {
     if (record.id === options.excludeRecordId) continue;
-    const text = textOf(record.cells);
-    const other = tokensOf(text);
+    const { tokens: other, cut: otherCut } = readText(textOf(record.cells));
     const pairs = other.length - 1;
-    if (pairs < range.min || pairs > range.max) continue;
-    if (isCut(text, other)) checkIncomplete = "too_long";
+    if (pairs > range.max) continue;
+    if (otherCut) checkIncomplete = "too_long";
+    if (pairs < range.min) continue;
     if (other.length < NEAR_DUPLICATE_MIN_TOKENS) {
       checkIncomplete ??= "too_short";
       continue;
