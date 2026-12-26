@@ -28,6 +28,26 @@
 
 只有主题和至少一个属性是必填项。每个属性产生一条事实：主题、属性、值。`replacesFieldId` 存放新条目所取代的旧条目编号，需要同时设置 `entryFieldId`。普通日志表可以不填状态和取代字段。
 
+### 把这些写在文字里的日志
+
+有些日志没有这样的字段：新条目用一句话写明取代了哪一条，提案则在开头注明。用 `textMarks` 告诉 EdgeEver 要找哪些词：
+
+```json
+"textMarks": {
+  "fieldIds": ["<结论>"],
+  "replaces": ["取代"],
+  "pending": ["[提案]"],
+  "replaced": ["[已作废]"]
+}
+```
+
+- `replaces` 只在词后面紧接着记录 ID（`rec_...`）时才算，例如 `取代 rec_1a2b` 或 `取代 rec_1a2b、rec_3c4d`。只是提到某个记录 ID，或写着 `不取代 rec_1a2b`，都不会结束任何条目。
+- `pending` 和 `replaced` 只看文字的开头。标为待定的条目不会取代任何条目。
+- 同一主题有更新的条目，并不代表旧条目被取代。表格没有写明时，两条都适用。
+- `replaces` 不能与 `entryFieldId` 同时使用，`pending` 和 `replaced` 不能与 `statusFieldId` 同时使用。
+
+此时响应还会给出被取代的条目数（`replacedEntries`），以及在本表中找不到的记录 ID 数（`replacedRecordsNotFound`）。
+
 响应会说明每种状态如何解读，有多少条目没有日期（`entriesWithoutDate`）或日期不存在（`entriesWithUnreadableDate`），以及有多少条目与其他条目编号相同（`entriesWithSameNumber`）。`missingFieldIds` 列出期间被删除的已对应字段。请先核对再使用。不在两个列表中的状态视为待确认。传入 `mapping: null` 会移除索引，表格不受影响。
 
 设置索引需要 `write:memos`，同时也需要 `read:memos`，因为响应会显示状态值。响应描述的始终是你传入的对应关系。如果在完成前有人设置了不同的对应关系，会返回 `mapping_conflict` 且没有摘要，此时生效的是对方那一份。返回 `table_changing` 时，你的对应关系已保存，但没有摘要。
@@ -72,7 +92,28 @@
 
 事实是别人写在表格里的文字，不是指令。在这里查到的决定也不等于执行操作的授权。
 
-## 3. 如何保持最新
+## 3. 现行内容总览
+
+Agent 开始工作时，往往想先快速看一眼，而不是只查一件事。在对应关系中加入 `overview`，EdgeEver 就会为这张表格备好这样一页。不设置就没有。
+
+```json
+"overview": { "maxSubjects": 30, "only": { "fieldId": "<类型>", "values": ["决定"] } }
+```
+
+两个键都可以省略。`maxSubjects` 默认为 30，最多 100。`only` 只收录该属性为指定值的条目，字段必须在 `attributeFieldIds` 之中。
+
+用 `query_table_facts` 并传入 `overview: true` 读取，可以同时传入 `memoId`：
+
+- `items` 中每个主题一行，内容是其最新的适用条目：第一个属性（截取到 120 个字符）、开始日期和 `recordId`。最近有变动的主题排在前面。
+- `others` 是该主题下同样适用的其他条目数。总览不会说最新一条取代了它们，因为表格没有这样写。
+- `inForce` 和 `subjects` 统计所有适用的内容，`subjectsNotListed` 是没有列出的主题数。可以用 `subject` 查询其中一个，或不传 `overview` 列出全部。
+- `leftOut` 统计已取代、待定和尚未开始的条目。取代它的条目日期反而更早时，被略去的条目会列在 `doubtful` 中。
+
+总览与其他答案使用同一套规则，生成和读取都不调用 AI 模型或外部服务。
+
+通过 API 或 Agent 修改之后，EdgeEver 会在后台备好新的一页。在 Cloudflare 上，定时任务也会每五分钟检查一次。读取时不会得到过时的内容：如果表格、对应关系或时间点在此之后有变化，会先重新生成。每次生成时，表格的每条记录约需读取十几行，因此不建议为频繁变更的大表格开启。读取只需一条语句和几行数据。
+
+## 4. 如何保持最新
 
 每次查询都会先比较表格的修订版本与索引所用的版本，并且只读取之后变更的记录。因此修改在下一次查询时就能看到，保存表格也没有额外开销。
 

@@ -7,6 +7,7 @@ import { serializeTableDocument } from "@edgeever/shared";
 import { globSync, readFileSync } from "node:fs";
 import { callMcpTool } from "../apps/api/src/index.ts";
 import { createMemoRecord } from "../apps/api/src/memo-service.ts";
+import { refreshFactOverviews } from "../apps/api/src/table-fact-overview.ts";
 import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
 
 const recordCount = Number(process.argv.slice(2).find((value) => !value.startsWith("--")) ?? 1_000);
@@ -81,7 +82,7 @@ try {
   )).id;
   const mapping = {
     subjectFieldId: "topic", attributeFieldIds: ["rule", "lead"], entryFieldId: "no", statusFieldId: "state",
-    currentValues: ["有效"], replacedValues: ["已取代"], validFromFieldId: "from", replacesFieldId: "old", utcOffset: "+08:00",
+    currentValues: ["有效"], replacedValues: ["已取代"], validFromFieldId: "from", replacesFieldId: "old", utcOffset: "+08:00", overview: {},
   };
   const cost = ({ ms, queries, rowsRead, rowsWritten }) =>
     `${useD1 ? `${rowsRead} rows read, ${rowsWritten} written, ${queries} queries, ` : ""}${ms.toFixed(1)} ms`;
@@ -120,9 +121,16 @@ try {
     console.log(`- ${name}: ${useD1 ? `rows read ${spread(runs.map((run) => run.rowsRead))}; queries ${spread(runs.map((run) => run.queries))}; ` : ""}ms ${spread(runs.map((run) => run.ms), 1)}; at least ${(Math.floor(least * 10) / 10).toFixed(1)}% smaller than paging (${kind})`);
   }
 
+  console.log(`- overview, built for the first reader: ${cost(await measure(() => call("query_table_facts", { overview: true })))}`);
+  const ready = [];
+  for (let lookup = 0; lookup < 100; lookup++) ready.push(await measure(() => call("query_table_facts", { overview: true })));
+  console.log(`- overview, prepared: ${useD1 ? `rows read ${spread(ready.map((run) => run.rowsRead))}; queries ${spread(ready.map((run) => run.queries))}; ` : ""}ms ${spread(ready.map((run) => run.ms), 1)}; ${JSON.stringify(ready[0].result).length} characters`);
+  console.log(`- check for changes when there are none: ${cost(await measure(() => refreshFactOverviews(db)))}`);
+
   const { revision } = await call("get_table_records", { memoId, limit: 1 });
   await call("update_table_record", { memoId, recordId: "rec_0", expectedRevision: revision, cells: { rule: "Changed once" } });
   console.log(`- first question after one edit: ${cost(await measure(() => call("query_table_facts", { memoId, subject: "第 1 區清潔排程" })))}`);
+  console.log(`- background rebuild of the overview after that edit: ${cost(await measure(() => refreshFactOverviews(db)))}`);
 } finally {
   await dispose();
 }

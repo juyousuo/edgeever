@@ -89,6 +89,7 @@ import {
   listMemoRevisions as listMemoRevisionsService,
   restoreMemoRevision as restoreMemoRevisionService,
 } from "./memo-revision-service";
+import { refreshFactOverviewsLater } from "./table-fact-overview";
 import { registerTagRoutes } from "./tag-routes";
 import { registerTemplateRoutes } from "./template-routes";
 import { registerAuthRoutes } from "./auth-routes";
@@ -605,7 +606,12 @@ export const fetchEdgeEverApp = async (
   }
 
   const handler = new URL(request.url).pathname === POSTER_RENDER_EVENTS_PATH ? posterRenderEventsApp : app;
-  return handler.fetch(request, runtimeEnv, ctx);
+  const response = await handler.fetch(request, runtimeEnv, ctx);
+  // Any write can change an indexed table: an edit, a form, an import, an agent.
+  if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "OPTIONS" && response.ok) {
+    refreshFactOverviewsLater(runtimeEnv.storage.db, ctx);
+  }
+  return response;
 };
 
 const worker = {
@@ -659,6 +665,7 @@ const worker = {
       ctx.waitUntil(refreshMemoFingerprints(runtimeEnv.storage.db, { memoLimit: 100 }).catch((error) => {
         console.warn("[similarity] scheduled fingerprint refresh failed", error);
       }));
+      refreshFactOverviewsLater(runtimeEnv.storage.db, ctx);
     }
     if (!isDemoMode(runtimeEnv) || controller.cron !== (env.EDGE_EVER_DEMO_RESET_CRON || "0 19 * * *")) {
       return;

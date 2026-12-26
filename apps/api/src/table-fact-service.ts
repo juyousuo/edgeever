@@ -21,9 +21,9 @@ const ATTEMPTS = 3;
 const REPLACEMENTS_SHOWN = 5;
 
 /** Whose question it is. Every statement that reads or writes for it applies the same access. */
-type Caller = { workspaceId: string; access: NotebookAccess | undefined };
+export type Caller = { workspaceId: string; access: NotebookAccess | undefined };
 
-type FactSource = {
+export type FactSource = {
   table_id: string;
   title: string | null;
   mapping_json: string;
@@ -34,9 +34,9 @@ type FactSource = {
   header_json: string | null;
 };
 
-const accessSql = (access: NotebookAccess | undefined, level: "read" | "write") =>
+export const accessSql = (access: NotebookAccess | undefined, level: "read" | "write") =>
   access?.restricted ? `AND ${memoNotebookAccessSql("m.notebook_id", access, level)}` : "";
-const accessBinds = (access: NotebookAccess | undefined, level: "read" | "write") =>
+export const accessBinds = (access: NotebookAccess | undefined, level: "read" | "write") =>
   access?.restricted ? notebookAccessBinds(access, level) : [];
 
 // CROSS JOIN keeps the order as written: from the few indexed tables to their notes. SQLite may
@@ -57,7 +57,8 @@ const listSources = async (
 // Table revisions and memo revisions are counted apart, and a table can move from one storage to the other.
 const versionOf = (source: Pick<FactSource, "revision" | "shared_table_revision">) =>
   source.shared_table_revision === null ? `memo:${source.revision}` : `table:${source.shared_table_revision}`;
-const VERSION_SQL = `CASE WHEN c.shared_table_revision IS NULL THEN 'memo:' || c.revision ELSE 'table:' || c.shared_table_revision END`;
+/** The revision that a table is at now. */
+export const VERSION_SQL = `CASE WHEN c.shared_table_revision IS NULL THEN 'memo:' || c.revision ELSE 'table:' || c.shared_table_revision END`;
 
 /**
  * Writes only what differs, in one transaction. It writes nothing when another build
@@ -167,6 +168,8 @@ type Scope = {
   expected: number;
   binds: (string | number | null)[];
   mappings: Map<string, TableFactMapping>;
+  /** How each table was read. Memos that are no table any more are missing. */
+  layouts: Map<string, string>;
 };
 
 /**
@@ -175,7 +178,7 @@ type Scope = {
  * for the tables it reports as broken too. If one does not come back as it was read,
  * the answer is dropped and everything starts over.
  */
-const readCurrentFacts = async <T>(
+export const readCurrentFacts = async <T>(
   db: DatabaseAdapter,
   caller: Caller,
   options: { memoId?: string | null; at?: (mapping: TableFactMapping) => string; mappingJson?: string },
@@ -213,6 +216,7 @@ const readCurrentFacts = async <T>(
     const readableBinds = [caller.workspaceId, ...accessBinds(caller.access, "read")];
     const { tables, answer } = await read({
       mappings,
+      layouts,
       expected: sources.length,
       count: "(SELECT COUNT(*) FROM scope) + (SELECT COUNT(*) FROM gone)",
       sql: `scope AS MATERIALIZED (
@@ -260,14 +264,22 @@ export const setTableFactIndex = async (
      RETURNING table_id`,
   ).bind(workspaceId, mappingJson, ...writableBinds).all();
   if (!saved.results.length) throw new AppError("not_found", "Memo not found", 404);
-  type Row = { tables: number; status: string | null; state: TableFactEntry["state"]; n: number; undated: number; unreadable: number; unnamed: number; repeated: number };
+  // Made from the mapping that was just replaced.
+  await db.prepare("DELETE FROM table_fact_overviews WHERE table_id = ?").bind(memoId).run();
+  type Row = {
+    tables: number; status: string | null; state: TableFactEntry["state"]; n: number; undated: number; unreadable: number; unnamed: number;
+    repeated: number; replaced: number; unknown: number;
+  };
   // The summary belongs to this mapping. If someone else sets another one meanwhile, there is a conflict and no summary.
   const { answer: rows, layouts, unreadable } = await readCurrentFacts(db, caller, { memoId, mappingJson }, async (scope) => {
     const found = (await db.prepare(
       `WITH ${scope.sql},
-       entries AS (SELECT e.* FROM scope s JOIN table_fact_entries e ON e.table_id = s.table_id)
+       entries AS (SELECT e.* FROM scope s JOIN table_fact_entries e ON e.table_id = s.table_id),
+       named AS (SELECT r.replaces_key FROM scope s JOIN table_fact_replacements r ON r.table_id = s.table_id)
        SELECT ${scope.count} AS tables, groups.*,
-         (SELECT COUNT(*) FROM entries WHERE entry_key <> '' AND entry_key IN (SELECT entry_key FROM entries GROUP BY entry_key HAVING COUNT(*) > 1)) AS repeated
+         (SELECT COUNT(*) FROM entries WHERE entry_key <> '' AND entry_key IN (SELECT entry_key FROM entries GROUP BY entry_key HAVING COUNT(*) > 1)) AS repeated,
+         (SELECT COUNT(*) FROM entries WHERE entry_key <> '' AND entry_key IN (SELECT replaces_key FROM named)) AS replaced,
+         (SELECT COUNT(DISTINCT replaces_key) FROM named WHERE replaces_key NOT IN (SELECT entry_key FROM entries)) AS unknown
        FROM (SELECT 1) LEFT JOIN (
          SELECT status, state, COUNT(*) AS n, SUM(valid_from IS NULL AND NOT valid_from_unreadable) AS undated,
            SUM(valid_from_unreadable) AS unreadable, SUM(subject_key = '') AS unnamed
@@ -280,7 +292,7 @@ export const setTableFactIndex = async (
   const missingFieldIds = missingMappedFields(layouts.get(memoId)!);
   const groups = rows.filter((row) => row.status !== null);
   const sum = (key: "n" | "undated" | "unreadable" | "unnamed") => groups.reduce((total, row) => total + row[key], 0);
-  const repeated = rows[0]?.repeated ?? 0;
+  const { repeated = 0, replaced = 0, unknown = 0 } = rows[0] ?? {};
   return {
     memoId,
     mapping,
@@ -290,9 +302,51 @@ export const setTableFactIndex = async (
     ...(sum("unreadable") ? { entriesWithUnreadableDate: sum("unreadable") } : {}),
     ...(sum("unnamed") ? { entriesWithoutSubject: sum("unnamed") } : {}),
     ...(repeated ? { entriesWithSameNumber: repeated } : {}),
+    // A cell that holds a number can also hold other words, so only record IDs show for sure that a record is missing.
+    ...(mapping.textMarks?.replaces ? { replacedEntries: replaced, ...(unknown ? { replacedRecordsNotFound: unknown } : {}) } : {}),
     ...(missingFieldIds.length ? { missingFieldIds } : {}),
   };
 };
+
+/**
+ * WITH items that say for the entries in `found(table_id, record_id)` when each ended and
+ * whether it applies at the time of its scope. Lookups and overviews share them, so both
+ * always mean the same by "applies". Binds the present time once.
+ */
+export const JUDGED_SQL = `-- Entries that replace this one: first those that give its end, then undated ones, then those dated before its start.
+  linked AS MATERIALIZED (
+    SELECT e.*, s.at, (
+      SELECT json_group_array(json_array(name, ends_at, valid_from_day, rank)) FROM (
+        SELECT COALESCE(NULLIF(newer.entry, ''), newer.record_id) AS name, newer.valid_from_day,
+          CASE WHEN newer.valid_from IS NULL THEN 1
+            WHEN newer.valid_from >= e.valid_from OR e.valid_from IS NULL THEN 0
+            -- Only a day is given, and the replaced entry started during it.
+            WHEN newer.valid_from_day AND e.valid_from < strftime('%Y-%m-%dT%H:%M:%fZ', newer.valid_from, '+1 day') THEN 0
+            ELSE 2 END AS rank,
+          MAX(newer.valid_from, COALESCE(e.valid_from, newer.valid_from)) AS ends_at
+        FROM table_fact_replacements r
+        JOIN table_fact_entries newer ON newer.table_id = r.table_id AND newer.record_id = r.record_id
+        WHERE r.table_id = e.table_id AND r.replaces_key = e.entry_key AND newer.record_id <> e.record_id
+          AND newer.state IS NOT 'other'
+        ORDER BY rank, ends_at, name LIMIT ${REPLACEMENTS_SHOWN}
+      )
+    ) AS replacements
+    -- CROSS JOIN keeps this order. Otherwise SQLite starts from the table and reads every entry of it.
+    FROM (SELECT DISTINCT table_id, record_id FROM found) f CROSS JOIN scope s ON s.table_id = f.table_id
+    CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
+  ),
+  dated AS (
+    SELECT *, valid_from IS NULL OR valid_from <= at AS started,
+      CASE WHEN replacements ->> '$[0][3]' = 0 THEN replacements ->> '$[0][1]' END AS valid_to
+    FROM linked
+  ),
+  -- A status tells how things stand today. An end that nobody recorded is therefore in the past, at some unknown time.
+  judged AS (
+    SELECT *, started AND state IS NOT 'other' AND (
+      state IS 'current' OR (state IS NULL AND replacements = '[]') OR NOT ended
+    ) AS in_force
+    FROM (SELECT *, COALESCE(valid_to <= at, at >= ?) AS ended FROM dated)
+  )`;
 
 export type TableFact = {
   subject: string;
@@ -311,22 +365,29 @@ export type TableFact = {
   recordId: string;
 };
 
-type FactRow = {
-  tables: number; matched: number; total: number; starting_later: number;
+/** One entry as JUDGED_SQL returns it. */
+export type JudgedRow = {
   table_id: string | null; record_id: string; entry: string; subject: string; facts_json: string; status: string; state: TableFactEntry["state"];
   in_force: number | null; started: number; ended: number | null; valid_from: string | null; valid_from_day: number; valid_from_unreadable: number;
   replacements: string; valid_to: string | null;
 };
+type FactRow = JudgedRow & { tables: number; matched: number; total: number; starting_later: number };
 
 const words = (value: string) => value.split(/\s+/).map(factKey).filter(Boolean).slice(0, 8);
 
+/** Name, end that it gives, whether that is only a day, and how well it fits: 0 gives the end, 1 has no date, 2 starts earlier. */
+type Replacement = [string, string | null, number, number];
+
 /** What the table leaves open or gets wrong about when an entry applies. */
-const openPoints = (row: FactRow, hasStart: boolean, newer: string[], startsEarlier: boolean) => {
-  const [first, ...others] = newer;
+export const openPoints = (row: JudgedRow, mapping: TableFactMapping) => {
+  const newer = JSON.parse(row.replacements) as Replacement[];
+  const [first, ...others] = newer.map(([name]) => name);
+  const startsEarlier = newer[0]?.[3] === 2;
   const ended = row.ended !== 0;
   return [
-    row.valid_from_unreadable ? "start date cannot be read" : row.valid_from === null && hasStart ? "start not recorded" : "",
+    row.valid_from_unreadable ? "start date cannot be read" : row.valid_from === null && mapping.validFromFieldId ? "start not recorded" : "",
     !row.started && row.state !== "other" ? "not in force yet" : "",
+    row.state === "other" && !mapping.statusFieldId ? "marked as pending" : "",
     row.state === "current" && first && ended ? `marked as in force, but ${first} replaces it` : "",
     row.state === "replaced" || (row.state === null && first)
       ? startsEarlier ? `${first} replaces it but starts earlier, so the end is not certain` : row.valid_to ? "" : "end not recorded"
@@ -387,41 +448,9 @@ export const queryTableFacts = async (
          CROSS JOIN table_fact_entries old ON old.table_id = r.table_id AND old.entry_key = r.replaces_key
          WHERE f.direction <= 0` : ""}
        ),
-       -- Entries that replace this one: first those that give its end, then undated ones, then those dated before its start.
-       linked AS MATERIALIZED (
-         SELECT e.*, s.at, (
-           SELECT json_group_array(json_array(name, ends_at, valid_from_day, rank)) FROM (
-             SELECT COALESCE(NULLIF(newer.entry, ''), newer.record_id) AS name, newer.valid_from_day,
-               CASE WHEN newer.valid_from IS NULL THEN 1
-                 WHEN newer.valid_from >= e.valid_from OR e.valid_from IS NULL THEN 0
-                 -- Only a day is given, and the replaced entry started during it.
-                 WHEN newer.valid_from_day AND e.valid_from < strftime('%Y-%m-%dT%H:%M:%fZ', newer.valid_from, '+1 day') THEN 0
-                 ELSE 2 END AS rank,
-               MAX(newer.valid_from, COALESCE(e.valid_from, newer.valid_from)) AS ends_at
-             FROM table_fact_replacements r
-             JOIN table_fact_entries newer ON newer.table_id = r.table_id AND newer.record_id = r.record_id
-             WHERE r.table_id = e.table_id AND r.replaces_key = e.entry_key AND newer.record_id <> e.record_id
-               AND newer.state IS NOT 'other'
-             ORDER BY rank, ends_at, name LIMIT ${REPLACEMENTS_SHOWN}
-           )
-         ) AS replacements
-         -- CROSS JOIN keeps this order. Otherwise SQLite starts from the table and reads every entry of it.
-         FROM (SELECT DISTINCT table_id, record_id FROM found) f CROSS JOIN scope s ON s.table_id = f.table_id
-         CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
-       ),
-       dated AS (
-         SELECT *, valid_from IS NULL OR valid_from <= at AS started,
-           CASE WHEN replacements ->> '$[0][3]' = 0 THEN replacements ->> '$[0][1]' END AS valid_to
-         FROM linked
-       ),
-       -- A status tells how things stand today. An end that nobody recorded is therefore in the past, at some unknown time.
-       judged AS (
-         SELECT *, COALESCE(valid_to <= at, at >= ?) AS ended FROM dated
-       ),
+       ${JUDGED_SQL},
        result AS MATERIALIZED (
-         SELECT *, started AND state IS NOT 'other' AND (
-           state IS 'current' OR (state IS NULL AND replacements = '[]') OR NOT ended
-         ) AS in_force FROM judged
+         SELECT * FROM judged
          WHERE ${text.map(() => `(instr(lower(subject), lower(?)) > 0
            OR EXISTS (SELECT 1 FROM json_each(facts_json) fact WHERE instr(lower(fact.value), lower(?)) > 0))`).join(" AND ") || "1 = 1"}
        ),
@@ -449,9 +478,9 @@ export const queryTableFacts = async (
     if (row.table_id === null) return [];
     const mapping = mappings.get(row.table_id)!;
     const zone = mappingOffset(mapping);
-    const newer = JSON.parse(row.replacements) as [string, string | null, number, number][];
+    const newer = JSON.parse(row.replacements) as Replacement[];
     const all = Object.entries(JSON.parse(row.facts_json) as TableFact["facts"]);
-    const note = openPoints(row, Boolean(mapping.validFromFieldId), newer.map(([name]) => name), newer[0]?.[3] === 2);
+    const note = openPoints(row, mapping);
     const showsEnd = row.valid_to && (row.state !== "current" || !row.ended);
     return [{
       subject: row.subject,

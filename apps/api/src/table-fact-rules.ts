@@ -2,9 +2,11 @@ import type { TableCellValue, TableDocument, TableField, TableRecord } from "@ed
 import { AppError } from "./app-error";
 
 /** Bump when a rule below changes, so every index is rebuilt. */
-const RULES_VERSION = 3;
+const RULES_VERSION = 4;
 const ATTRIBUTE_LIMIT = 10;
 const REPLACES_LIMIT = 20;
+const DEFAULT_OVERVIEW_SUBJECTS = 30;
+const OVERVIEW_SUBJECT_LIMIT = 100;
 
 /** Which fields of one table hold what. Kept per instance, next to the index. */
 export type TableFactMapping = {
@@ -25,6 +27,23 @@ export type TableFactMapping = {
   ignoreFieldId?: string;
   /** Offset of times written without one, such as "+08:00". Default "+00:00". */
   utcOffset?: string;
+  /** For a log that has no fields for these things and writes them into its text. */
+  textMarks?: {
+    /** Fields to read them from. */
+    fieldIds: string[];
+    /** Words that stand right before the record IDs of the older entries that this one replaces. */
+    replaces?: string[];
+    /** Openings of a text that is not in force, such as "[Proposal]". */
+    pending?: string[];
+    /** Openings of a text that no longer applies, such as "[Replaced]". */
+    replaced?: string[];
+  };
+  /** Keeps a page of what applies now ready to read. */
+  overview?: {
+    maxSubjects: number;
+    /** List only entries whose attribute has one of these values. */
+    only?: { fieldId: string; values: string[] };
+  };
 };
 
 export type FactState = "current" | "replaced" | "other";
@@ -37,7 +56,7 @@ export type TableFactEntry = {
   subjectKey: string;
   facts: Record<string, string | number | boolean>;
   status: string;
-  /** null when the table has no status field; the replacement links then decide. */
+  /** null when nothing in the record states it; the replacement links then decide. */
   state: FactState | null;
   /** UTC, or null when the cell holds no readable date. */
   validFrom: string | null;
@@ -51,12 +70,16 @@ export type TableFactEntry = {
 const FIELD_ROLES = [
   "subjectFieldId", "entryFieldId", "statusFieldId", "validFromFieldId", "replacesFieldId", "ignoreFieldId",
 ] as const;
-const MAPPING_KEYS = new Set<string>([...FIELD_ROLES, "attributeFieldIds", "currentValues", "replacedValues", "utcOffset"]);
+const MAPPING_KEYS = new Set<string>([
+  ...FIELD_ROLES, "attributeFieldIds", "currentValues", "replacedValues", "utcOffset", "textMarks", "overview",
+]);
 
 /** Same subject or number in any case, width, spacing or punctuation. Digits stay apart, so 1-12 is not 11-2. */
 export const factKey = (value: string) => value.normalize("NFKC").toLowerCase()
   .replace(/(?<=\p{N})[^\p{L}\p{N}\p{M}]+(?=\p{N})/gu, "-")
   .replace(/(?!(?<=\p{N})-(?=\p{N}))[^\p{L}\p{N}\p{M}]/gu, "");
+
+const TEXT_MARKS = ["replaces", "pending", "replaced"] as const;
 
 const invalid = (message: string) => new AppError("invalid_params", message, 400);
 
@@ -70,9 +93,12 @@ export const parseUtcOffset = (value: string): number | null => {
 };
 
 export const parseTableFactMapping = (value: unknown, document: TableDocument): TableFactMapping => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid("mapping must be an object");
-  const input = value as Record<string, unknown>;
-  for (const key of Object.keys(input)) if (!MAPPING_KEYS.has(key)) throw invalid(`Unknown mapping key: ${key}`);
+  const object = (part: unknown, name: string, keys: Set<string>) => {
+    if (!part || typeof part !== "object" || Array.isArray(part)) throw invalid(`${name} must be an object`);
+    for (const key of Object.keys(part)) if (!keys.has(key)) throw invalid(`Unknown ${name} key: ${key}`);
+    return part as Record<string, unknown>;
+  };
+  const input = object(value, "mapping", MAPPING_KEYS);
   const fields = new Map(document.fields.map((field) => [field.id, field]));
   const field = (id: unknown, name: string): TableField => {
     const found = typeof id === "string" ? fields.get(id) : undefined;
@@ -113,6 +139,38 @@ export const parseTableFactMapping = (value: unknown, document: TableDocument): 
       throw invalid('utcOffset must look like "+08:00"');
     }
     mapping.utcOffset = input.utcOffset.trim();
+  }
+
+  if (input.textMarks !== undefined) {
+    const marks = object(input.textMarks, "textMarks", new Set(["fieldIds", ...TEXT_MARKS]));
+    mapping.textMarks = { fieldIds: strings(marks.fieldIds, "textMarks.fieldIds") };
+    for (const id of mapping.textMarks.fieldIds) {
+      const { type } = field(id, "textMarks.fieldIds");
+      if (type !== "text") throw invalid(`textMarks.fieldIds cannot hold a ${type} field`);
+    }
+    for (const name of TEXT_MARKS) {
+      if (marks[name] !== undefined) mapping.textMarks[name] = strings(marks[name], `textMarks.${name}`).map((mark) => mark.trim());
+    }
+    const { replaces, pending, replaced } = mapping.textMarks;
+    if (!replaces && !pending && !replaced) throw invalid("textMarks needs replaces, pending or replaced");
+    // One table keeps one way to say each thing, so that two ways cannot contradict each other.
+    if (replaces && mapping.entryFieldId) throw invalid("textMarks.replaces names record IDs and cannot be combined with entryFieldId");
+    if ((pending || replaced) && mapping.statusFieldId) throw invalid("textMarks.pending and textMarks.replaced cannot be combined with statusFieldId");
+    if (pending?.some((mark) => replaced?.includes(mark))) throw invalid("A mark cannot be in both textMarks.pending and textMarks.replaced");
+  }
+
+  if (input.overview !== undefined) {
+    const overview = object(input.overview, "overview", new Set(["maxSubjects", "only"]));
+    const max = overview.maxSubjects ?? DEFAULT_OVERVIEW_SUBJECTS;
+    if (!Number.isInteger(max) || (max as number) < 1 || (max as number) > OVERVIEW_SUBJECT_LIMIT) {
+      throw invalid(`overview.maxSubjects must be a whole number from 1 to ${OVERVIEW_SUBJECT_LIMIT}`);
+    }
+    mapping.overview = { maxSubjects: max as number };
+    if (overview.only !== undefined) {
+      const only = object(overview.only, "overview.only", new Set(["fieldId", "values"]));
+      if (!mapping.attributeFieldIds.includes(only.fieldId as string)) throw invalid("overview.only.fieldId must be one of attributeFieldIds");
+      mapping.overview.only = { fieldId: only.fieldId as string, values: strings(only.values, "overview.only.values") };
+    }
   }
   return mapping;
 };
@@ -209,20 +267,53 @@ const replacedKeys = (text: string, own: string) => {
   return [...new Set(keys)].slice(0, REPLACES_LIMIT);
 };
 
+const RECORD_ID = "rec_[A-Za-z0-9_-]+";
+/** "does not replace rec_1" names no replacement. */
+const NEGATION_RE = /(?:[不未沒没無无非勿別别](?:要|會|会|能|可|可以|得|應|应|應該|应该|必|用|須|须|需|需要|再|是|有|打算)?|\bnot|\bnever|n't|\bcannot)$/i;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Record IDs that stand right behind one of the words, one or several in a list. A Chinese comma ends the list, because a new clause starts there. */
+export const recordsNamedAfter = (text: string, markWords: string[]) => {
+  // A Latin word has to stand alone, or "replaces" would also be found in "misreplaces".
+  const alternatives = markWords
+    .map((word) => (/^[A-Za-z]/.test(word) ? "(?<![A-Za-z])" : "") + escapeRegExp(word) + (/[A-Za-z]$/.test(word) ? "(?![A-Za-z])" : ""));
+  const pattern = new RegExp(`(?:${alternatives.join("|")})[\\s:：]*(${RECORD_ID}(?:(?:\\s|[,、/／&+和與与及]|and)+${RECORD_ID})*)`, "gi");
+  return [...new Set([...text.matchAll(pattern)].flatMap((match) =>
+    (NEGATION_RE.test(text.slice(Math.max(0, match.index - 12), match.index).trimEnd()) ? [] : match[1].match(new RegExp(RECORD_ID, "gi")) ?? [])))];
+};
+
+const opensWith = (value: string, marks: string[] | undefined) => {
+  const text = value.normalize("NFKC").trimStart().toLowerCase();
+  return Boolean(marks?.some((mark) => text.startsWith(mark.normalize("NFKC").toLowerCase())));
+};
+
 export const mappingOffset = (mapping: TableFactMapping) => parseUtcOffset(mapping.utcOffset ?? "+00:00") ?? 0;
+
+/** The name under which each attribute stands in the facts. Two fields of the same name are told apart by their ID. */
+const attributeNames = (mapping: TableFactMapping, nameOf: (id: string) => string | null | undefined) => {
+  const taken = new Set<string>();
+  return new Map(mapping.attributeFieldIds.map((id) => {
+    const name = nameOf(id) ?? id;
+    const own = taken.has(name) ? `${name} (${id})` : name;
+    taken.add(own);
+    return [id, own];
+  }));
+};
 
 /** Turns one record into its entry, or null when the mapping leaves the record out. No model or network is involved. */
 export const tableFactEntry = (document: Pick<TableDocument, "fields">, record: TableRecord, mapping: TableFactMapping): TableFactEntry | null => {
   const text = (id: string | undefined) => (id ? cellText(record.cells[id]) : "");
   if (mapping.ignoreFieldId && record.cells[mapping.ignoreFieldId] === true) return null;
   const facts: TableFactEntry["facts"] = {};
-  for (const id of mapping.attributeFieldIds) {
+  for (const [id, name] of attributeNames(mapping, (id) => document.fields.find((field) => field.id === id)?.name)) {
     const value = cellFact(record.cells[id]);
-    const name = document.fields.find((field) => field.id === id)?.name ?? id;
-    if (value !== "") facts[name in facts ? `${name} (${id})` : name] = value;
+    if (value !== "") facts[name] = value;
   }
   const entry = text(mapping.entryFieldId);
-  const entryKey = factKey(entry);
+  const marks = mapping.textMarks;
+  const marked = marks?.fieldIds.map(text) ?? [];
+  // Without a number of its own, a record goes by its ID.
+  const entryKey = factKey(marks?.replaces ? record.id : entry);
   const subject = text(mapping.subjectFieldId);
   const status = text(mapping.statusFieldId);
   const start = text(mapping.validFromFieldId);
@@ -235,18 +326,22 @@ export const tableFactEntry = (document: Pick<TableDocument, "fields">, record: 
     subjectKey: factKey(subject),
     facts,
     status,
-    state: !mapping.statusFieldId ? null
+    state: !mapping.statusFieldId
+      ? marked.some((value) => opensWith(value, marks?.replaced)) ? "replaced"
+        : marked.some((value) => opensWith(value, marks?.pending)) ? "other" : null
       : mapping.currentValues!.includes(status) ? "current"
         : mapping.replacedValues!.includes(status) ? "replaced" : "other",
     validFrom: from?.at ?? null,
     validFromDay: from?.day ?? false,
     validFromUnreadable: Boolean(start && !from),
-    replaces: replacedKeys(text(mapping.replacesFieldId), entryKey),
+    replaces: marks?.replaces
+      ? [...new Set(marked.flatMap((value) => recordsNamedAfter(value, marks.replaces!)).map(factKey))].filter((key) => key !== entryKey).slice(0, REPLACES_LIMIT)
+      : replacedKeys(text(mapping.replacesFieldId), entryKey),
   };
 };
 
 const mappedFieldIds = (mapping: TableFactMapping) =>
-  [...FIELD_ROLES.flatMap((role) => mapping[role] ?? []), ...mapping.attributeFieldIds];
+  [...FIELD_ROLES.flatMap((role) => mapping[role] ?? []), ...mapping.attributeFieldIds, ...(mapping.textMarks?.fieldIds ?? [])];
 
 /** Changes when the stored entries no longer match how this table would be read now. */
 export const tableFactLayout = (document: Pick<TableDocument, "fields">, mapping: TableFactMapping) => JSON.stringify([
@@ -260,8 +355,15 @@ export const layoutFollowsRules = (layout: string, mappingJson: string) => {
   return version === RULES_VERSION && JSON.stringify(mapping) === mappingJson;
 };
 
+/** Names of the attributes at the last build, by field ID. */
+export const builtAttributeNames = (layout: string) => {
+  const [, mapping, names] = JSON.parse(layout) as [number, TableFactMapping, (string | null)[]];
+  const ids = mappedFieldIds(mapping);
+  return attributeNames(mapping, (id) => names[ids.indexOf(id)]);
+};
+
 /** Mapped fields that were deleted from the table, read from the layout of its last build. */
 export const missingMappedFields = (layout: string) => {
   const [, mapping, names] = JSON.parse(layout) as [number, TableFactMapping, (string | null)[]];
-  return mappedFieldIds(mapping).filter((_, index) => names[index] === null);
+  return [...new Set(mappedFieldIds(mapping).filter((_, index) => names[index] === null))];
 };
