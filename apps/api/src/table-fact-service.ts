@@ -39,12 +39,14 @@ const accessSql = (access: NotebookAccess | undefined, level: "read" | "write") 
 const accessBinds = (access: NotebookAccess | undefined, level: "read" | "write") =>
   access?.restricted ? notebookAccessBinds(access, level) : [];
 
+// CROSS JOIN keeps the order as written: from the few indexed tables to their notes. SQLite may
+// otherwise start from the notes, and then every query reads all notes of the workspace.
 const listSources = async (
   db: DatabaseAdapter, { workspaceId, access }: Caller, tableId: string | null,
 ): Promise<FactSource[]> => (await db.prepare(
   `SELECT s.table_id, m.title, s.mapping_json, s.built_layout, s.built_version, c.revision, c.shared_table_revision, h.header_json
    FROM table_fact_sources s
-   JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+   CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
    JOIN memo_contents_for_read c ON c.memo_id = m.id
    LEFT JOIN ee_table_heads h ON h.workspace_id = m.workspace_id AND h.table_id = m.id AND h.revision = c.shared_table_revision
    WHERE s.workspace_id = ? AND m.is_deleted = 0 AND (? IS NULL OR s.table_id = ?)
@@ -65,7 +67,7 @@ const writeEntries = async (
   db: DatabaseAdapter, caller: Caller, source: FactSource, layout: string, entries: TableFactEntry[], changedIds: string[] | null,
 ) => {
   const table = source.table_id;
-  const stillCurrent = `EXISTS (SELECT 1 FROM table_fact_sources s JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+  const stillCurrent = `EXISTS (SELECT 1 FROM table_fact_sources s CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
     WHERE s.table_id = ? AND s.mapping_json = ? AND s.built_version IS ? AND s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")})`;
   const guard = [table, source.mapping_json, source.built_version, caller.workspaceId, ...accessBinds(caller.access, "read")];
   const ids = JSON.stringify(entries.map((entry) => entry.recordId));
@@ -205,7 +207,7 @@ const readCurrentFacts = async <T>(
       continue;
     }
     if (layouts.size + gone.size < sources.length) continue;
-    const readable = `JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+    const readable = `CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
         JOIN memo_contents_for_read c ON c.memo_id = m.id
         WHERE s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")}`;
     const readableBinds = [caller.workspaceId, ...accessBinds(caller.access, "read")];
@@ -215,11 +217,11 @@ const readCurrentFacts = async <T>(
       count: "(SELECT COUNT(*) FROM scope) + (SELECT COUNT(*) FROM gone)",
       sql: `scope AS MATERIALIZED (
         SELECT s.table_id, item.value ->> 2 AS at FROM json_each(?) item
-        JOIN table_fact_sources s ON s.table_id = item.value ->> 0 AND s.built_layout = item.value ->> 1
+        CROSS JOIN table_fact_sources s ON s.table_id = item.value ->> 0 AND s.built_layout = item.value ->> 1
         ${readable} AND s.built_version = ${VERSION_SQL}
       ), gone AS MATERIALIZED (
         SELECT s.table_id FROM json_each(?) item
-        JOIN table_fact_sources s ON s.table_id = item.value ->> 0
+        CROSS JOIN table_fact_sources s ON s.table_id = item.value ->> 0
         ${readable} AND item.value ->> 1 = ${VERSION_SQL}
       )`,
       binds: [

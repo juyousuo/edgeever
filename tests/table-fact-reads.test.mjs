@@ -1,0 +1,68 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { serializeTableDocument } from "@edgeever/shared";
+import { callMcpTool } from "../apps/api/src/index.ts";
+import { createMemoRecord } from "../apps/api/src/memo-service.ts";
+import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
+import { openLocalD1 } from "./fixtures/local-d1.mjs";
+
+// D1 bills the rows a statement reads. A query plan that starts from the notes gives the same
+// answers, so only this count shows it. The table here is small and the workspace is not.
+const NOTES = 1_000;
+const auth = {
+  kind: "agent", actorType: "agent", actorId: "tok", username: "agent", displayName: null,
+  scopes: ["read:memos", "write:memos"], workspaceId: "ws", role: "member", notebookAccess: null,
+};
+let local;
+let memoId;
+const call = (tool, args, caller = auth) =>
+  callMcpTool({ env: { storage: { db: local.db, resources: {} } }, get: (key) => (key === "auth" ? caller : undefined) }, caller, tool, args);
+
+beforeAll(async () => {
+  local = await openLocalD1();
+  const { db } = local;
+  await db.batch([
+    db.prepare("INSERT INTO workspaces (id, name, is_personal) VALUES ('ws', 'Test', 1)"),
+    db.prepare("INSERT INTO notebooks (id, workspace_id, name, sort_order, created_at, updated_at) VALUES ('nb', 'ws', 'Notes', 0, '', '')"),
+  ]);
+  const numbers = JSON.stringify(Array.from({ length: NOTES }, (_, index) => index));
+  await db.batch([
+    db.prepare("INSERT INTO memos (id, workspace_id, notebook_id, title) SELECT 'memo_' || value, 'ws', 'nb', 'Note' FROM json_each(?)").bind(numbers),
+    db.prepare("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) SELECT 'memo_' || value, '{}', 'Note', value FROM json_each(?)").bind(numbers),
+  ]);
+  for (let step = 0; step < 50; step++) if ((await runOnlineTableMigration(db, 100)).phase === "active") break;
+  const fields = ["no", "topic", "rule"].map((id) => ({ id, name: id, type: "text" }));
+  const records = Array.from({ length: 5 }, (_, index) => ({ id: `rec_${index}`, cells: { no: `N-${index}`, topic: `Topic ${index}`, rule: `Rule ${index}` } }));
+  memoId = (await createMemoRecord(
+    db, "ws", { notebookId: "nb", title: "Register", contentMarkdown: serializeTableDocument({ schemaVersion: 1, fields, records, view: { filters: [], sort: null } }) },
+    { actorType: "user", actorId: "u" }, "test",
+  )).id;
+}, 60_000);
+afterAll(() => local?.dispose());
+
+describe("rows read by table facts in the local D1 emulator", () => {
+  const limited = { ...auth, notebookAccess: [{ notebookId: "nb", read: true, write: true }] };
+  const steps = [
+    ["setting the index", () => ["set_table_fact_index", { memoId, mapping: { subjectFieldId: "topic", attributeFieldIds: ["rule"], entryFieldId: "no" } }]],
+    ["one subject", () => ["query_table_facts", { memoId, subject: "Topic 3" }]],
+    ["one subject in any table", () => ["query_table_facts", { subject: "Topic 3" }]],
+    ["one subject, for a token limited to a notebook", () => ["query_table_facts", { subject: "Topic 3" }, limited]],
+    ["its history", () => ["query_table_facts", { memoId, subject: "Topic 3", history: true }]],
+    ["a word anywhere", () => ["query_table_facts", { text: "Rule" }]],
+  ];
+  for (const [name, step] of steps) {
+    test(`${name} does not read the other notes`, async () => {
+      const { rowsRead, result } = await local.measure(() => call(...step()));
+      expect(result.facts?.length ?? 1).toBeGreaterThan(0);
+      expect(rowsRead).toBeGreaterThan(0);
+      expect(rowsRead).toBeLessThan(NOTES / 2);
+    });
+  }
+
+  test("the first question after an edit does not read the other notes", async () => {
+    const { revision } = await call("get_table_records", { memoId, limit: 1 });
+    await call("update_table_record", { memoId, recordId: "rec_3", expectedRevision: revision, cells: { rule: "Changed" } });
+    const { rowsRead, result } = await local.measure(() => call("query_table_facts", { subject: "Topic 3" }));
+    expect(result.facts[0].facts).toEqual({ rule: "Changed" });
+    expect(rowsRead).toBeLessThan(NOTES / 2);
+  });
+});

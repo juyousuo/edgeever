@@ -737,6 +737,22 @@ describe("safety", () => {
     expect(steps.filter((step) => step.startsWith("SCAN") || /\(table_id=\?\)/.test(step)).filter((step) => !/table_fact_sources/.test(step))).toEqual([]);
   });
 
+  test("every statement finds a table's note by its id, so the other notes in the workspace cost nothing", async () => {
+    const { call, caller, memoId, log, sqlite } = await ready();
+    log.length = 0;
+    await call("set_table_fact_index", { memoId, mapping: MAPPING });
+    await call("update_table_record", { memoId, recordId: "rec_D-002", expectedRevision: await revisionOf(call, memoId), cells: { rule: "changed" } });
+    const limited = caller({ notebookAccess: [{ notebookId: "nb_a", read: true, write: true }] });
+    for (const ask of [call, limited]) {
+      await ask("query_table_facts", { subject: "會議室借用" });
+      await ask("query_table_facts", { memoId, text: "清潔" });
+    }
+    const steps = log.filter((sql) => /table_fact_/.test(sql) && /\bmemos m\b/.test(sql))
+      .flatMap((sql) => sqlite.query(`EXPLAIN QUERY PLAN ${sql}`).all().map((step) => step.detail)).filter((step) => /^(SCAN|SEARCH) m\b/.test(step));
+    expect(steps.length).toBeGreaterThan(15);
+    expect(steps.filter((step) => !step.endsWith("(id=?)"))).toEqual([]);
+  });
+
   test("makes no network request", async () => {
     const network = spyOn(globalThis, "fetch");
     const { call } = await ready();

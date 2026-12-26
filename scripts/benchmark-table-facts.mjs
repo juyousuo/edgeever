@@ -1,5 +1,5 @@
 // Measures the table fact index on an invented register: how much smaller an answer is
-// than paging through the table, and what queries cost. With --d1 it counts the rows and
+// than paging through the table, and what queries cost next to 10,000 other notes. With --d1 it counts the rows and
 // queries in Cloudflare's local D1 emulator instead of timing an in-process SQLite database.
 // Usage: bun scripts/benchmark-table-facts.mjs [records=1000] [--d1]
 import { Database } from "bun:sqlite";
@@ -43,6 +43,11 @@ try {
     db.prepare("INSERT INTO workspaces (id, name, is_personal) VALUES ('ws', 'Benchmark', 1)"),
     db.prepare("INSERT INTO notebooks (id, workspace_id, name, sort_order, created_at, updated_at) VALUES ('nb', 'ws', 'Notes', 0, '', '')"),
   ]);
+  const others = "SELECT value FROM json_each(?)";
+  await db.batch([
+    db.prepare(`INSERT INTO memos (id, workspace_id, notebook_id, title) SELECT 'memo_' || value, 'ws', 'nb', 'Note ' || value FROM (${others})`),
+    db.prepare(`INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) SELECT 'memo_' || value, '{}', 'Note ' || value, value FROM (${others})`),
+  ].map((statement) => statement.bind(JSON.stringify(Array.from({ length: 10_000 }, (_, index) => index)))));
   for (let step = 0; step < 50; step++) if ((await runOnlineTableMigration(db, 100)).phase === "active") break;
 
   const fields = [
