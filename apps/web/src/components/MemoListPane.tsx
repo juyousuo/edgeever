@@ -66,6 +66,7 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@
 import { MemoCard } from "./MemoCard";
 import { preopenNotePrintWindow } from "@/lib/note-print-window";
 import { MemoNotebookSites } from "./MemoNotebookSites";
+import { MemoOriginalMenuItem } from "./MemoOriginalMenuItem";
 import { ClipboardCopyNotice } from "./ClipboardCopyNotice";
 const WeChatCopyProgress = lazy(() =>
   import("./WeChatCopyProgress").then((module) => ({ default: module.WeChatCopyProgress })),
@@ -1731,6 +1732,7 @@ export const MemoListPane = ({
                     {t(isLocalMemoId(memoContextMenu.memo.id) ? "sharing.afterSync" : contextShareQuery.data?.share ? "sharing.manage" : "sharing.action")}
                   </DropdownMenuItem>
                   {!isLocalMemoId(memoContextMenu.memo.id) && <MemoNotebookSites key={memoContextMenu.memo.id} memoId={memoContextMenu.memo.id} presentation="menu" />}
+                  {!isLocalMemoId(memoContextMenu.memo.id) && <MemoOriginalMenuItem key={`original-${memoContextMenu.memo.id}`} memoId={memoContextMenu.memo.id} />}
                   {!memoContextMenu.memo.diagramKind && !memoContextMenu.memo.structuredTable && !memoContextMenu.memo.infographic && !memoContextMenu.memo.poster && !memoContextMenu.memo.whiteboard && (
                     <IconTooltip
                       side="right"

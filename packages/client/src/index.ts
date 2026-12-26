@@ -285,6 +285,9 @@ export type ScheduledTaskRunHistoryResponse = {
   nextOffset: number | null;
 };
 
+/** Whether a note is kept as an original text: marked itself, or `original` through a notebook. */
+export type MemoOriginalState = { marked: boolean; original: boolean };
+
 export type MemoShareResponse = {
   share: MemoShare | null;
 };
@@ -1414,6 +1417,12 @@ export const createEdgeEverClient = (options: EdgeEverClientOptions = {}) => {
 
     getMemoShare: (memoId: string) =>
       request<MemoShareResponse>(`/api/v1/memos/${encodeURIComponent(memoId)}/share`),
+
+    getMemoOriginal: (memoId: string) =>
+      request<MemoOriginalState>(`/api/v1/memos/${encodeURIComponent(memoId)}/original`),
+
+    setMemoOriginal: (memoId: string, marked: boolean) =>
+      request<MemoOriginalState>(`/api/v1/memos/${encodeURIComponent(memoId)}/original`, { method: "PUT", body: JSON.stringify({ marked }) }),
 
     listMemoShares: (offset = 0, limit = 50) =>
       request<ListMemoSharesResponse>(`/api/v1/memo-shares?offset=${offset}&limit=${limit}`),

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useState, useEffect, useRef, type DragEvent } from "react";
 import { useTranslation } from "react-i18next";
 import * as m from "motion/react-m";
-import { ChevronDown, Copy, Eye, EyeOff, FileUp, MoreHorizontal, Palette, Plus, Pencil, Trash2, Share2, Globe } from "lucide-react";
+import { ChevronDown, Copy, Eye, EyeOff, FileUp, LockKeyhole, LockKeyholeOpen, MoreHorizontal, Palette, Plus, Pencil, Trash2, Share2, Globe } from "lucide-react";
 import type { NotebookNode, NotebookDropPosition } from "@/lib/app-helpers";
 import {
   hasMemoDragData,
@@ -40,6 +40,7 @@ export const NotebookTreeItem = ({
   onImportMarkdown,
   onEditNotebookAppearance,
   onToggleAllNotes,
+  onToggleOriginal,
   onDeleteNotebook,
   onMoveNotebook,
   onMoveMemos,
@@ -51,6 +52,7 @@ export const NotebookTreeItem = ({
   showDescendantNotes,
   sharedNotebookIds,
   inheritedPublic = false,
+  inheritedOriginal = false,
 }: {
   node: NotebookNode;
   depth: number;
@@ -62,6 +64,7 @@ export const NotebookTreeItem = ({
   onImportMarkdown: (notebookId: string) => void;
   onEditNotebookAppearance: (notebook: Notebook) => void;
   onToggleAllNotes: (notebook: Notebook) => void;
+  onToggleOriginal: (notebook: Notebook) => void;
   onDeleteNotebook: (notebook: Notebook) => void;
   onMoveNotebook: (notebookId: string, targetNotebookId: string, position: NotebookDropPosition) => void;
   onMoveMemos: (memoIds: string[], targetNotebookId: string) => void;
@@ -73,6 +76,7 @@ export const NotebookTreeItem = ({
   showDescendantNotes: boolean;
   sharedNotebookIds?: ReadonlySet<string>;
   inheritedPublic?: boolean;
+  inheritedOriginal?: boolean;
 }) => {
   const { t } = useTranslation();
   const [shareOpen, setShareOpen] = useState(false);
@@ -88,6 +92,15 @@ export const NotebookTreeItem = ({
   const visibilityAction = <>
     <VisibilityIcon className="h-4 w-4 shrink-0" />
     {t(node.hiddenFromAllNotes ? "notebookTree.showInAllNotes" : "notebookTree.hideFromAllNotes")}
+  </>;
+  // An instance from before original texts sends no mark, and then there is nothing to switch.
+  const canMarkOriginal = node.markedOriginal !== undefined;
+  const originalNotebook = inheritedOriginal || node.markedOriginal === true;
+  const originalFixed = inheritedOriginal && !node.markedOriginal;
+  const OriginalIcon = node.markedOriginal ? LockKeyholeOpen : LockKeyhole;
+  const originalAction = <>
+    <OriginalIcon className="h-4 w-4 shrink-0" />
+    {t(node.markedOriginal ? "notebookTree.unmarkOriginal" : inheritedOriginal ? "notebookTree.originalThroughNotebook" : "notebookTree.markOriginal")}
   </>;
   const copyIdLabel = t(node.pendingCreation ? "notebookTree.copyIdAfterSync" : "notebookTree.copyId");
   const [dropPosition, setDropPosition] = useState<NotebookDropPosition | null>(null);
@@ -304,6 +317,13 @@ export const NotebookTreeItem = ({
                     aria-label={t("sharing.notebookPublic")}
                   />
                 ) : null}
+                {originalNotebook ? (
+                  <LockKeyhole
+                    className={cn("h-3.5 w-3.5 shrink-0", node.rowInverted ? "text-white/80" : selected ? "text-slate-700" : "text-slate-500")}
+                    role="img"
+                    aria-label={t("notebookTree.originalHint")}
+                  />
+                ) : null}
                 <span
                   className={cn(
                     "shrink-0 tabular-nums text-xs font-normal transition-colors duration-200",
@@ -399,6 +419,20 @@ export const NotebookTreeItem = ({
                   >
                     {visibilityAction}
                   </button>
+                  {canMarkOriginal ? (
+                    <button
+                      className="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1 text-left text-xs hover:bg-slate-100 focus-visible:ring-2 disabled:cursor-not-allowed disabled:text-slate-400 disabled:hover:bg-transparent"
+                      type="button"
+                      disabled={originalFixed}
+                      onClick={event => {
+                        event.stopPropagation();
+                        setActionsOpen(false);
+                        onToggleOriginal(node);
+                      }}
+                    >
+                      {originalAction}
+                    </button>
+                  ) : null}
                   <button
                     className="flex h-9 w-full items-center gap-2 rounded-sm px-2 text-left text-xs outline-none hover:bg-slate-100"
                     type="button"
@@ -489,6 +523,11 @@ export const NotebookTreeItem = ({
           <ContextMenuItem className="flex min-h-9 items-center gap-2 px-3 text-xs cursor-pointer" onSelect={() => onToggleAllNotes(node)}>
             {visibilityAction}
           </ContextMenuItem>
+          {canMarkOriginal ? (
+            <ContextMenuItem className="flex min-h-9 items-center gap-2 px-3 text-xs cursor-pointer" disabled={originalFixed} onSelect={() => onToggleOriginal(node)}>
+              {originalAction}
+            </ContextMenuItem>
+          ) : null}
           <ContextMenuItem className="flex h-9 items-center gap-2 px-3 text-xs cursor-pointer" onClick={() => setShareOpen(true)}>
             <Share2 className="h-4 w-4" />{shareActionLabel}
           </ContextMenuItem>
@@ -544,6 +583,7 @@ export const NotebookTreeItem = ({
               onImportMarkdown={onImportMarkdown}
               onEditNotebookAppearance={onEditNotebookAppearance}
               onToggleAllNotes={onToggleAllNotes}
+              onToggleOriginal={onToggleOriginal}
               onDeleteNotebook={onDeleteNotebook}
               onMoveNotebook={onMoveNotebook}
               onMoveMemos={onMoveMemos}
@@ -554,6 +594,7 @@ export const NotebookTreeItem = ({
               onExpandSiblings={onExpandSiblings}
               sharedNotebookIds={sharedNotebookIds}
               inheritedPublic={publicNotebook}
+              inheritedOriginal={originalNotebook}
               showDescendantNotes={showDescendantNotes}
             />
           ))}

@@ -645,7 +645,7 @@ export const updateLocalNotebook = async (scope: string, notebookId: string, inp
   const notebook = await getLocalNotebook(scope, notebookId);
   if (!notebook) return null;
   const updated = { ...notebook, ...input };
-  if (Object.keys(input).some((key) => key !== "hiddenFromAllNotes")) updated.updatedAt = new Date().toISOString();
+  if (Object.keys(input).some((key) => key !== "hiddenFromAllNotes" && key !== "markedOriginal")) updated.updatedAt = new Date().toISOString();
   await putLocalNotebook(scope, updated);
   return updated;
 };
