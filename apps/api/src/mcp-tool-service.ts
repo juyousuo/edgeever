@@ -2,7 +2,7 @@ import { requestPosterRender, readPosterRenderJob, posterRenderJob } from "./pos
 import { applyPosterEdits, compilePosterMemo, posterCapabilities } from "./mcp-poster-tools";
 import { CONNECTOR_MCP_TOOL_NAMES, callConnectorMcpTool } from "./mcp-connector-tools";
 import { scheduleSearchBackfillFromContext } from "./memo-search-index";
-import { findSimilarMemos, findSimilarTableRecords, importSimilarityCheck, parseOnSimilar, reportSimilarMemos, similarityLimits, type ImportSimilarityCheck } from "./memo-similarity-service";
+import { checkBeforeCreate, findSimilarMemos, findSimilarTableRecords, importSimilarityCheck, parseOnSimilar, similarityLimits, type ImportSimilarityCheck } from "./memo-similarity-service";
 import { resolveObjectStorage } from "./object-storage";
 import { hasPosterDocumentMarker, hasWhiteboardDocumentMarker, parsePosterDocument, renderTemplateTitle, serializePosterDocument } from "@edgeever/shared";
 import {
@@ -567,9 +567,8 @@ export const callMcpTool = async (
       const notebookId = getRequiredString(args.notebookId, "notebookId");
       assertNotebookAccess(notebookAccess, "write", notebookId, "create a memo");
       const contentMarkdown = getOptionalString(args.contentMarkdown) ?? "";
-      const onSimilar = parseOnSimilar(args.onSimilar, "report");
-      const similar = await reportSimilarMemos(c.env.storage.db, auth, onSimilar, contentMarkdown, notebookAccess);
-      if (onSimilar === "stop" && similar.similarMemos) return { created: false, ...similar };
+      const similar = await checkBeforeCreate(c.env.storage.db, auth, parseOnSimilar(args.onSimilar, "report"), contentMarkdown, notebookAccess);
+      if (similar.stop) return { created: false, ...similar.found };
       const actor = getAuditActor(c);
       const actorLabel = getActorLabel(c);
       const resourceIds = parseResourceIds(args.resourceIds) ?? [];
@@ -585,7 +584,7 @@ export const callMcpTool = async (
 
       return {
         memo: includeAllFormats ? memo : projectMcpMemo(memo),
-        ...similar,
+        ...similar.found,
         ...(resourceIds.length ? { resources: await listResourcesForMemo(c.env.storage.db, auth.workspaceId, memo.id) } : {}),
       };
     }

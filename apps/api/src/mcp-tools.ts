@@ -148,7 +148,7 @@ const infographicDataSchema = {
 const onSimilarSchema = {
   type: "string",
   enum: ["report", "stop", "ignore"],
-  description: "Near-duplicate check. report (default): create the memo and list similarMemos if any. stop: if a near-duplicate exists, create nothing and return created=false with similarMemos so the user can choose to update, reuse or still create. ignore: no check.",
+  description: "Near-duplicate check. report (default): create the memo and list similarMemos if any. stop: if a near-duplicate exists, or the check could not cover every memo, create nothing and return created=false with similarMemos or checkIncomplete, so the user can choose to update, reuse or still create. ignore: no check. checkIncomplete means that a duplicate can still exist.",
 };
 const similarityLimitSchema = {
   minSimilarity: { type: "number", minimum: 0.5, maximum: 1, description: "Lowest share of text in common to report. Default 0.8." },
@@ -247,7 +247,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "find_similar_memos",
-    description: "Check whether a near-identical prose memo already exists before writing one. Detects reworded, reflowed or reformatted copies; exact wording is not required. Pass the planned contentMarkdown, or memoId to look for copies of an existing memo. similarity is the share of text in common (1 = same text). indexComplete=false means older memos are still being indexed and a match can be missing. Never merges, changes or deletes anything: show the matches to the user and let them choose to update, reuse or still create.",
+    description: "Check whether a near-identical prose memo already exists before writing one. Detects reworded, reflowed or reformatted copies; exact wording is not required. Pass the planned contentMarkdown, or memoId to look for copies of an existing memo. similarity is the share of text in common (1 = same text). checkIncomplete means a match can be missing, so an empty list is no proof: indexing (older memos are still being indexed, try again later), more_candidates (narrow it with notebookId), too_short. Never merges, changes or deletes anything: show the matches to the user and let them choose to update, reuse or still create.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -573,7 +573,7 @@ const MCP_TOOL_DEFINITIONS = [
         dryRun: { type: "boolean", description: "Validate and report existing items without creating memos." },
         onSimilar: {
           ...onSimilarSchema,
-          description: "Near-duplicate check per item. ignore (default): no check. report: import and list similarMemos. stop: leave the item out with status needs_review and list similarMemos, so a person can decide; import it later with report or ignore.",
+          description: "Near-duplicate check per item. ignore (default): no check. report: import and list similarMemos. stop: leave the item out with status needs_review and similarMemos or checkIncomplete, so a person can decide; import it later with report or ignore.",
         },
         items: {
           type: "array",

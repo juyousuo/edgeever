@@ -52,12 +52,19 @@ export type SimilarMemo = {
   hammingDistance: number;
 };
 
+/**
+ * Why a near-duplicate can still exist although none, or not every one, is listed:
+ * - indexing: older notes are not in the index yet
+ * - more_candidates: nothing matched among the closest notes, and more were left uncompared
+ * - unavailable: the check could not run
+ * - too_short: the text holds too little to compare
+ */
+export type CheckIncomplete = "indexing" | "more_candidates" | "unavailable" | "too_short";
+
 export type SimilarMemoResult = {
   similarMemos: SimilarMemo[];
-  /** false when the text is too short to be compared. */
-  compared: boolean;
-  /** false while existing notes are still being indexed, so a match can be missing. */
-  indexComplete: boolean;
+  /** Left out when the check covered every note the caller can read. */
+  checkIncomplete?: CheckIncomplete;
 };
 
 type FingerprintState = { version: number; change_cursor: number; backfill_after: string | null };
@@ -105,9 +112,14 @@ const fingerprintStatements = async (db: DatabaseAdapter, memoIds: string[]): Pr
   ).bind(JSON.stringify(memoIds)).all<{ memo_id: string; content_hash: string; prose: string }>();
   return rows.results.map((row) => {
     const fingerprint = nearDuplicateFingerprint(tokensOf(row.prose));
-    if (!fingerprint) return db.prepare(`DELETE FROM memo_fingerprints WHERE memo_id = ?`).bind(row.memo_id);
-    // A newer save has its own change entry. Skip the write if one landed since
-    // the read, or this older fingerprint could stay behind.
+    // A newer save has its own change entry, and another refresh may already have
+    // handled it. Both writes therefore only apply to the text that was read.
+    if (!fingerprint) {
+      return db.prepare(
+        `DELETE FROM memo_fingerprints WHERE memo_id = ?
+           AND EXISTS (SELECT 1 FROM memo_contents c WHERE c.memo_id = memo_fingerprints.memo_id AND c.content_hash = ?)`,
+      ).bind(row.memo_id, row.content_hash);
+    }
     return db.prepare(
       `INSERT INTO memo_fingerprints (memo_id, workspace_id, simhash_high, simhash_low, pair_count)
        SELECT m.id, m.workspace_id, ?, ?, ? FROM memos m
@@ -188,16 +200,17 @@ export const findSimilarMemos = async (
   const limit = clampNumber(options.limit ?? DEFAULT_RESULT_LIMIT, 1, RESULT_LIMIT);
   const tokens = tokensOf(options.contentMarkdown);
   const fingerprint = nearDuplicateFingerprint(tokens);
-  if (!fingerprint) return { similarMemos: [], compared: false, indexComplete: true };
+  if (!fingerprint) return { similarMemos: [], checkIncomplete: "too_short" };
 
   const { complete } = await refreshMemoFingerprints(db);
+  const indexing = complete ? {} : { checkIncomplete: "indexing" as const };
   const range = nearDuplicateLengthRange(fingerprint.pairs, limits.minSimilarity);
   const rows = await db.prepare(
     `SELECT memo_id, simhash_high AS high, simhash_low AS low, pair_count AS pairs FROM memo_fingerprints
      WHERE workspace_id = ? AND pair_count BETWEEN ? AND ?`,
   ).bind(options.workspaceId, range.min, range.max).all<{ memo_id: string; high: number; low: number; pairs: number }>();
   const distances = new Map<string, number>();
-  const ranked: { id: string; rank: number }[] = [];
+  let ranked: { id: string; rank: number }[] = [];
   for (const row of rows.results) {
     if (row.memo_id === options.excludeMemoId) continue;
     const distance = nearDuplicateDistance(fingerprint, row);
@@ -207,10 +220,23 @@ export const findSimilarMemos = async (
     // about the same length, which separates it from them.
     ranked.push({ id: row.memo_id, rank: distance + LENGTH_WEIGHT * Math.abs(Math.log(row.pairs / fingerprint.pairs)) });
   }
-  if (!ranked.length) return { similarMemos: [], compared: true, indexComplete: complete };
+  // Both the choice of candidates and the read of their text apply the same rule.
+  const access = options.notebookAccess;
+  const inScope = `m.workspace_id = ? AND m.is_deleted = 0 AND (? IS NULL OR m.notebook_id = ?)
+    ${access?.restricted ? `AND ${memoNotebookAccessSql("m.notebook_id", access, "read")}` : ""}`;
+  const scopeBinds = [
+    options.workspaceId, options.notebookId ?? null, options.notebookId ?? null,
+    ...(access?.restricted ? notebookAccessBinds(access, "read") : []),
+  ];
+  if (ranked.length > VERIFY_LIMIT * VERIFY_ROUNDS) {
+    // More than will be compared. Notes that could not be returned anyway must not take up those places.
+    const allowed = await db.prepare(`SELECT m.id FROM memos m WHERE m.id IN (SELECT value FROM json_each(?)) AND ${inScope}`)
+      .bind(JSON.stringify(ranked.map(({ id }) => id)), ...scopeBinds).all<{ id: string }>();
+    const ids = new Set(allowed.results.map((row) => row.id));
+    ranked = ranked.filter(({ id }) => ids.has(id));
+  }
 
   ranked.sort((left, right) => left.rank - right.rank);
-  const access = options.notebookAccess;
   const score = createSimilarityScorer(tokens);
   let matches: SimilarMemo[] = [];
   for (let round = 0; round < VERIFY_ROUNDS && !matches.length; round++) {
@@ -219,13 +245,8 @@ export const findSimilarMemos = async (
     const candidates = await db.prepare(
       `SELECT m.id, m.title, m.notebook_id, m.updated_at, c.revision, ${PROSE_SQL} AS prose
        FROM memos m JOIN memo_contents c ON c.memo_id = m.id
-       WHERE m.id IN (SELECT value FROM json_each(?)) AND m.workspace_id = ? AND m.is_deleted = 0
-         AND (? IS NULL OR m.notebook_id = ?)
-         ${access?.restricted ? `AND ${memoNotebookAccessSql("m.notebook_id", access, "read")}` : ""}`,
-    ).bind(
-      JSON.stringify(group), options.workspaceId, options.notebookId ?? null, options.notebookId ?? null,
-      ...(access?.restricted ? notebookAccessBinds(access, "read") : []),
-    ).all<{ id: string; title: string | null; notebook_id: string; updated_at: string; revision: number; prose: string }>();
+       WHERE m.id IN (SELECT value FROM json_each(?)) AND ${inScope}`,
+    ).bind(JSON.stringify(group), ...scopeBinds).all<{ id: string; title: string | null; notebook_id: string; updated_at: string; revision: number; prose: string }>();
     matches = candidates.results
       .map((row) => ({
         memoId: row.id,
@@ -242,7 +263,10 @@ export const findSimilarMemos = async (
     .sort((left, right) => right.similarity - left.similarity || left.hammingDistance - right.hammingDistance)
     .slice(0, limit)
     .map((memo) => ({ ...memo, similarity: roundDown(memo.similarity) }));
-  return { similarMemos, compared: true, indexComplete: complete };
+  if (!similarMemos.length && complete && ranked.length > VERIFY_LIMIT * VERIFY_ROUNDS) {
+    return { similarMemos, checkIncomplete: "more_candidates" };
+  }
+  return { similarMemos, ...indexing };
 };
 
 /** Never shows 1 for a text that is not identical after normalization. */
@@ -306,8 +330,9 @@ export const findSimilarTableRecords = (
 };
 
 export type OnSimilar = "report" | "stop" | "ignore";
-export type FoundSimilarMemos = { similarMemos?: SimilarMemo[]; similarityIndexComplete?: false };
-export type ImportSimilarityCheck = (contentMarkdown: string) => Promise<{ stop: boolean; found: FoundSimilarMemos }>;
+export type FoundSimilarMemos = { similarMemos?: SimilarMemo[]; checkIncomplete?: CheckIncomplete };
+export type SimilarityCheck = { stop: boolean; found: FoundSimilarMemos };
+export type ImportSimilarityCheck = (contentMarkdown: string) => Promise<SimilarityCheck>;
 
 export const parseOnSimilar = (value: unknown, fallback: OnSimilar): OnSimilar => {
   if (value === undefined || value === null) return fallback;
@@ -318,39 +343,42 @@ export const parseOnSimilar = (value: unknown, fallback: OnSimilar): OnSimilar =
 };
 
 /**
- * Check run while creating a memo. Returns an empty object when there is nothing
- * to say, so responses without a match stay exactly as they were.
+ * Check run while creating a memo. `found` is empty when every readable note was
+ * compared and none is close, so those responses stay exactly as they were.
+ *
+ * With "stop" a check that could not cover everything stops the write as well: it
+ * did not show that there is no duplicate. Only a text too short to ever be
+ * compared goes through, or it could never be saved this way.
  */
-export const reportSimilarMemos = async (
+export const checkBeforeCreate = async (
   db: DatabaseAdapter,
   auth: AuthContext,
   onSimilar: OnSimilar,
   contentMarkdown: string,
   notebookAccess: NotebookAccess,
-): Promise<FoundSimilarMemos> => {
-  if (onSimilar === "ignore") return {};
+): Promise<SimilarityCheck> => {
+  if (onSimilar === "ignore") return { stop: false, found: {} };
+  let result: SimilarMemoResult = { similarMemos: [], checkIncomplete: "unavailable" };
   // The result names other memos, so a write-only token must not receive it.
-  if (!hasScopes(auth, ["read:memos"])) {
-    if (onSimilar === "report") return {};
+  if (hasScopes(auth, ["read:memos"])) {
+    try {
+      result = await findSimilarMemos(db, { workspaceId: auth.workspaceId, contentMarkdown, notebookAccess });
+    } catch (error) {
+      // Saving the note matters more than the hint, unless the caller asked to stop.
+      console.warn("[similarity] near-duplicate check failed", error);
+    }
+  } else if (onSimilar === "stop") {
     throw new AppError("forbidden", "Missing required scope: read:memos", 403);
   }
-  try {
-    const result = await findSimilarMemos(db, { workspaceId: auth.workspaceId, contentMarkdown, notebookAccess });
-    return {
-      ...(result.similarMemos.length ? { similarMemos: result.similarMemos } : {}),
-      ...(onSimilar === "stop" && !result.indexComplete ? { similarityIndexComplete: false as const } : {}),
-    };
-  } catch (error) {
-    // Saving the note matters more than the hint. Only a caller that asked to
-    // stop on a match needs to know that the check could not run.
-    console.warn("[similarity] near-duplicate check failed", error);
-    if (onSimilar === "report") return {};
-    throw new AppError(
-      "similarity_check_unavailable",
-      "The near-duplicate check could not run and nothing was created. Try again, or pass onSimilar=ignore to skip it.",
-      503,
-    );
-  }
+  const { similarMemos, checkIncomplete } = result;
+  const tooShort = checkIncomplete === "too_short";
+  return {
+    stop: onSimilar === "stop" && (similarMemos.length > 0 || (checkIncomplete !== undefined && !tooShort)),
+    found: {
+      ...(similarMemos.length ? { similarMemos } : {}),
+      ...(checkIncomplete && (onSimilar === "stop" || !tooShort) ? { checkIncomplete } : {}),
+    },
+  };
 };
 
 /** Imports can hold thousands of notes, so the check only runs when asked for. */
@@ -361,9 +389,5 @@ export const importSimilarityCheck = (
   notebookAccess: NotebookAccess,
 ): ImportSimilarityCheck | undefined => {
   const onSimilar = parseOnSimilar(value, "ignore");
-  if (onSimilar === "ignore") return undefined;
-  return async (contentMarkdown) => {
-    const found = await reportSimilarMemos(db, auth, onSimilar, contentMarkdown, notebookAccess);
-    return { stop: onSimilar === "stop" && Boolean(found.similarMemos), found };
-  };
+  return onSimilar === "ignore" ? undefined : (contentMarkdown) => checkBeforeCreate(db, auth, onSimilar, contentMarkdown, notebookAccess);
 };

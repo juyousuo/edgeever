@@ -114,16 +114,25 @@ Obtain the target `resourceId` from `list_memo_resources`, `list_resources`, or 
 
 EdgeEver can find notes that say nearly the same thing after small edits, new line breaks or different Markdown. It compares text on the server with fixed rules and calls no external service.
 
-- **Before writing**: pass a draft to `find_similar_memos` in `contentMarkdown`, or the id of a saved note in `memoId`. The answer lists candidates in `similarMemos`, closest first. Each has a `similarity` from 0 to 1 and a `hammingDistance` from 0 to 64. `compared: false` means the text has fewer than 12 words or characters and was not compared.
-- **While writing**: `create_memo` always saves the note by default and adds `similarMemos` only when it finds a match. Pass `onSimilar: "stop"` to save nothing and get the candidates with `created: false`, or `onSimilar: "ignore"` to skip the check.
-- **During imports**: `import_memos` checks only when asked. `onSimilar: "report"` imports and lists the matches. `onSimilar: "stop"` holds the item back with status `needs_review`. Use `dryRun: true` to preview either one.
+- **Before writing**: pass a draft to `find_similar_memos` in `contentMarkdown`, or the id of a saved note in `memoId`. The answer lists candidates in `similarMemos`, closest first. Each has a `similarity` from 0 to 1 and a `hammingDistance` from 0 to 64.
+- **While writing**: `create_memo` always saves the note by default and adds `similarMemos` only when it finds a match. Pass `onSimilar: "stop"` to save nothing and get the candidates with `created: false`, or `onSimilar: "ignore"` to skip the check. With `stop`, a check that could not cover every note also saves nothing.
+- **During imports**: `import_memos` checks only when asked. `onSimilar: "report"` imports and lists the matches. `onSimilar: "stop"` holds the item back with status `needs_review`, also while the check cannot cover every note. Use `dryRun: true` to preview either one.
 - **Table rows**: `find_similar_table_records` compares the text of a planned row with the rows of one table. `add_table_record` and `update_table_record` never run this check, so rows that look alike, such as log entries, are always written.
 
 Nothing is merged, changed or deleted. Treat a match as a candidate and read both notes before deciding. The check returns only notes that the token can read, and it leaves out the trash and structured notes such as tables, diagrams and posters.
 
 By default a match needs a `similarity` of at least 0.8 and a `hammingDistance` of at most 18. Raise `minSimilarity` or lower `maxDistance` for fewer candidates. Texts under about 40 words or characters change a lot with a single edit, so expect some misses there.
 
-After an upgrade, existing notes are indexed in the background (on Cloudflare, 100 every five minutes), and lookups index a few more. Until that is done the answer has `indexComplete: false`, and an older note can still be missing from the candidates.
+An empty answer means "no near-duplicate" only when it has no `checkIncomplete`. Otherwise that field says why one can still exist:
+
+| `checkIncomplete` | Meaning | What to do |
+|---|---|---|
+| `indexing` | After an upgrade, existing notes are indexed in the background (on Cloudflare, 100 every five minutes), and each check indexes a few more. | Try again later. |
+| `more_candidates` | None of the 90 closest notes matched, and there were more. | Check one notebook at a time with `notebookId`. |
+| `unavailable` | The check could not run, or the token cannot read notes. | Try again, or check by hand. |
+| `too_short` | The text has fewer than 12 words or characters. `create_memo` and `import_memos` mention it only with `stop`, and still save the note. | Compare by hand. |
+
+The check looks at the notes saved so far and takes no lock, so two agents that save the same text at the same moment can both succeed.
 
 ## 6. Manage and run external connectors
 

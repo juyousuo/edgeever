@@ -114,16 +114,25 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 笔记经过少量改写、重新换行或更换 Markdown 格式后，EdgeEver 仍能找出内容几乎相同的笔记。比较在服务端按固定规则完成，不调用任何外部服务。
 
-- **写入前**：调用 `find_similar_memos`，在 `contentMarkdown` 中传入草稿，或在 `memoId` 中传入已保存笔记的 ID。结果在 `similarMemos` 中按接近程度列出候选，每条带有 0 到 1 的 `similarity` 和 0 到 64 的 `hammingDistance`。`compared: false` 表示文本不足 12 个词或字，没有进行比较。
-- **写入时**：`create_memo` 默认始终保存笔记，只有找到相似笔记时才在响应中附加 `similarMemos`。传入 `onSimilar: "stop"` 时不保存，返回候选和 `created: false`；传入 `onSimilar: "ignore"` 则跳过检查。
-- **导入时**：`import_memos` 只在指定时检查。`onSimilar: "report"` 照常导入并列出相似笔记；`onSimilar: "stop"` 暂不导入该条，状态为 `needs_review`。两者都可以先用 `dryRun: true` 预览。
+- **写入前**：调用 `find_similar_memos`，在 `contentMarkdown` 中传入草稿，或在 `memoId` 中传入已保存笔记的 ID。结果在 `similarMemos` 中按接近程度列出候选，每条带有 0 到 1 的 `similarity` 和 0 到 64 的 `hammingDistance`。
+- **写入时**：`create_memo` 默认始终保存笔记，只有找到相似笔记时才在响应中附加 `similarMemos`。传入 `onSimilar: "stop"` 时不保存，返回候选和 `created: false`；传入 `onSimilar: "ignore"` 则跳过检查。使用 `stop` 时，如果检查没能覆盖所有笔记，同样不会保存。
+- **导入时**：`import_memos` 只在指定时检查。`onSimilar: "report"` 照常导入并列出相似笔记；`onSimilar: "stop"` 暂不导入该条，状态为 `needs_review`；检查没能覆盖所有笔记时也是如此。两者都可以先用 `dryRun: true` 预览。
 - **表格行**：`find_similar_table_records` 将准备写入的一行文本与同一张表格的现有行比较。`add_table_record` 和 `update_table_record` 从不执行此检查，因此日志等彼此相似的行总会正常写入。
 
 检查不会合并、修改或删除任何内容。请把结果当作候选，读过两篇笔记后再决定。结果只包含 Token 有权读取的笔记，不包含回收站，以及表格、图表、海报等结构化笔记。
 
 默认要求 `similarity` 不低于 0.8，且 `hammingDistance` 不超过 18。提高 `minSimilarity` 或降低 `maxDistance` 可以减少候选。不足约 40 个词或字的文本改动一处影响就很大，可能会有遗漏。
 
-升级后，已有笔记会在后台建立索引（在 Cloudflare 上每五分钟 100 篇），查询时也会顺带补上一些。完成之前，结果中的 `indexComplete` 为 `false`，较早的笔记可能还不会出现在候选中。
+只有结果中没有 `checkIncomplete` 时，空列表才表示“没有近似重复”。否则该字段会说明为什么仍可能有遗漏：
+
+| `checkIncomplete` | 含义 | 处理方式 |
+|---|---|---|
+| `indexing` | 升级后，已有笔记会在后台建立索引（在 Cloudflare 上每五分钟 100 篇），每次检查也会顺带补上一些。 | 稍后再试。 |
+| `more_candidates` | 最接近的 90 篇笔记都不匹配，但还有更多候选没有比较。 | 用 `notebookId` 逐个笔记本检查。 |
+| `unavailable` | 检查无法执行，或 Token 无权读取笔记。 | 重试，或人工核对。 |
+| `too_short` | 文本不足 12 个词或字。`create_memo` 和 `import_memos` 只在 `stop` 时提示，仍会保存笔记。 | 人工核对。 |
+
+检查只看已经保存的笔记，也不加锁，因此两个代理在同一时刻保存相同内容时，可能都会成功。
 
 ## 6. 管理与使用外部连接器
 

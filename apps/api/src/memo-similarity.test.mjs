@@ -3,6 +3,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { globSync, readFileSync } from "node:fs";
 import { createRandom, editWords, reformatNote, renderNote, syntheticWords } from "../../../tests/fixtures/synthetic-notes.mjs";
 import { callMcpTool } from "./index.ts";
+import { nearDuplicateFingerprint, nearDuplicateTokens } from "@edgeever/shared/near-duplicate";
 import { refreshMemoFingerprints } from "./memo-similarity-service.ts";
 
 const migrations = globSync("migrations/*.sql").sort();
@@ -119,8 +120,12 @@ describe("near-duplicate check on memo writes", () => {
     const { call, sqlite } = fixture();
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
     sqlite.exec("DROP TABLE memo_fingerprints");
-    expect(Object.keys(await create(call, original))).toEqual(["memo"]);
-    await expect(create(call, edited, { onSimilar: "stop" })).rejects.toMatchObject({ code: "similarity_check_unavailable", status: 503 });
+    expect(await create(call, original)).toMatchObject({ memo: { revision: 0 }, checkIncomplete: "unavailable" });
+    expect(await create(call, edited, { onSimilar: "stop" })).toEqual({ created: false, checkIncomplete: "unavailable" });
+    expect(count(sqlite)).toBe(1);
+    const items = [{ externalId: "one", title: "One", contentMarkdown: edited }];
+    expect(await call("import_memos", { source: "inbox", notebookId: "nb_a", items, onSimilar: "stop" }))
+      .toMatchObject({ created: 0, needsReview: 1, results: [{ status: "needs_review", checkIncomplete: "unavailable" }] });
     expect(count(sqlite)).toBe(1);
     warn.mockRestore();
   });
@@ -148,13 +153,17 @@ describe("near-duplicate lookup", () => {
     const first = await create(call, original);
     const second = await create(call, edited, { notebookId: "nb_other" });
     const lookup = (args) => call("find_similar_memos", { memoId: first.memo.id, ...args });
-    expect(await lookup({})).toMatchObject({ compared: true, indexComplete: true, similarMemos: [{ memoId: second.memo.id }] });
+    expect(await lookup({})).toMatchObject({ similarMemos: [{ memoId: second.memo.id }] });
     expect((await lookup({ notebookId: "nb_a" })).similarMemos).toEqual([]);
     expect((await lookup({ minSimilarity: 1 })).similarMemos).toEqual([]);
     expect((await lookup({ maxDistance: 0 })).similarMemos).toEqual([]);
     await expect(lookup({ minSimilarity: 0 })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(lookup({ contentMarkdown: "both" })).rejects.toMatchObject({ code: "invalid_params" });
-    expect(await call("find_similar_memos", { contentMarkdown: "好，收到" })).toEqual({ similarMemos: [], compared: false, indexComplete: true });
+    expect(await lookup({})).not.toHaveProperty("checkIncomplete");
+    // Too little text to compare is not the same as no duplicate, but it must not hold a short note back for good.
+    expect(await call("find_similar_memos", { contentMarkdown: "好，收到" })).toEqual({ similarMemos: [], checkIncomplete: "too_short" });
+    expect(Object.keys(await create(call, "好，收到"))).toEqual(["memo"]);
+    expect(await create(call, "好，收到", { onSimilar: "stop" })).toMatchObject({ memo: { revision: 0 }, checkIncomplete: "too_short" });
   });
 
   test("never names memos the caller cannot read", async () => {
@@ -166,7 +175,7 @@ describe("near-duplicate lookup", () => {
     expect((await restricted("find_similar_memos", { contentMarkdown: original })).similarMemos.map((item) => item.memoId)).not.toContain(hidden.memo.id);
 
     const writeOnly = caller({ scopes: ["write:memos"] });
-    expect(Object.keys(await create(writeOnly, edited))).toEqual(["memo"]);
+    expect(Object.keys(await create(writeOnly, edited)).sort()).toEqual(["checkIncomplete", "memo"]);
     await expect(create(writeOnly, edited, { onSimilar: "stop" })).rejects.toMatchObject({ code: "forbidden" });
     await expect(writeOnly("find_similar_memos", { contentMarkdown: original })).rejects.toMatchObject({ code: "forbidden" });
 
@@ -197,11 +206,15 @@ describe("near-duplicate lookup", () => {
       },
     });
     const early = await call("find_similar_memos", { contentMarkdown: edited });
-    expect(early).toEqual({ similarMemos: [], compared: true, indexComplete: false });
+    expect(early).toEqual({ similarMemos: [], checkIncomplete: "indexing" });
+    // An unfinished index cannot rule a copy out, so a caller that asked to stop is stopped.
+    const before = count(sqlite);
+    expect(await create(call, edited, { onSimilar: "stop" })).toEqual({ created: false, checkIncomplete: "indexing" });
+    expect(count(sqlite)).toBe(before);
     let steps = 0;
     while (!(await refreshMemoFingerprints(db)).complete) steps++;
     expect(steps).toBeLessThan(10);
-    expect(await call("find_similar_memos", { contentMarkdown: edited })).toMatchObject({ indexComplete: true, similarMemos: [{ memoId: "memo_old_59" }] });
+    expect(await call("find_similar_memos", { contentMarkdown: edited })).toMatchObject({ similarMemos: [{ memoId: "memo_old_59" }] });
 
     // A new algorithm version walks everything again without emptying the index first.
     sqlite.query("UPDATE memo_fingerprint_state SET version = 0").run();
@@ -223,6 +236,69 @@ describe("near-duplicate lookup", () => {
   });
 });
 
+describe("near-duplicate index and candidates under pressure", () => {
+  /** Runs `between` once, after the refresh has read the notes and before it writes. */
+  const interruptWrite = (db, between) => {
+    let pending = true;
+    return { ...db, batch: async (statements) => {
+      if (pending) { pending = false; await between(); }
+      return db.batch(statements);
+    } };
+  };
+
+  test("a refresh that read an older text never removes or replaces a newer fingerprint", async () => {
+    for (const [older, newer] of [["短", original], [unrelated(), original], [original, "短"]]) {
+      const { call, db, sqlite } = fixture();
+      const { memo } = await create(call, older, { onSimilar: "ignore" });
+      await refreshMemoFingerprints(interruptWrite(db, async () => {
+        await call("update_memo", { memoId: memo.id, contentMarkdown: newer });
+        expect((await refreshMemoFingerprints(db)).complete).toBe(true);
+      }));
+      expect((await refreshMemoFingerprints(db)).complete).toBe(true);
+      expect(indexed(sqlite)).toEqual(newer === original ? [memo.id] : []);
+      if (newer === original) expect((await call("find_similar_memos", { contentMarkdown: edited })).similarMemos).toHaveLength(1);
+    }
+  });
+
+  /** Many notes whose fingerprints all look closer than the one real copy. */
+  const crowd = async (context, notebookId, size, { trashed = false } = {}) => {
+    const { call, db, sqlite } = context;
+    for (let index = 0; index < size; index++) {
+      const { memo } = await create(call, unrelated(), { notebookId, onSimilar: "ignore" });
+      if (trashed) sqlite.query("UPDATE memos SET is_deleted = 1 WHERE id = ?").run(memo.id);
+    }
+    const copy = await create(call, edited, { onSimilar: "ignore" });
+    while (!(await refreshMemoFingerprints(db, { memoLimit: 100 })).complete);
+    const target = nearDuplicateFingerprint(nearDuplicateTokens(original));
+    sqlite.query("UPDATE memo_fingerprints SET simhash_high = ?, simhash_low = ?, pair_count = ? WHERE memo_id <> ?")
+      .run(target.high, target.low, target.pairs, copy.memo.id);
+    return copy.memo.id;
+  };
+
+  test("notes the caller cannot read, filtered out or trashed never crowd out a readable copy", async () => {
+    const hidden = fixture();
+    const copy = await crowd(hidden, "nb_other", 95);
+    const restricted = hidden.caller({ notebookAccess: [{ notebookId: "nb_a" }], notebookAccessLevel: "write" });
+    expect(await restricted("find_similar_memos", { contentMarkdown: original })).toMatchObject({ similarMemos: [{ memoId: copy }] });
+    expect(await create(restricted, original, { onSimilar: "stop" })).toMatchObject({ created: false, similarMemos: [{ memoId: copy }] });
+    expect(await hidden.call("find_similar_memos", { contentMarkdown: original, notebookId: "nb_a" })).toMatchObject({ similarMemos: [{ memoId: copy }] });
+
+    const trash = fixture();
+    const kept = await crowd(trash, "nb_a", 95, { trashed: true });
+    expect(await trash.call("find_similar_memos", { contentMarkdown: original })).toMatchObject({ similarMemos: [{ memoId: kept }] });
+  });
+
+  test("says so when there were more readable candidates than it compares", async () => {
+    const context = fixture();
+    await crowd(context, "nb_a", 95);
+    expect(await context.call("find_similar_memos", { contentMarkdown: original })).toEqual({ similarMemos: [], checkIncomplete: "more_candidates" });
+    const before = count(context.sqlite);
+    expect(await create(context.call, original, { onSimilar: "stop" })).toEqual({ created: false, checkIncomplete: "more_candidates" });
+    expect(count(context.sqlite)).toBe(before);
+    expect((await create(context.call, original)).checkIncomplete).toBe("more_candidates");
+  });
+});
+
 describe("near-duplicate check on imports", () => {
   const items = (...notes) => notes.map((contentMarkdown, index) => ({ externalId: `item-${index}`, title: `Item ${index}`, contentMarkdown }));
   const run = (call, notes, extra = {}) => call("import_memos", { source: "inbox", notebookId: "nb_a", items: items(...notes), ...extra });
@@ -233,6 +309,20 @@ describe("near-duplicate check on imports", () => {
     expect(result).toMatchObject({ created: 2 });
     expect(result).not.toHaveProperty("needsReview");
     expect(log.filter((sql) => sql.includes("fingerprint"))).toEqual([]);
+  });
+
+  test("stop holds an item back while older notes are still being indexed; report imports it and says so", async () => {
+    const { call, sqlite } = fixture();
+    for (let index = 0; index < 80; index++) await create(call, unrelated(), { onSimilar: "ignore" });
+    // As right after an upgrade: the older notes are not indexed yet.
+    const upgrade = () => sqlite.exec("DELETE FROM memo_fingerprints; DELETE FROM memo_fingerprint_state");
+    upgrade();
+    expect(await run(call, [original], { onSimilar: "stop" }))
+      .toMatchObject({ created: 0, needsReview: 1, results: [{ status: "needs_review", checkIncomplete: "indexing" }] });
+    expect(count(sqlite)).toBe(80);
+    upgrade();
+    expect(await run(call, [original], { onSimilar: "report" }))
+      .toMatchObject({ created: 1, needsReview: 0, results: [{ status: "created", checkIncomplete: "indexing" }] });
   });
 
   test("stop holds back copies, also within one batch, and they can be imported later", async () => {
