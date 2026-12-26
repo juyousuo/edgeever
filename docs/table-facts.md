@@ -30,7 +30,7 @@ Only the subject and at least one attribute are required. Each attribute gives o
 
 ### A log that says it in its text
 
-Some logs have no such fields. A new entry then names the one it replaces in a sentence, and a proposal says so at its start. `textMarks` tells EdgeEver which words to look for:
+Some logs have no such fields. A new entry then carries a note such as `(replaces rec_1a2b)`, and a proposal says so at its start. `textMarks` tells EdgeEver which words to look for:
 
 ```json
 "textMarks": {
@@ -41,7 +41,9 @@ Some logs have no such fields. A new entry then names the one it replaces in a s
 }
 ```
 
-- `replaces` counts only when a record ID (`rec_...`) stands right behind the word, as in `replaces rec_1a2b` or `replaces rec_1a2b and rec_3c4d`. A record ID that is only mentioned, or a sentence such as `does not replace rec_1a2b`, ends nothing.
+- `replaces` counts only as a note of its own, with one or several record IDs (`rec_...`) right behind the word: `replaces rec_1a2b` or `replaces rec_1a2b and rec_3c4d`. The note stands at the start of a line, there also behind tags such as `[Decided]`, at the start of a bracket, or as a new sentence.
+- In the middle of a sentence the word counts for nothing, because the sentence can say "not", "if" or "whether": `will no longer replace rec_1a2b`, `once approved, replaces rec_1a2b`. A note that ends in a question mark counts for nothing either. When nothing is counted, both entries stay in sight.
+- Other wordings can be added to the list as they are, such as `now replaces`.
 - `pending` and `replaced` count only at the start of the text. An entry marked as pending replaces nothing.
 - A newer entry on the same subject does not replace an older one by itself. If the table does not say it, both apply.
 - `replaces` cannot be combined with `entryFieldId`, nor `pending` and `replaced` with `statusFieldId`.

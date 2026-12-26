@@ -54,14 +54,19 @@ type PageRow = JudgedRow & {
 /** The body is null when the memo is no table any more. */
 type Built = { body: Omit<FactOverview, "title"> | null; layout: string; version: string; nextChange: string | null };
 
+const noOverview = (tableId: string | null | undefined) =>
+  new AppError("not_found", `${tableId ? "This table has no overview" : "No table has an overview yet"}. Set one with mapping.overview in set_table_fact_index.`, 404);
+
 /** Reads what applies now from the entries, after bringing them up to the table's present revision. */
 const buildOverview = async (db: DatabaseAdapter, caller: Caller, tableId: string): Promise<Built> => {
   const now = new Date().toISOString();
   const { answer } = await readCurrentFacts(db, caller, { memoId: tableId, at: () => now }, async (scope): Promise<{ tables: number; answer: Built }> => {
     const mapping = scope.mappings.get(tableId)!;
+    // Switched off since it was listed. The answer below checks that this mapping still holds.
+    if (!mapping.overview) throw noOverview(tableId);
     const layout = scope.layouts.get(tableId) ?? "";
     const names = layout ? builtAttributeNames(layout) : new Map<string, string>();
-    const only = mapping.overview?.only;
+    const { only } = mapping.overview;
     const rows = (await db.prepare(
       `WITH ${scope.sql},
        found(table_id, record_id) AS (
@@ -88,7 +93,7 @@ const buildOverview = async (db: DatabaseAdapter, caller: Caller, tableId: strin
            FROM topics WHERE in_force
          ) WHERE nth = 1 ORDER BY valid_from IS NULL, valid_from DESC, entry DESC, record_id LIMIT ?
        ) page ORDER BY page.valid_from IS NULL, page.valid_from DESC, page.entry DESC, page.record_id`,
-    ).bind(...scope.binds, ...(only ? [names.get(only.fieldId) ?? null, JSON.stringify(only.values)] : []), now, tableId, mapping.overview?.maxSubjects ?? 0)
+    ).bind(...scope.binds, ...(only ? [names.get(only.fieldId) ?? null, JSON.stringify(only.values)] : []), now, tableId, mapping.overview.maxSubjects)
       .all<PageRow>()).results;
     const [head] = rows;
     if (!head) return { tables: 0, answer: { body: null, layout, version: "", nextChange: null } };
@@ -129,8 +134,8 @@ const buildOverview = async (db: DatabaseAdapter, caller: Caller, tableId: strin
   return answer;
 };
 
-/** Keeps a page for the next reader, unless the table, its mapping or the caller's access changed since it was made. */
-const storeOverview = (db: DatabaseAdapter, { workspaceId, access }: Caller, tableId: string, { body, layout, version, nextChange }: Built) => db.prepare(
+/** Keeps a page for the next reader, unless the table, its mapping or the caller's access changed since it was made. Says whether it did. */
+const storeOverview = async (db: DatabaseAdapter, { workspaceId, access }: Caller, tableId: string, { body, layout, version, nextChange }: Built) => (await db.prepare(
   `INSERT INTO table_fact_overviews (table_id, layout, version, next_change_at, body_json)
    SELECT s.table_id, ?, ${VERSION_SQL}, ?, ? FROM table_fact_sources s
    CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
@@ -138,10 +143,24 @@ const storeOverview = (db: DatabaseAdapter, { workspaceId, access }: Caller, tab
    WHERE s.table_id = ? AND s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(access, "read")}
      AND ${body ? `s.built_layout = ? AND s.built_version = ? AND s.built_version = ${VERSION_SQL}` : "s.mapping_json ->> '$.overview' IS NOT NULL"}
    ON CONFLICT(table_id) DO UPDATE SET layout = excluded.layout, version = excluded.version,
-     next_change_at = excluded.next_change_at, body_json = excluded.body_json`,
-).bind(layout, nextChange, body && JSON.stringify(body), tableId, workspaceId, ...accessBinds(access, "read"), ...(body ? [layout, version] : [])).run();
+     next_change_at = excluded.next_change_at, body_json = excluded.body_json
+   RETURNING table_id`,
+).bind(layout, nextChange, body && JSON.stringify(body), tableId, workspaceId, ...accessBinds(access, "read"), ...(body ? [layout, version] : [])).all()).results.length > 0;
 
 type StoredRow = { table_id: string; title: string | null; mapping_json: string; layout: string | null; body_json: string | null };
+
+/** Tables that have an overview switched on and that the caller can read, with the page if it is up to date. */
+const listOverviews = async (db: DatabaseAdapter, { workspaceId, access }: Caller, tableId: string | null) =>
+  (await db.prepare(
+    `SELECT s.table_id, m.title, s.mapping_json, o.layout, o.body_json FROM table_fact_sources s
+     CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
+     JOIN memo_contents_for_read c ON c.memo_id = m.id
+     LEFT JOIN table_fact_overviews o ON o.table_id = s.table_id AND o.layout = s.built_layout AND o.version = s.built_version
+       AND o.version = ${VERSION_SQL} AND (o.next_change_at IS NULL OR o.next_change_at > ?)
+     WHERE s.workspace_id = ? AND s.mapping_json ->> '$.overview' IS NOT NULL AND m.is_deleted = 0 AND (? IS NULL OR s.table_id = ?)
+       ${accessSql(access, "read")}
+     ORDER BY s.table_id LIMIT ${TABLE_LIMIT}`,
+  ).bind(new Date().toISOString(), workspaceId, tableId, tableId, ...accessBinds(access, "read")).all<StoredRow>()).results;
 
 /**
  * What applies now, prepared in advance: one indexed statement for tables that have not
@@ -149,28 +168,20 @@ type StoredRow = { table_id: string; title: string | null; mapping_json: string;
  */
 export const getFactOverviews = async (db: DatabaseAdapter, workspaceId: string, options: { memoId?: string | null; notebookAccess?: NotebookAccess }) => {
   const caller: Caller = { workspaceId, access: options.notebookAccess };
-  const stored = (await db.prepare(
-    `SELECT s.table_id, m.title, s.mapping_json, o.layout, o.body_json FROM table_fact_sources s
-     CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
-     JOIN memo_contents_for_read c ON c.memo_id = m.id
-     LEFT JOIN table_fact_overviews o ON o.table_id = s.table_id AND o.layout = s.built_layout AND o.version = s.built_version
-       AND o.version = ${VERSION_SQL} AND (o.next_change_at IS NULL OR o.next_change_at > ?)
-     WHERE s.workspace_id = ? AND s.mapping_json ->> '$.overview' IS NOT NULL AND m.is_deleted = 0 AND (? IS NULL OR s.table_id = ?)
-       ${accessSql(caller.access, "read")}
-     ORDER BY s.table_id LIMIT ${TABLE_LIMIT}`,
-  ).bind(new Date().toISOString(), workspaceId, options.memoId ?? null, options.memoId ?? null, ...accessBinds(caller.access, "read")).all<StoredRow>()).results;
-  if (!stored.length) {
-    throw new AppError("not_found", `${options.memoId ? "This table has no overview" : "No table has an overview yet"}. Set one with mapping.overview in set_table_fact_index.`, 404);
-  }
   const overviews: FactOverview[] = [];
   const broken: { memoId: string; missingFieldIds?: string[]; reason?: string }[] = [];
-  for (const row of stored) {
+  for (const row of await listOverviews(db, caller, options.memoId ?? null)) {
     let { layout } = row;
     let body: Built["body"];
     if (layout && row.body_json && layoutFollowsRules(layout, row.mapping_json)) body = JSON.parse(row.body_json) as Built["body"];
     else {
-      const built = await buildOverview(db, caller, row.table_id);
-      await storeOverview(db, caller, row.table_id, built);
+      // Without memoId, a table that was switched off or went away meanwhile does not take the answer from the others.
+      const built = await buildOverview(db, caller, row.table_id).catch((error) => {
+        if (error instanceof AppError && error.code === "not_found") return null;
+        throw error;
+      });
+      // A page that cannot be kept is given out only if the table still has an overview that the caller may see.
+      if (!built || !(await storeOverview(db, caller, row.table_id, built) || (await listOverviews(db, caller, row.table_id)).length)) continue;
       ({ body, layout } = built);
     }
     if (!body) {
@@ -181,6 +192,7 @@ export const getFactOverviews = async (db: DatabaseAdapter, workspaceId: string,
     if (missingFieldIds.length) broken.push({ memoId: row.table_id, missingFieldIds });
     overviews.push({ ...body, title: row.title });
   }
+  if (!overviews.length && !broken.length) throw noOverview(options.memoId);
   return { asOf: "now", overviews, ...(broken.length ? { brokenMappings: broken } : {}) };
 };
 

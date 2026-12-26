@@ -31,7 +31,7 @@ export type TableFactMapping = {
   textMarks?: {
     /** Fields to read them from. */
     fieldIds: string[];
-    /** Words that stand right before the record IDs of the older entries that this one replaces. */
+    /** Words that open a note with the record IDs of the older entries that this one replaces. */
     replaces?: string[];
     /** Openings of a text that is not in force, such as "[Proposal]". */
     pending?: string[];
@@ -268,18 +268,28 @@ const replacedKeys = (text: string, own: string) => {
 };
 
 const RECORD_ID = "rec_[A-Za-z0-9_-]+";
-/** "does not replace rec_1" names no replacement. */
-const NEGATION_RE = /(?:[不未沒没無无非勿別别](?:要|會|会|能|可|可以|得|應|应|應該|应该|必|用|須|须|需|需要|再|是|有|打算)?|\bnot|\bnever|n't|\bcannot)$/i;
+/**
+ * Where a mark counts: as a note of its own at the start of a line, there also behind tags in square
+ * brackets, at the start of a bracket or as a new sentence. In the middle of a sentence it never
+ * counts, because what stands before it can say "not", "if" or "whether".
+ */
+const NOTE_START = "(?<=(?:^(?:\\s*(?:\\[[^\\]\\n]*\\]|【[^】\\n]*】))*|[。；;（(]|[.!]\\s)\\s*)";
+/** A question mark further on in the same sentence. One inside a web address is none. */
+const NO_QUESTION = "(?!(?:(?![.!]\\s)[^。；;｜|）)\\n])*(?:？|\\?(?![A-Za-z0-9_=&%])))";
+const LIST_GAP = "(?:\\s|[,、/／&+和與与及]|and)+";
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** Record IDs that stand right behind one of the words, one or several in a list. A Chinese comma ends the list, because a new clause starts there. */
+/**
+ * Record IDs that a note names behind one of the words, one or several in a list. A Chinese comma
+ * ends the list, because a new clause starts there, unless the word is repeated behind it. Whatever
+ * is written in another way names nothing: both entries then stay in sight.
+ */
 export const recordsNamedAfter = (text: string, markWords: string[]) => {
-  // A Latin word has to stand alone, or "replaces" would also be found in "misreplaces".
-  const alternatives = markWords
-    .map((word) => (/^[A-Za-z]/.test(word) ? "(?<![A-Za-z])" : "") + escapeRegExp(word) + (/[A-Za-z]$/.test(word) ? "(?![A-Za-z])" : ""));
-  const pattern = new RegExp(`(?:${alternatives.join("|")})[\\s:：]*(${RECORD_ID}(?:(?:\\s|[,、/／&+和與与及]|and)+${RECORD_ID})*)`, "gi");
-  return [...new Set([...text.matchAll(pattern)].flatMap((match) =>
-    (NEGATION_RE.test(text.slice(Math.max(0, match.index - 12), match.index).trimEnd()) ? [] : match[1].match(new RegExp(RECORD_ID, "gi")) ?? [])))];
+  // A Latin word has to end there: "replace" is not found in "replacements".
+  const words = markWords.map((word) => escapeRegExp(word) + (/[A-Za-z]$/.test(word) ? "(?![A-Za-z])" : ""));
+  const named = `(?:${words.join("|")})[\\s:：]*${RECORD_ID}`;
+  const pattern = new RegExp(`${NOTE_START}${named}(?:${LIST_GAP}${RECORD_ID}|(?:${LIST_GAP}|\\s*，\\s*)${named})*${NO_QUESTION}`, "gim");
+  return [...new Set((text.match(pattern) ?? []).flatMap((note) => note.match(new RegExp(RECORD_ID, "gi")) ?? []))];
 };
 
 const opensWith = (value: string, marks: string[] | undefined) => {

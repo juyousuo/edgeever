@@ -24,7 +24,7 @@ const MAPPING = {
 const row = (id, when, topic, kind, said) => ({ id: `rec_${id}`, cells: { when, topic, kind, said } });
 const LOG = [
   row("a1", "2026-01-05 09:00", "會議室", "決定", "櫃台登記"),
-  row("a2", "2026-02-10 14:30", "會議室", "決定", "改成線上登記，取代 rec_a1"),
+  row("a2", "2026-02-10 14:30", "會議室", "決定", "改成線上登記。取代 rec_a1"),
   row("a3", "2026-03-15 10:00", "會議室", "進度", "線上登記頁面做到一半"),
   row("a4", "2026-03-16 10:00", "會議室", "決定", "[提案] 改成抽籤（取代 rec_a2）"),
   row("b1", "2026-01-08 08:00", "停車", "決定", "地下二樓"),
@@ -64,17 +64,40 @@ const interruptAt = (context, position, action) => {
 const ids = (items) => items.map((item) => item.recordId.slice(4));
 
 describe("replacements written in a text", () => {
-  test("are read only where the word stands right before a record ID", () => {
-    const named = (text) => recordsNamedAfter(text, ["取代", "replaces"]);
-    expect(named("[已拍板] 取代 rec_1a-2b｜依會議")).toEqual(["rec_1a-2b"]);
-    expect(named("（取代：rec_1；來源：會議）")).toEqual(["rec_1"]);
-    expect(named("取代rec_1、rec_2 和 rec_3 的做法")).toEqual(["rec_1", "rec_2", "rec_3"]);
-    expect(named("（取代 rec_1, 取代 rec_2）")).toEqual(["rec_1", "rec_2"]);
-    expect(named("This replaces rec_1 and rec_2.")).toEqual(["rec_1", "rec_2"]);
-    // A new clause, another word, a word inside a word, a negation, or another thing that is replaced.
-    expect(named("取代 rec_1，rec_2 照舊")).toEqual(["rec_1"]);
-    for (const text of ["接續 rec_1", "見 rec_1", "misreplaces rec_1", "不取代 rec_1", "沒有取代 rec_1", "不要取代 rec_1", "尚未取代 rec_1", "never replaces rec_1", "取代舊做法，見 rec_1", "取代 10/21 的價格", "rec_1 被取代"]) {
-      expect({ text, found: named(text) }).toEqual({ text, found: [] });
+  const named = (text) => recordsNamedAfter(text, ["取代", "replaces"]);
+
+  test("are read as a note of its own, with one record ID or a list", () => {
+    for (const [text, ...found] of [
+      ["取代 rec_1a-2b｜依會議", "rec_1a-2b"], ["[已決定] 取代 rec_1 的待辦：改線上", "rec_1"], ["【已決定】[急] 取代：rec_1", "rec_1"],
+      ["改線上登記。（取代 rec_1；來源：會議）", "rec_1"], ["改線上登記。取代 rec_1 中「地點」一項", "rec_1"], ["改線上登記\n取代rec_1", "rec_1"],
+      ["取代rec_1、rec_2 和 rec_3 的做法", "rec_1", "rec_2", "rec_3"], ["（取代 rec_1, 取代 rec_2，取代 rec_3）", "rec_1", "rec_2", "rec_3"],
+      ["Approved. Replaces rec_1 and rec_2.", "rec_1", "rec_2"], ["Book online (replaces rec_1). Shall we tell them?", "rec_1"],
+      // A Chinese comma starts a new clause, and a question mark in an address asks nothing.
+      ["取代 rec_1，rec_2 照舊", "rec_1"], ["取代 rec_1，見 https://example.com/?page=2", "rec_1"],
+    ]) expect({ text, found: named(text) }).toEqual({ text, found });
+  });
+
+  test("are not read out of a sentence, which can say no, if or whether", () => {
+    for (const text of [
+      "不取代 rec_1", "不會再取代 rec_1", "不要取代 rec_1", "尚未取代 rec_1", "沒有取代 rec_1", "暫不考慮取代 rec_1", "（不再取代 rec_1）", "[已決定] 不會取代 rec_1",
+      "討論是否取代 rec_1", "（是否取代 rec_1 待議）", "可能取代 rec_1", "擬取代 rec_1", "未決：取代 rec_1", "如果通過，取代 rec_1", "是否依 [第 3 條] 取代 rec_1",
+      "取代 rec_1？", "取代 rec_1 嗎？", "取代 rec_1、rec_2？", "取代 rec_12，好不好？", "（取代 rec_1 還是保留？）", "Replaces rec_12?", "replaces rec_1, or not?",
+      "never replaces rec_1", "This may replace rec_1", "whether it replaces rec_1", "Once approved, replaces rec_1", "misreplaces rec_1", "Replacesrec rec_1",
+      "接續 rec_1", "見 rec_1", "取代舊做法，見 rec_1", "取代 10/21 的價格", "rec_1 被取代", "規則寫「取代 rec_1」時",
+    ]) expect({ text, found: named(text) }).toEqual({ text, found: [] });
+  });
+
+  test("leave a decision in force that is only denied or discussed to be replaced", async () => {
+    const { overview, call, memoId, summary } = await ready([
+      row("p1", "2026-01-05 09:00", "會議室", "決定", "櫃台登記"), row("p2", "2026-02-05 09:00", "停車", "決定", "地下二樓"),
+      row("p3", "2026-03-05 09:00", "會議室討論", "進度", "討論是否取代 rec_p1"), row("p4", "2026-03-06 09:00", "停車討論", "決定", "維持原案，不會再取代 rec_p2"),
+    ]);
+    expect(summary).toMatchObject({ entries: 4, replacedEntries: 0 });
+    expect(await overview()).toMatchObject({ inForce: 4, leftOut: { replaced: 0, pending: 0, startingLater: 0 } });
+    for (const [subject, id] of [["會議室", "rec_p1"], ["停車", "rec_p2"]]) {
+      const [fact] = (await call("query_table_facts", { memoId, subject })).facts;
+      expect(fact.recordId).toBe(id);
+      expect(fact).not.toHaveProperty("replacedBy");
     }
   });
 
@@ -136,7 +159,7 @@ describe("the overview", () => {
     const { overview } = await ready([
       row("x1", "2026-02-01 09:00", "A", "決定", `${"很長的一句話。".repeat(40)}`),
       row("y1", "2026-02-05 09:00", "B", "決定", "新的"),
-      row("y2", "2026-01-01 09:00", "B", "決定", "日期比較早，取代 rec_y1"),
+      row("y2", "2026-01-01 09:00", "B", "決定", "日期比較早（取代 rec_y1）"),
     ]);
     const page = await overview();
     expect([...page.items.find((item) => item.recordId === "rec_x1").value].length).toBe(120);
@@ -273,12 +296,12 @@ describe("keeping the overview current", () => {
 
   test("changes by itself when an entry starts to apply", async () => {
     setSystemTime(new Date("2026-06-01T00:00:00Z"));
-    const context = await ready([row("a1", "2026-01-01 09:00", "Hours", "決定", "9 to 5"), row("a2", "2026-06-02 09:00", "Hours", "決定", "10 to 6, replaces rec_a1")]);
+    const context = await ready([row("a1", "2026-01-01 09:00", "Hours", "決定", "9 to 5"), row("a2", "2026-06-02 09:00", "Hours", "決定", "10 to 6 (replaces rec_a1)")]);
     expect(await context.overview()).toMatchObject({ items: [{ value: "9 to 5" }], leftOut: { replaced: 0, startingLater: 1 } });
     expect(stored(context).next_change_at).toBe("2026-06-02T01:00:00.000Z");
     expect(await refreshFactOverviews(context.db)).toEqual({ refreshed: 0 });
     setSystemTime(new Date("2026-06-02T01:00:00Z"));
-    expect((await context.overview()).items).toMatchObject([{ value: "10 to 6, replaces rec_a1" }]);
+    expect((await context.overview()).items).toMatchObject([{ value: "10 to 6 (replaces rec_a1)" }]);
     setSystemTime(new Date("2026-06-03T00:00:00Z"));
     expect(await refreshFactOverviews(context.db)).toEqual({ refreshed: 0 });
   });
@@ -328,6 +351,31 @@ describe("keeping the overview current", () => {
       expect(before.answered).toBeGreaterThan(0);
     });
   }
+
+  test("switched off or removed before any statement of a first reading, it gives out no page and no counts", async () => {
+    const original = await ready();
+    for (const mapping of [{ ...MAPPING, overview: undefined }, null]) {
+      let answered = 0;
+      for (let position = 0; ; position++) {
+        const context = { ...await sqliteApi({ copyOf: original }), memoId: original.memoId };
+        const reached = interruptAt(context, position, () => context.call("set_table_fact_index", { memoId: original.memoId, mapping }));
+        const outcome = await context.call("query_table_facts", { overview: true }).then((page) => page, (error) => error.code);
+        if (reached.answered === undefined) break;
+        if (reached.answered) answered++;
+        expect({ position, outcome, kept: stored(context) }).toEqual({ position, outcome: "not_found", kept: null });
+      }
+      // Also when the counts had been read and only the page was still to be stored.
+      expect(answered).toBeGreaterThan(0);
+    }
+  });
+
+  test("a table whose overview is switched off meanwhile does not take the others with it", async () => {
+    const context = await ready();
+    const other = await addLog(context, [row("o1", "2026-01-01 09:00", "Other", "決定", "stays")], { title: "Other" });
+    await context.call("set_table_fact_index", { memoId: other, mapping: MAPPING });
+    context.interruptBefore(/AS in_force_total/, () => context.call("set_table_fact_index", { memoId: context.memoId, mapping: { ...MAPPING, overview: undefined } }));
+    expect((await context.call("query_table_facts", { overview: true })).overviews.map((page) => page.memoId)).toEqual([other]);
+  });
 
   test("goes with a new mapping, a deleted field and a removed index", async () => {
     const context = await ready();
