@@ -89,6 +89,8 @@ Keyword searches with `search_memos` also return a `snippet` of up to 200 charac
 
 To ask a structured table what applies now, or what applied on a given day, without paging through it, set up [table facts](table-facts.md). It can also keep a page of everything that applies now ready to read.
 
+To keep laws, contracts and official letters as they are, and to quote them with page and paragraph, mark them as [original texts](original-texts.md). Agents can then read and add to them, but not change them.
+
 ## 3. Attach local files
 
 `upload_memo_image` and `upload_memo_attachment` take the file as base64 inside the tool call, which is impractical for anything but very small files. When the agent can run shell commands, upload the file first, then create or update the memo with it:
