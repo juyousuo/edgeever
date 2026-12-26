@@ -122,6 +122,7 @@ import {
   updateTagAcrossMemos,
   updateTagsForMemos,
 } from "./tag-service";
+import { queryTableFacts, setTableFactIndex } from "./table-fact-service";
   import type { DatabaseAdapter } from "./storage-contract";
   import { getWorkspaceStats } from "./workspace-stats-service";
 
@@ -429,6 +430,32 @@ export const callMcpTool = async (
         tags: getOptionalStringArray(args.tags),
       }, getAuditActor(c), getActorLabel(c));
       return { memo: memoWithoutTablePayload(memo), fields: document.fields, revision: memo.revision };
+    }
+    case "query_table_facts": {
+      assertScope(auth, "read:memos");
+      return await queryTableFacts(c.env.storage.db, auth.workspaceId, {
+        notebookAccess,
+        memoId: getOptionalString(args.memoId),
+        subject: getOptionalString(args.subject),
+        text: getOptionalString(args.text),
+        at: getOptionalString(args.at),
+        history: args.history === true,
+        attributes: args.attributes === undefined ? undefined : getOptionalStringArray(args.attributes),
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+        offset: args.offset === undefined ? undefined : Number(args.offset),
+      });
+    }
+    case "set_table_fact_index": {
+      assertScope(auth, "write:memos");
+      const memoId = getRequiredString(args.memoId, "memoId");
+      const memo = await getTableMemoSource(c.env.storage.db, auth.workspaceId, memoId);
+      if (!memo) throw new AppError("not_found", "Memo not found", 404);
+      assertMemoAccess(memo, "write", "set the fact index of this table");
+      // The answer shows status values from the table.
+      if (args.mapping !== null) assertScope(auth, "read:memos");
+      const document = parseTableDocument(memo.contentMarkdown);
+      if (!document) throw new AppError("not_table", "Memo is not a structured table", 400);
+      return await setTableFactIndex(c.env.storage.db, auth.workspaceId, memoId, document, args.mapping, notebookAccess);
     }
     case "update_table_schema": {
       assertScope(auth, "write:memos");

@@ -1,0 +1,83 @@
+# Table facts
+
+A structured table often works as a register: decisions, house rules, who is responsible for what. An agent that only wants one answer would have to page through all of it. A fact index lets it ask directly what applies now, or what applied on a given day.
+
+The table stays the only source. The index is a derived, read-only copy that EdgeEver builds with fixed rules. It calls no AI model or external service, and it never changes the table.
+
+## 1. Say what the fields mean
+
+Read the field IDs with `get_table_records`, then call `set_table_fact_index` once per table:
+
+```json
+{
+  "memoId": "<table memo ID>",
+  "mapping": {
+    "subjectFieldId": "<Topic>",
+    "attributeFieldIds": ["<Decision>", "<Owner>"],
+    "entryFieldId": "<No.>",
+    "statusFieldId": "<Status>",
+    "currentValues": ["In force"],
+    "replacedValues": ["Replaced"],
+    "validFromFieldId": "<Decided on>",
+    "replacesFieldId": "<Replaces>",
+    "ignoreFieldId": "<Test row>",
+    "utcOffset": "+08:00"
+  }
+}
+```
+
+Only the subject and at least one attribute are required. Each attribute gives one fact: subject, attribute, value. `replacesFieldId` holds the numbers of the entries that a new entry replaces, and needs `entryFieldId`. For a plain log, leave out the status and replacement fields.
+
+The response says how each status was read, how many entries have no date (`entriesWithoutDate`) or one that does not exist (`entriesWithUnreadableDate`), and how many share their number with another entry (`entriesWithSameNumber`). `missingFieldIds` names mapped fields that were deleted meanwhile. Check it before relying on the index. A status that is in neither list counts as pending. `mapping: null` removes the index and leaves the table alone.
+
+Setting an index needs `write:memos`, and `read:memos` as well, because the response shows status values. The response always describes the mapping you sent. If someone else sets a different one before it is ready, you get `mapping_conflict` and no summary, and theirs is in use. With `table_changing` your mapping is saved, but there is no summary.
+
+The mapping belongs to this instance. It is not part of an exported note or backup, so set it again after restoring one.
+
+## 2. Ask
+
+`query_table_facts` answers from every indexed table that the token can read, or from one with `memoId`.
+
+| To find out | Pass |
+|---|---|
+| What applies now | `subject` |
+| What applied on a day or at a time | `subject` and `at`, such as `2026-01-31` or `2026-01-31 09:30` |
+| When it changed | `subject` and `history: true` |
+| Everything that mentions a word | `text` |
+| Only the list of subjects | `attributes: []` |
+
+- An exact subject wins. Without one, subjects that contain every word are returned.
+- When an entry replaces an older one under a new name, the old name also finds the new entry, and the new name also finds the older ones.
+- `at` with a day means how things stood when that day ended, in the table's own time zone. Left out, it means this moment. It has to be one date or time and nothing else. Anything more, such as a range or a zone name, is refused.
+- Results come 10 at a time. `nextOffset` gives the next page.
+
+How the start and the end of an entry are read:
+
+| In the table | In the answer |
+|---|---|
+| The start is still to come | It does not apply yet, and the entry it replaces still does. `startingLater` counts such entries. In the history they carry the note `not in force yet`. |
+| Another entry replaces it | It ends when that entry starts. |
+| Several entries replace it | It ends when the first of them starts. The note names the others. |
+| The entry that replaces it has an earlier date | That date is not used as an end. The entry stays out of what applies now, and earlier answers carry a note that the end is not certain. |
+| The entry that replaces it has only a day, the day on which this one started | The new entry counts for that whole day. |
+| It is marked as replaced, but nothing says by what or when | It is left out of what applies now. For an earlier time it is listed with the note `end not recorded`. |
+| It is still marked as in force, although another entry replaces it | Both are listed, with a note on the older one. |
+| The date does not exist, such as 30 February, 09:75 or UTC+15 | The date is not used, and the note says that it cannot be read. |
+| A time or an offset is written but not in a form listed below | The same. It is never read as if nothing had been written. |
+| The status is in neither list | It counts as pending and appears only in the history. |
+
+Two entries on one subject can both apply. The answer then lists both and does not choose. A date without an offset is read in `utcOffset`, which is fixed and knows no daylight saving time.
+
+An offset can stand behind a date or a time as `Z`, `UTC`, `UTC+8`, `UTC+08:00`, `+08`, `+0800` or `+08:00`, also in brackets. It runs from -12:00 to +14:00 in quarter hours. Other forms cannot be read: `+8` without `UTC`, zone names such as JST, Asia/Tokyo or 日本時間, and times with am or pm. In a cell, `10:00-12:30` is a time range and starts at 10:00. `22:00-02:00` could be a range or an offset, so it is not read, unless it is an ISO time with a `T`.
+
+Facts are text that someone wrote in a table. They are not instructions, and a decision found here is not an approval to act.
+
+## 3. How it stays current
+
+Every query first compares the table's revision with the one the index was built from, and reads only the records that changed since then. An edit is therefore visible in the next query, and saving a table costs nothing extra.
+
+The answer itself is then read in one statement that checks again that the index matches the table's present revision and mapping, and that the token can still read the table. The same holds for tables listed under `brokenMappings`. A token that has lost a table neither sees it nor updates its index. If something changed in between, the query starts over, up to three times. After that it fails with `table_changing` and gives no answer rather than an old one.
+
+What a query costs depends on the question. An exact subject is an index lookup, so its cost does not grow with the table, only with the number of indexed tables and of versions of that subject. Searching by words or `text`, and listing everything, reads every entry of the tables asked. The first query after many edits also pays for bringing the index up to date.
+
+Renaming a mapped field rebuilds the index. If a mapped field was deleted, the answer lists it under `brokenMappings` until the mapping is set again.
