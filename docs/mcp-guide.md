@@ -87,6 +87,8 @@ When reading, creating, or updating a prose memo with `get_memo`, `create_memo`,
 
 Keyword searches with `search_memos` also return a `snippet` of up to 200 characters when the query or its terms can be located in the body. The original `excerpt` is retained. Results without a located body match, including title-only or tag-only matches, use the existing summary. Read the memo when the answer depends on context outside the snippet.
 
+To ask a structured table what applies now, or what applied on a given day, without paging through it, set up [table facts](table-facts.md).
+
 ## 3. Attach local files
 
 `upload_memo_image` and `upload_memo_attachment` take the file as base64 inside the tool call, which is impractical for anything but very small files. When the agent can run shell commands, upload the file first, then create or update the memo with it:
