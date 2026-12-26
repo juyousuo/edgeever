@@ -105,11 +105,12 @@ describe("the entry before", () => {
     const SIZE = 40;
     let shown = 0;
     let led = 0;
+    let kept = 0;
     for (let round = 0; round < 12; round++) {
       const records = Array.from({ length: SIZE }, (_, index) => {
         const minutes = pick(20) === 0 ? 525_600_000 + pick(5000) : index * 90 + pick(300);
         const links = [...new Set(Array.from({ length: pick(3) === 0 ? 1 + pick(3) : 0 }, () => `rec_${round}x${pick(SIZE)}`))];
-        const open = pick(12) === 0 ? "[提案] " : pick(15) === 0 ? "[已作廢] " : "";
+        const open = pick(6) === 0 ? "[提案] " : pick(15) === 0 ? "[已作廢] " : "";
         return line(`${round}x${index}`, pick(30) === 0 ? "" : clock(minutes), `Topic ${pick(12)}`, `${open}v${index}w${links.length ? `。（取代 ${links.join("、")}）` : ""}`);
       });
       const memoId = await addTable(context, LOG, records);
@@ -126,11 +127,12 @@ describe("the entry before", () => {
         const ends = newer.map(time).filter((end) => end !== null && end >= (time(record) ?? -Infinity));
         return !record.cells.said.startsWith("[已作廢]") && !newer.length ? true : ends.length ? Math.min(...ends) > at : at < now;
       };
-      /** Where the links lead from one entry: on to newer ones, or back to older ones if it has not started. */
-      const reach = (record, at) => {
+      /** Where decisions lead from one entry: on to newer ones, or back to older ones if it has not started. Proposals lead nowhere. */
+      const settled = (record) => (pending(record) ? [] : named(record));
+      const reach = (record, at, links = settled) => {
         const forward = pending(record) || (time(record) ?? 0) <= at;
         const seen = new Set([record.id]);
-        for (const id of seen) for (const other of records) if (forward ? named(other).includes(id) : named(byId.get(id)).includes(other.id)) seen.add(other.id);
+        for (const id of seen) for (const other of records) if (forward ? links(other).includes(id) : links(byId.get(id)).includes(other.id)) seen.add(other.id);
         return [...seen].map((id) => byId.get(id));
       };
       for (const minutes of [undefined, pick(SIZE * 90), pick(SIZE * 90)]) {
@@ -147,6 +149,7 @@ describe("the entry before", () => {
           const answer = await context.call("query_table_facts", { memoId, text: /v\d+w/.exec(record.cells.said)[0], limit: 100, ...when });
           const expected = applies(record, at, now) ? [record] : reach(record, at).filter((other) => applies(other, at, now));
           expect({ round, ...when, asked: record.id, found: ids(answer.facts).sort() }).toEqual({ round, ...when, asked: record.id, found: expected.map((other) => other.id).sort() });
+          if (!applies(record, at, now)) kept += reach(record, at, named).filter((other) => applies(other, at, now)).length - expected.length;
           for (const fact of answer.facts) if (fact.recordId !== record.id) { led++; expect(fact.foundThrough).toMatch(/^(older|newer) entry$/); }
         }
       }
@@ -154,7 +157,71 @@ describe("the entry before", () => {
     }
     expect(shown).toBeGreaterThan(200);
     expect(led).toBeGreaterThan(20);
+    // Some of these words would have led to other decisions through a proposal.
+    expect(kept).toBeGreaterThan(0);
   });
+});
+
+describe("words that lead on to another entry", () => {
+  // [提案] marks a proposal that nobody has approved, and [已作廢] an entry that no longer applies.
+  const cases = {
+    // The proposal would have replaced the withdrawn rule. A decision on another matter replaced the proposal.
+    "not from a withdrawn entry through a proposal to another decision": {
+      records: [
+        line("old", "2026-01-01 09:00", "停車", "[已作廢] 甲字 停地下二樓"),
+        line("idea", "2026-02-01 09:00", "停車", "[提案] 乙字 改停地下一樓。（取代 rec_old）"),
+        line("other", "2026-03-01 09:00", "門禁", "丙字 改用感應卡。（取代 rec_idea）"),
+      ],
+      found: { 甲字: [], 乙字: ["rec_other"], 丙字: ["rec_other"] },
+      counted: { 甲字: { replacedEntries: 1 }, 乙字: { pendingEntries: 1 } },
+      history: { 甲字: ["rec_old"], 乙字: ["rec_idea"] },
+    },
+    "not from a proposal to what other proposals named with it": {
+      records: [
+        line("old", "2026-01-01 09:00", "停車", "[已作廢] 甲字 停地下二樓"),
+        line("one", "2026-02-01 09:00", "停車", "[提案] 乙字。（取代 rec_old）"),
+        line("two", "2026-02-02 09:00", "停車", "[提案] 丁字。（取代 rec_one）"),
+        line("other", "2026-03-01 09:00", "門禁", "丙字。（取代 rec_two）"),
+      ],
+      found: { 甲字: [], 乙字: [], 丁字: ["rec_other"] },
+      counted: { 甲字: { replacedEntries: 1 }, 乙字: { pendingEntries: 1 }, 丁字: { pendingEntries: 1 } },
+      history: { 甲字: ["rec_old"], 乙字: ["rec_one"], 丁字: ["rec_two"] },
+    },
+    "not from an entry that starts later through a proposal to an older one": {
+      records: [
+        line("now", "2026-01-01 09:00", "門禁", "甲字 用鑰匙"),
+        line("idea", "2026-02-01 09:00", "門禁", "[提案] 乙字 用密碼。（取代 rec_now）"),
+        line("later", "2999-01-01 09:00", "停車", "丙字 抽籤。（取代 rec_idea）"),
+      ],
+      found: { 甲字: ["rec_now"], 乙字: [], 丙字: [] },
+      counted: { 乙字: { pendingEntries: 1 }, 丙字: { startingLater: 1 } },
+      history: { 乙字: ["rec_idea"], 丙字: ["rec_later"] },
+    },
+    "along decisions, also when a proposal names the same entry": {
+      records: [
+        line("old", "2026-01-01 09:00", "停車", "甲字 停地下二樓"),
+        line("idea", "2026-01-15 09:00", "停車", "[提案] 乙字。（取代 rec_old）"),
+        line("mid", "2026-02-01 09:00", "停車", "丙字 停地下一樓。（取代 rec_old）"),
+        line("new", "2026-03-01 09:00", "停車", "丁字 停一樓。（取代 rec_mid）"),
+        line("other", "2026-04-01 09:00", "門禁", "戊字 改用感應卡。（取代 rec_idea）"),
+      ],
+      found: { 甲字: ["rec_new"], 丙字: ["rec_new"], 乙字: ["rec_other"] },
+      counted: { 甲字: { replacedEntries: 1 } },
+      history: { 甲字: ["rec_old"] },
+    },
+  };
+  for (const [name, { records, found, counted, history }] of Object.entries(cases)) {
+    test(name, async () => {
+      const { ask } = await ready(LOG, records);
+      for (const [text, expected] of Object.entries(found)) {
+        const answer = await ask({ text });
+        expect({ text, found: ids(answer.facts) }).toEqual({ text, found: expected });
+        expect(answer).toMatchObject(counted[text] ?? {});
+      }
+      // The words themselves are always in the history, a proposal's too.
+      for (const [text, expected] of Object.entries(history)) expect(ids((await ask({ text, history: true })).facts)).toEqual(expected);
+    });
+  }
 });
 
 describe("details of the entry before", () => {

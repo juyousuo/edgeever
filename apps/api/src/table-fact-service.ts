@@ -454,16 +454,19 @@ export const queryTableFacts = async (
 
   const caller = { workspaceId, access: options.notebookAccess };
   // From entries that match, along the links to newer entries (1) and to older ones (-1).
-  const follow = (name: string) => `UNION
+  const follow = (name: string, links = "") => `UNION
          SELECT f.table_id, r.record_id, 1 FROM ${name} f
          CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
-         CROSS JOIN table_fact_replacements r ON r.table_id = e.table_id AND r.replaces_key = e.entry_key
+         CROSS JOIN table_fact_replacements r ON r.table_id = e.table_id AND r.replaces_key = e.entry_key ${links}
          WHERE f.direction >= 0 AND e.entry_key <> ''
          UNION
          SELECT f.table_id, old.record_id, -1 FROM ${name} f
-         CROSS JOIN table_fact_replacements r ON r.table_id = f.table_id AND r.record_id = f.record_id
+         CROSS JOIN table_fact_replacements r ON r.table_id = f.table_id AND r.record_id = f.record_id ${links}
          CROSS JOIN table_fact_entries old ON old.table_id = r.table_id AND old.entry_key = r.replaces_key
          WHERE f.direction <= 0`;
+  // A pending entry has not replaced anything, so what it names does not lead from one decision to another.
+  const settledLinks = `CROSS JOIN table_fact_entries by_entry
+           ON by_entry.table_id = r.table_id AND by_entry.record_id = r.record_id AND by_entry.state IS NOT 'other'`;
   const way = (name: string) =>
     `(SELECT w.direction FROM ${name} w WHERE w.table_id = page.table_id AND w.record_id = page.record_id ORDER BY abs(w.direction) LIMIT 1)`;
   // Words can also stand only in an entry that no longer applies, or does not yet. The answer is then the entry in force.
@@ -486,7 +489,7 @@ export const queryTableFacts = async (
        ),
        ${leads ? `led(table_id, record_id, direction) AS (
          SELECT table_id, record_id, CASE WHEN started OR state IS 'other' THEN 1 ELSE -1 END FROM result WHERE hit AND NOT in_force
-         ${follow("led")}
+         ${follow("led", settledLinks)}
        ),` : ""}
        listed AS MATERIALIZED (
          SELECT * FROM result WHERE ${options.history ? "hit" : `in_force AND (hit${leads ? " OR (table_id, record_id) IN (SELECT table_id, record_id FROM led)" : ""})`}

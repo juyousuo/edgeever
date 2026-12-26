@@ -70,7 +70,7 @@ The mapping belongs to this instance. It is not part of an exported note or back
 | Only the list of subjects | `attributes: []` |
 
 - An exact subject wins. Without one, subjects that contain every word are returned.
-- When an entry replaces an older one under a new name, the old name also finds the new entry, and the new name also finds the older ones. In the same way, words that stand only in a replaced entry lead to the entry that applies now. Such a result carries `foundThrough`, because it does not hold the words itself.
+- When an entry replaces an older one under a new name, the old name also finds the new entry, and the new name also finds the older ones. In the same way, words that stand only in a replaced entry lead to the entry that applies now, but never through a pending entry, which has replaced nothing. Such a result carries `foundThrough`, because it does not hold the words itself.
 - `at` with a day means how things stood when that day ended, in the table's own time zone. Left out, it means this moment. It has to be one date or time and nothing else. Anything more, such as a range or a zone name, is refused.
 - Results come 10 at a time. `nextOffset` gives the next page.
 
