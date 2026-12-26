@@ -407,7 +407,7 @@ const MCP_TOOL_DEFINITIONS = [
               description: "For a log without fields for these things that writes them into its text.",
               properties: {
                 fieldIds: { type: "array", minItems: 1, items: { type: "string" }, description: "Text fields to read the marks from." },
-                replaces: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Words that open a note with the record IDs of the entries it replaces, such as \"replaces\" in \"(replaces rec_...)\". Counted only at the start of a line, bracket or sentence, never in the middle of one. Not with entryFieldId." },
+                replaces: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Words of a note that names the record IDs of the entries it replaces, such as \"replaces\" in \"Replaces rec_...; reason\". Counted only as a complete note, never with other words in the same sentence. Not with entryFieldId." },
                 pending: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Openings of a text that is not in force, such as \"[Proposal]\". Not with statusFieldId." },
                 replaced: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Openings of a text that no longer applies, such as \"[Replaced]\". Not with statusFieldId." },
               },

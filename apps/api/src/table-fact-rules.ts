@@ -31,7 +31,7 @@ export type TableFactMapping = {
   textMarks?: {
     /** Fields to read them from. */
     fieldIds: string[];
-    /** Words that open a note with the record IDs of the older entries that this one replaces. */
+    /** Words of a note that names the record IDs of the older entries that this one replaces, such as "(replaces rec_1)". */
     replaces?: string[];
     /** Openings of a text that is not in force, such as "[Proposal]". */
     pending?: string[];
@@ -269,26 +269,23 @@ const replacedKeys = (text: string, own: string) => {
 
 const RECORD_ID = "rec_[A-Za-z0-9_-]+";
 /**
- * Where a mark counts: as a note of its own at the start of a line, there also behind tags in square
- * brackets, at the start of a bracket or as a new sentence. In the middle of a sentence it never
- * counts, because what stands before it can say "not", "if" or "whether".
+ * A mark counts only as a complete note, which shares its sentence with no other words: before or
+ * behind it they can say "not", "if", "whether", "rejected" or "only in part". It can stand in a
+ * bracket of its own, and at the start of a line behind tags in square brackets.
  */
-const NOTE_START = "(?<=(?:^(?:\\s*(?:\\[[^\\]\\n]*\\]|【[^】\\n]*】))*|[。；;（(]|[.!]\\s)\\s*)";
-/** A question mark further on in the same sentence. One inside a web address is none. */
-const NO_QUESTION = "(?!(?:(?![.!]\\s)[^。；;｜|）)\\n])*(?:？|\\?(?![A-Za-z0-9_=&%])))";
+const SENTENCE_START = "(?:^(?:\\s*(?:\\[[^\\]\\n]*\\]|【[^】\\n]*】))*|[。；;]|[.!]\\s)";
+const SENTENCE_END = "(?:$|[。；;｜|]|\\.(?:\\s|$))";
+const NOTE_START = `(?<=${SENTENCE_START}\\s*(?:[（(]\\s*)?|[）)]\\s*[（(]\\s*)`;
+const NOTE_END = `(?=\\s*(?:${SENTENCE_END}|[）)]\\s*(?:${SENTENCE_END}|[（(])))`;
 const LIST_GAP = "(?:\\s|[,、/／&+和與与及]|and)+";
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/**
- * Record IDs that a note names behind one of the words, one or several in a list. A Chinese comma
- * ends the list, because a new clause starts there, unless the word is repeated behind it. Whatever
- * is written in another way names nothing: both entries then stay in sight.
- */
+/** Record IDs that such notes name behind one of the words, one or several in a list. Whatever is written in another way names nothing: both entries then stay in sight. */
 export const recordsNamedAfter = (text: string, markWords: string[]) => {
   // A Latin word has to end there: "replace" is not found in "replacements".
   const words = markWords.map((word) => escapeRegExp(word) + (/[A-Za-z]$/.test(word) ? "(?![A-Za-z])" : ""));
   const named = `(?:${words.join("|")})[\\s:：]*${RECORD_ID}`;
-  const pattern = new RegExp(`${NOTE_START}${named}(?:${LIST_GAP}${RECORD_ID}|(?:${LIST_GAP}|\\s*，\\s*)${named})*${NO_QUESTION}`, "gim");
+  const pattern = new RegExp(`${NOTE_START}${named}(?:${LIST_GAP}${RECORD_ID}|(?:${LIST_GAP}|\\s*，\\s*)${named})*${NOTE_END}`, "gim");
   return [...new Set((text.match(pattern) ?? []).flatMap((note) => note.match(new RegExp(RECORD_ID, "gi")) ?? []))];
 };
 
