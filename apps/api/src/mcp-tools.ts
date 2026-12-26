@@ -145,6 +145,17 @@ const infographicDataSchema = {
   },
 };
 
+const onSimilarSchema = {
+  type: "string",
+  enum: ["report", "stop", "ignore"],
+  description: "Near-duplicate check. report (default): create the memo and list similarMemos if any. stop: if a near-duplicate exists, create nothing and return created=false with similarMemos so the user can choose to update, reuse or still create. ignore: no check.",
+};
+const similarityLimitSchema = {
+  minSimilarity: { type: "number", minimum: 0.5, maximum: 1, description: "Lowest share of text in common to report. Default 0.8." },
+  maxDistance: { type: "integer", minimum: 0, maximum: 32, description: "Highest SimHash distance to consider. Default 18; lower it to report only closer copies." },
+  limit: { type: "integer", minimum: 1, maximum: 20 },
+};
+
 const MCP_TOOL_DEFINITIONS = [
   {
     name: "get_current_user",
@@ -230,6 +241,35 @@ const MCP_TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Pending uploads from create_resource_upload_url to bind to this memo, in the same operation. Requires write:resources.",
         },
+        onSimilar: onSimilarSchema,
+      },
+    },
+  },
+  {
+    name: "find_similar_memos",
+    description: "Check whether a near-identical prose memo already exists before writing one. Detects reworded, reflowed or reformatted copies; exact wording is not required. Pass the planned contentMarkdown, or memoId to look for copies of an existing memo. similarity is the share of text in common (1 = same text). indexComplete=false means older memos are still being indexed and a match can be missing. Never merges, changes or deletes anything: show the matches to the user and let them choose to update, reuse or still create.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        contentMarkdown: { type: "string", minLength: 1 },
+        memoId: { type: "string", minLength: 1 },
+        notebookId: { type: "string", description: "Only compare with memos directly in this notebook." },
+        ...similarityLimitSchema,
+      },
+    },
+  },
+  {
+    name: "find_similar_table_records",
+    description: "Check whether a structured table already holds a near-identical record before adding one, such as a decision, research or shared-memory entry. cells maps text field IDs to the planned values. Read-only and advisory: add_table_record never runs this check and is never blocked by it.",
+    inputSchema: {
+      type: "object", required: ["memoId", "cells"], additionalProperties: false,
+      properties: {
+        memoId: { type: "string", minLength: 1 },
+        cells: { type: "object", minProperties: 1, additionalProperties: true },
+        fieldIds: { type: "array", minItems: 1, maxItems: 40, items: { type: "string", minLength: 1 }, description: "Text fields to compare. Defaults to every text field in cells. Leave out dates, authors and IDs." },
+        excludeRecordId: { type: "string", minLength: 1, description: "Record to skip, when checking an existing one." },
+        ...similarityLimitSchema,
       },
     },
   },
@@ -531,6 +571,10 @@ const MCP_TOOL_DEFINITIONS = [
         },
         notebookId: { type: "string", description: "Destination notebook for every item in this batch." },
         dryRun: { type: "boolean", description: "Validate and report existing items without creating memos." },
+        onSimilar: {
+          ...onSimilarSchema,
+          description: "Near-duplicate check per item. ignore (default): no check. report: import and list similarMemos. stop: leave the item out with status needs_review and list similarMemos, so a person can decide; import it later with report or ignore.",
+        },
         items: {
           type: "array",
           minItems: 1,
@@ -1135,6 +1179,8 @@ const READ_ONLY_MCP_TOOLS = new Set([
   "list_memos",
   "get_memo",
   "get_table_records",
+  "find_similar_memos",
+  "find_similar_table_records",
   "get_diagram",
   "get_poster",
   "get_poster_capabilities",

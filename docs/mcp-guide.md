@@ -110,7 +110,22 @@ Obtain the target `resourceId` from `list_memo_resources`, `list_resources`, or 
    - Replace `<path-to-file>` with a local destination path and run the command. It fetches via `GET /api/public/resource-downloads` (supporting HTTP `Range`) with a dedicated download token in `Authorization`—the MCP token never appears in the command.
    - Every download re-validates live access: the URL stops working immediately if the creating token is revoked, loses `read:resources`, loses read access to the owning notebook, or the resource is deleted. A workspace can hold up to 50 active download URLs at a time.
 
-## 5. Manage and run external connectors
+## 5. Find near-duplicate notes
+
+EdgeEver can find notes that say nearly the same thing after small edits, new line breaks or different Markdown. It compares text on the server with fixed rules and calls no external service.
+
+- **Before writing**: pass a draft to `find_similar_memos` in `contentMarkdown`, or the id of a saved note in `memoId`. The answer lists candidates in `similarMemos`, closest first. Each has a `similarity` from 0 to 1 and a `hammingDistance` from 0 to 64. `compared: false` means the text has fewer than 12 words or characters and was not compared.
+- **While writing**: `create_memo` always saves the note by default and adds `similarMemos` only when it finds a match. Pass `onSimilar: "stop"` to save nothing and get the candidates with `created: false`, or `onSimilar: "ignore"` to skip the check.
+- **During imports**: `import_memos` checks only when asked. `onSimilar: "report"` imports and lists the matches. `onSimilar: "stop"` holds the item back with status `needs_review`. Use `dryRun: true` to preview either one.
+- **Table rows**: `find_similar_table_records` compares the text of a planned row with the rows of one table. `add_table_record` and `update_table_record` never run this check, so rows that look alike, such as log entries, are always written.
+
+Nothing is merged, changed or deleted. Treat a match as a candidate and read both notes before deciding. The check returns only notes that the token can read, and it leaves out the trash and structured notes such as tables, diagrams and posters.
+
+By default a match needs a `similarity` of at least 0.8 and a `hammingDistance` of at most 18. Raise `minSimilarity` or lower `maxDistance` for fewer candidates. Texts under about 40 words or characters change a lot with a single edit, so expect some misses there.
+
+After an upgrade, existing notes are indexed in the background (on Cloudflare, 100 every five minutes), and lookups index a few more. Until that is done the answer has `indexComplete: false`, and an older note can still be missing from the candidates.
+
+## 6. Manage and run external connectors
 
 MCP tokens with **full workspace access** (not restricted to a notebook whitelist) can configure and operate external connectors (Notion, Feishu Docs, Email IMAP, and future ecosystem providers):
 
@@ -118,7 +133,7 @@ MCP tokens with **full workspace access** (not restricted to a notebook whitelis
 2. Call `create_connector` / `update_connector` to save config and secrets (secrets are write-only, encrypted at rest, and never returned by MCP), then call `test_connector` to verify connectivity (desktop-only providers such as IMAP run from the desktop app).
 3. Call `browse_connector` to inspect remote items, `create_connector_binding` / `update_connector_binding` / `run_connector_binding` to configure destination notebooks, tags, desktop cron schedules, and incremental pulls, and `push_memo_to_connector` to create or update remote documents (remotely modified documents are protected against silent overwrite unless `force: true` is passed).
 
-## 6. Troubleshoot
+## 7. Troubleshoot
 
 | Symptom | Cause and fix |
 |---|---|

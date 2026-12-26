@@ -63,6 +63,7 @@ import {
   createMemoRevisionStatement as createMemoRevisionStatementService,
   shouldSnapshotMemoRevision as shouldSnapshotMemoRevisionService,
 } from "./memo-revision-service";
+import type { ImportSimilarityCheck } from "./memo-similarity-service";
 import { deleteStoredObjects } from "./object-storage";
 import { getAuditActor, getWorkspaceId } from "./request-auth";
 import {
@@ -1351,6 +1352,7 @@ export const importMemosRecord = async (
     actor: { actorType: "user" | "agent"; actorId: string | null };
     actorLabel: string;
     notebookAccess?: NotebookAccess;
+    checkSimilar?: ImportSimilarityCheck;
   },
 ) => {
   const source = normalizeImportSource(input.source);
@@ -1404,8 +1406,13 @@ export const importMemosRecord = async (
         continue;
       }
 
+      const similar = await input.checkSimilar?.(item.contentMarkdown);
+      if (similar?.stop) {
+        results.push({ index, externalId, status: "needs_review", ...similar.found });
+        continue;
+      }
       if (input.dryRun) {
-        results.push({ index, externalId, status: "would_create" });
+        results.push({ index, externalId, status: "would_create", ...similar?.found });
         continue;
       }
 
@@ -1431,7 +1438,7 @@ export const importMemosRecord = async (
           notebookId: input.notebookId,
         }),
       ]);
-      results.push({ index, externalId, status: "created", memo });
+      results.push({ index, externalId, status: "created", memo, ...similar?.found });
     } catch (error) {
       if (createdMemoId) {
         await discardUnlinkedImportedMemo(db, workspaceId, createdMemoId);
@@ -1461,6 +1468,7 @@ export const importMemosRecord = async (
     skipped: count("skipped"),
     failed: count("failed"),
     wouldCreate: count("would_create"),
+    ...(input.checkSimilar ? { needsReview: count("needs_review") } : {}),
     results,
   };
 };

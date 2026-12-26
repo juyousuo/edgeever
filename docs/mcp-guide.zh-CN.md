@@ -110,7 +110,22 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
    - 将 `<path-to-file>` 替换为本地输出路径后执行即可通过 `GET /api/public/resource-downloads` 下载（支持 HTTP `Range`），命令中不会出现主 MCP Token。
    - 每次下载都会实时复核权限：若创建它的 Token 被撤销、失去 `read:resources` 权限、笔记本白名单收窄导致不再可读，或资源被删除，该下载 URL 会立即失效。每个工作区最多同时保留 50 个有效下载 URL。
 
-## 5. 管理与使用外部连接器
+## 5. 查找近似重复的笔记
+
+笔记经过少量改写、重新换行或更换 Markdown 格式后，EdgeEver 仍能找出内容几乎相同的笔记。比较在服务端按固定规则完成，不调用任何外部服务。
+
+- **写入前**：调用 `find_similar_memos`，在 `contentMarkdown` 中传入草稿，或在 `memoId` 中传入已保存笔记的 ID。结果在 `similarMemos` 中按接近程度列出候选，每条带有 0 到 1 的 `similarity` 和 0 到 64 的 `hammingDistance`。`compared: false` 表示文本不足 12 个词或字，没有进行比较。
+- **写入时**：`create_memo` 默认始终保存笔记，只有找到相似笔记时才在响应中附加 `similarMemos`。传入 `onSimilar: "stop"` 时不保存，返回候选和 `created: false`；传入 `onSimilar: "ignore"` 则跳过检查。
+- **导入时**：`import_memos` 只在指定时检查。`onSimilar: "report"` 照常导入并列出相似笔记；`onSimilar: "stop"` 暂不导入该条，状态为 `needs_review`。两者都可以先用 `dryRun: true` 预览。
+- **表格行**：`find_similar_table_records` 将准备写入的一行文本与同一张表格的现有行比较。`add_table_record` 和 `update_table_record` 从不执行此检查，因此日志等彼此相似的行总会正常写入。
+
+检查不会合并、修改或删除任何内容。请把结果当作候选，读过两篇笔记后再决定。结果只包含 Token 有权读取的笔记，不包含回收站，以及表格、图表、海报等结构化笔记。
+
+默认要求 `similarity` 不低于 0.8，且 `hammingDistance` 不超过 18。提高 `minSimilarity` 或降低 `maxDistance` 可以减少候选。不足约 40 个词或字的文本改动一处影响就很大，可能会有遗漏。
+
+升级后，已有笔记会在后台建立索引（在 Cloudflare 上每五分钟 100 篇），查询时也会顺带补上一些。完成之前，结果中的 `indexComplete` 为 `false`，较早的笔记可能还不会出现在候选中。
+
+## 6. 管理与使用外部连接器
 
 拥有**完整工作区权限**（非指定笔记本白名单受限）的 MCP Token 可以由 Agent 协助配置和操作外部连接器（Notion、飞书文档、IMAP 邮箱及后续生态连接器）：
 
@@ -118,7 +133,7 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 2. 调用 `create_connector` / `update_connector` 写入配置与密钥（密钥只写不读，服务端加密存储，MCP 永不返回明文），并可用 `test_connector` 校验连通性（仅桌面端可用的连接器如 IMAP 需在桌面端测试与拉取）。
 3. 调用 `browse_connector` 浏览远端文档，调用 `create_connector_binding` / `update_connector_binding` / `run_connector_binding` 配置目标笔记本、标签、桌面端定时计划并触发增量拉取；调用 `push_memo_to_connector` 将笔记推送或更新到外部文档（远端存在较新改动时会默认拦截，需显式传 `force: true` 覆盖）。
 
-## 6. 排障
+## 7. 排障
 
 | 现象 | 原因与处理 |
 |---|---|

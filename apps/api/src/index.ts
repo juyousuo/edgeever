@@ -84,6 +84,7 @@ import {
   backfillSearchDocumentsBatch,
   upsertMemoSearchDocumentStatement,
 } from "./memo-search-index";
+import { refreshMemoFingerprints } from "./memo-similarity-service";
 import {
   listMemoRevisions as listMemoRevisionsService,
   restoreMemoRevision as restoreMemoRevisionService,
@@ -654,6 +655,9 @@ const worker = {
       ctx.waitUntil(backfillMemoTitleFeed(runtimeEnv.storage.db));
       ctx.waitUntil(backfillSearchDocumentsBatch(runtimeEnv.storage.db).catch((error) => {
         console.warn("[search] scheduled segmentation backfill failed", error);
+      }));
+      ctx.waitUntil(refreshMemoFingerprints(runtimeEnv.storage.db, { memoLimit: 100 }).catch((error) => {
+        console.warn("[similarity] scheduled fingerprint refresh failed", error);
       }));
     }
     if (!isDemoMode(runtimeEnv) || controller.cron !== (env.EDGE_EVER_DEMO_RESET_CRON || "0 19 * * *")) {
