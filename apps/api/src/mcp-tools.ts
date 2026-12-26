@@ -148,12 +148,12 @@ const infographicDataSchema = {
 const onSimilarSchema = {
   type: "string",
   enum: ["report", "stop", "ignore"],
-  description: "Near-duplicate check. report (default): create the memo and list similarMemos if any. stop: if a near-duplicate exists, or the check could not cover every memo, create nothing and return created=false with similarMemos or checkIncomplete, so the user can choose to update, reuse or still create. ignore: no check. checkIncomplete means that a duplicate can still exist.",
+  description: "Near-duplicate check. report (default): create the memo and list similarMemos if any. stop: if a near-duplicate exists, or the check could not cover every memo, create nothing and return created=false with similarMemos or checkIncomplete, so the user can choose to update, reuse or still create. ignore: no check. checkIncomplete means that a duplicate can still exist, also next to matches.",
 };
 const similarityLimitSchema = {
   minSimilarity: { type: "number", minimum: 0.5, maximum: 1, description: "Lowest share of text in common to report. Default 0.8." },
   maxDistance: { type: "integer", minimum: 0, maximum: 32, description: "Highest SimHash distance to consider. Default 18; lower it to report only closer copies." },
-  limit: { type: "integer", minimum: 1, maximum: 20 },
+  limit: { type: "integer", minimum: 1, maximum: 20, description: "Most matches to list, closest first. Default 5." },
 };
 
 const MCP_TOOL_DEFINITIONS = [
@@ -247,7 +247,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "find_similar_memos",
-    description: "Check whether a near-identical prose memo already exists before writing one. Detects reworded, reflowed or reformatted copies; exact wording is not required. Pass the planned contentMarkdown, or memoId to look for copies of an existing memo. similarity is the share of text in common (1 = same text). checkIncomplete means a match can be missing, so an empty list is no proof: indexing (older memos are still being indexed, try again later), more_candidates (narrow it with notebookId), too_short. Never merges, changes or deletes anything: show the matches to the user and let them choose to update, reuse or still create.",
+    description: "Check whether a near-identical prose memo already exists before writing one. Detects reworded, reflowed or reformatted copies; exact wording is not required. Pass the planned contentMarkdown, or memoId to look for copies of an existing memo. similarity is the share of text in common (1 = same text). checkIncomplete means a match can be missing, so an empty list is no proof: unavailable (try again), indexing (older memos are still being indexed, try again later), more_candidates (some close memos were not compared, narrow it with notebookId), too_long (only the first part was compared), too_short. Never merges, changes or deletes anything: show the matches to the user and let them choose to update, reuse or still create.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -261,7 +261,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "find_similar_table_records",
-    description: "Check whether a structured table already holds a near-identical record before adding one, such as a decision, research or shared-memory entry. cells maps text field IDs to the planned values. Read-only and advisory: add_table_record never runs this check and is never blocked by it.",
+    description: "Check whether a structured table already holds a near-identical record before adding one, such as a decision, research or shared-memory entry. cells maps text field IDs to the planned values. checkIncomplete (too_short, too_long) means a match can be missing. Read-only and advisory: add_table_record never runs this check and is never blocked by it.",
     inputSchema: {
       type: "object", required: ["memoId", "cells"], additionalProperties: false,
       properties: {

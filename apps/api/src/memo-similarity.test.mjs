@@ -160,10 +160,10 @@ describe("near-duplicate lookup", () => {
     await expect(lookup({ minSimilarity: 0 })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(lookup({ contentMarkdown: "both" })).rejects.toMatchObject({ code: "invalid_params" });
     expect(await lookup({})).not.toHaveProperty("checkIncomplete");
-    // Too little text to compare is not the same as no duplicate, but it must not hold a short note back for good.
+    // Too little text to compare is not the same as no duplicate, so stop holds it back too.
     expect(await call("find_similar_memos", { contentMarkdown: "好，收到" })).toEqual({ similarMemos: [], checkIncomplete: "too_short" });
-    expect(Object.keys(await create(call, "好，收到"))).toEqual(["memo"]);
-    expect(await create(call, "好，收到", { onSimilar: "stop" })).toMatchObject({ memo: { revision: 0 }, checkIncomplete: "too_short" });
+    expect(await create(call, "好，收到", { onSimilar: "stop" })).toEqual({ created: false, checkIncomplete: "too_short" });
+    expect(await create(call, "好，收到")).toMatchObject({ memo: { revision: 0 }, checkIncomplete: "too_short" });
   });
 
   test("never names memos the caller cannot read", async () => {
@@ -296,6 +296,121 @@ describe("near-duplicate index and candidates under pressure", () => {
     expect(await create(context.call, original, { onSimilar: "stop" })).toEqual({ created: false, checkIncomplete: "more_candidates" });
     expect(count(context.sqlite)).toBe(before);
     expect((await create(context.call, original)).checkIncomplete).toBe("more_candidates");
+  });
+});
+
+describe("a check that did not cover everything", () => {
+  const short = "今天花園要澆水";
+  // Long enough to compare, but a copy without three of its words would not be.
+  const almostShort = "今天花園要澆水並修剪玫瑰吧";
+  const long = Array.from({ length: 50_200 }, (_, index) => `w${index}`).join(" ");
+  const fill = async ({ call, db }, size, text = unrelated) => {
+    for (let index = 0; index < size; index++) await create(call, text(), { onSimilar: "ignore" });
+    while (!(await refreshMemoFingerprints(db, { memoLimit: 100 })).complete);
+  };
+  const lookAlike = ({ sqlite }) => {
+    const target = nearDuplicateFingerprint(nearDuplicateTokens(original));
+    sqlite.query("UPDATE memo_fingerprints SET simhash_high = ?, simhash_low = ?, pair_count = ?").run(target.high, target.low, target.pairs);
+  };
+  const cases = [
+    ["unavailable", original, 0, async ({ sqlite }) => { sqlite.exec("DROP TABLE memo_fingerprints"); }],
+    ["indexing", original, 0, async (context) => {
+      await fill(context, 160);
+      context.sqlite.exec("DELETE FROM memo_fingerprints; DELETE FROM memo_fingerprint_state");
+    }],
+    ["more_candidates", original, 0, async (context) => { await fill(context, 95); lookAlike(context); }],
+    ["more_candidates", original, 31, async (context) => { await fill(context, 31, () => edited); lookAlike(context); }],
+    ["too_long", long, 0, async () => {}],
+    ["too_long", long.slice(0, 40_000 * 6), 0, async (context) => { await fill(context, 1, () => long.replaceAll("w", "v")); }],
+    ["too_short", short, 0, async () => {}],
+    ["too_short", almostShort, 0, async () => {}],
+    [undefined, original, 0, async (context) => { await fill(context, 3); }],
+    [undefined, original, 30, async (context) => { await fill(context, 30, () => edited); lookAlike(context); }],
+  ];
+
+  for (const [reason, text, copies, prepare] of cases) {
+    test(`${reason ?? "complete"}, ${copies} copies: every path says the same, and stop writes nothing`, async () => {
+      const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+      const said = { ...(copies ? { similarMemos: expect.any(Array) } : {}), ...(reason ? { checkIncomplete: reason } : {}) };
+      const clear = !reason && !copies;
+      const ready = async () => { const context = fixture(); await prepare(context); return { ...context, before: count(context.sqlite) }; };
+      const importing = (call, extra) => call("import_memos", {
+        source: "inbox", notebookId: "nb_a", items: [{ externalId: "one", title: "One", contentMarkdown: text }], ...extra,
+      });
+
+      const find = await ready();
+      expect(await find.call("find_similar_memos", { contentMarkdown: text })).toEqual({ similarMemos: [], ...said });
+      expect(count(find.sqlite)).toBe(find.before);
+
+      const stop = await ready();
+      const stopped = await create(stop.call, text, { onSimilar: "stop" });
+      expect(count(stop.sqlite)).toBe(stop.before + Number(clear));
+      if (!clear) expect(stopped).toEqual({ created: false, ...said });
+
+      const report = await ready();
+      const { memo, ...found } = await create(report.call, text);
+      expect(memo.id).toStartWith("memo_");
+      expect(found).toEqual(said);
+
+      for (const dryRun of [true, false]) {
+        const held = await ready();
+        const result = await importing(held.call, { onSimilar: "stop", dryRun });
+        expect(count(held.sqlite)).toBe(held.before + Number(clear && !dryRun));
+        expect(result).toMatchObject({ needsReview: Number(!clear), created: Number(clear && !dryRun) });
+        if (!clear) expect(result.results).toEqual([{ index: 0, externalId: "one", status: "needs_review", ...said }]);
+
+        const kept = await ready();
+        const { memo: imported, ...entry } = (await importing(kept.call, { onSimilar: "report", dryRun })).results[0];
+        expect(entry).toEqual({ index: 0, externalId: "one", status: dryRun ? "would_create" : "created", ...said });
+        expect(count(kept.sqlite)).toBe(kept.before + Number(!dryRun));
+      }
+
+      const ignore = await ready();
+      expect(Object.keys(await create(ignore.call, text, { onSimilar: "ignore" }))).toEqual(["memo"]);
+      expect((await importing(ignore.call, {})).results[0]).toMatchObject({ status: expect.stringMatching(/created|skipped/) });
+      warn.mockRestore();
+    });
+  }
+
+  test("notes the caller cannot read are never counted as left out", async () => {
+    const context = fixture();
+    await create(context.call, long, { notebookId: "nb_other", onSimilar: "ignore" });
+    for (let index = 0; index < 95; index++) await create(context.call, unrelated(), { notebookId: "nb_other", onSimilar: "ignore" });
+    while (!(await refreshMemoFingerprints(context.db, { memoLimit: 100 })).complete);
+    const restricted = context.caller({ notebookAccess: [{ notebookId: "nb_a" }], notebookAccessLevel: "write" });
+    const nearLimit = long.slice(0, 40_000 * 6);
+    expect((await context.call("find_similar_memos", { contentMarkdown: nearLimit })).checkIncomplete).toBe("too_long");
+    expect(await restricted("find_similar_memos", { contentMarkdown: nearLimit })).toEqual({ similarMemos: [] });
+    const target = nearDuplicateFingerprint(nearDuplicateTokens(original));
+    context.sqlite.query("UPDATE memo_fingerprints SET simhash_high = ?, simhash_low = ?, pair_count = ?").run(target.high, target.low, target.pairs);
+    expect((await context.call("find_similar_memos", { contentMarkdown: original })).checkIncomplete).toBe("more_candidates");
+    expect(await restricted("find_similar_memos", { contentMarkdown: original })).toEqual({ similarMemos: [] });
+  });
+
+  test("a write-only token learns nothing, and stop refuses instead of writing", async () => {
+    const { call, caller, sqlite } = fixture();
+    await create(call, original, { onSimilar: "ignore" });
+    const writeOnly = caller({ scopes: ["write:memos"] });
+    await expect(create(writeOnly, edited, { onSimilar: "stop" })).rejects.toMatchObject({ code: "forbidden" });
+    const held = await writeOnly("import_memos", { source: "inbox", notebookId: "nb_a", onSimilar: "stop", items: [{ externalId: "one", contentMarkdown: edited }] });
+    expect(held).toMatchObject({ created: 0, failed: 1 });
+    expect(count(sqlite)).toBe(1);
+    const { memo, ...found } = await create(writeOnly, edited);
+    expect(found).toEqual({ checkIncomplete: "unavailable" });
+  });
+
+  test("the table lookup says when a short or very long row was not compared in full", async () => {
+    const { call } = fixture();
+    const created = await call("create_table_memo", { notebookId: "nb_a", title: "Log", fields: [{ name: "Text", type: "text" }] });
+    const [{ id }] = created.fields;
+    const args = { memoId: created.memo.id };
+    const look = (value) => call("find_similar_table_records", { ...args, cells: { [id]: value } });
+    expect(await look(short)).toMatchObject({ compared: false, checkIncomplete: "too_short" });
+    expect(await look(almostShort)).not.toHaveProperty("checkIncomplete");
+    await call("add_table_record", { ...args, expectedRevision: created.revision, cells: { [id]: almostShort.slice(0, 11) } });
+    expect(await look(almostShort)).toMatchObject({ compared: true, similarRecords: [], checkIncomplete: "too_short" });
+    expect(await look(original)).not.toHaveProperty("checkIncomplete");
+    expect(await look(long)).toMatchObject({ compared: true, checkIncomplete: "too_long" });
   });
 });
 
