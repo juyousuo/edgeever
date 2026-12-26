@@ -163,10 +163,15 @@ describe("looking up a subject", () => {
 
   test("finds the entry in force and what applied on a day", async () => {
     expect(await call("query_table_facts", { subject: "會議室借用" })).toEqual({
-      asOf: "now", match: "exact", total: 1,
+      asOf: "now", match: "exact", total: 1, replacedEntries: 2,
       facts: [{
         subject: "會議室借用", facts: { 內容: "線上登記，最長 4 小時", 負責人: "Casey" }, entry: "D-003", status: "有效",
-        validFrom: "2026-03-15T10:00+08:00", memoId: expect.any(String), recordId: "rec_D-003",
+        validFrom: "2026-03-15T10:00+08:00",
+        previous: [{
+          facts: { 內容: "線上登記，最長 2 小時", 負責人: "Blake" }, entry: "D-002",
+          validFrom: "2026-02-10T14:30+08:00", validTo: "2026-03-15T10:00+08:00", recordId: "rec_D-002",
+        }],
+        memoId: expect.any(String), recordId: "rec_D-003",
       }],
     });
     const on = async (at) => entries(await call("query_table_facts", { subject: "會議室借用", at }));
