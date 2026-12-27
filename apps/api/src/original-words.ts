@@ -2,19 +2,20 @@
  * How words of a question meet the words of an original text. ASCII case, spaces, line
  * breaks and Markdown marks make no difference, in SQL and here. Nor does the way in which
  * the number of an article is written: 第 10 條, 第１０條, 第十條 and 第一○條 are the same.
+ * One grammar below reads such a number, for a question, a text and the article above a passage.
  */
 
-const IGNORED = [" ", "\n", "\r", "\t", "　", "\u00a0", "*", "_", "`", "~", "\\"];
-const GAP = "[ \\n\\r\\t　\\u00a0*_`~\\\\]";
-const GAPS = new RegExp(`${GAP}+`, "g");
-const fold = (text: string) => text.replace(GAPS, "").replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+const IGNORED = [" ", "\n", "\r", "\t", "　", "\u00a0", "*", "_", "`", "\\"];
+/** Strikethrough. One tilde alone is a range, as in 第 3~5 條, and not article 35. */
+const STRUCK = "~~";
+const fold = (text: string) => text.replace(/[ \n\r\t　\u00a0*_`\\]+/g, "").replaceAll(STRUCK, "").replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
 const foldSql = (column: string) =>
-  `lower(${IGNORED.reduce((sql, character) => `replace(${sql}, char(${character.charCodeAt(0)}), '')`, column)})`;
+  `lower(replace(${IGNORED.reduce((sql, character) => `replace(${sql}, char(${character.charCodeAt(0)}), '')`, column)}, '${STRUCK}', ''))`;
 
 const NUMERALS = "零一二三四五六七八九";
 const ZEROS = ["零", "〇", "○"];
 /** One character of a number in a reference. */
-export const NUMBER = "[0-9０-９零〇○一二三四五六七八九十百千]";
+const NUMBER = "[0-9０-９零〇○一二三四五六七八九十百千]";
 const wide = (digits: string) => digits.replace(/\d/g, (digit) => String.fromCharCode(digit.charCodeAt(0) + 0xfee0));
 
 /** 101 as 一百零一, and 110 as 一百一十 or 一百十. */
@@ -66,20 +67,39 @@ export const readNumber = (text: string) => {
   return read;
 };
 
-// 第 10 條, 第 10 條之 1 and 第 10-1 條, and the same for the other parts of a law.
+// What a reader does not see inside a number: emphasis, code, strikethrough, underline, characters without
+// width, inline HTML and both ends of a link. <sup> is not among them, because 1<sup>2</sup> is a footnote.
+const TAGS = "a|b|big|code|del|em|font|i|ins|kbd|mark|s|small|span|strike|strong|u";
+const WIDTHLESS = "\\u00ad\\u200b-\\u200d\\u2060\\ufeff";
+const MARK = `(?:[*_\`\\\\${WIDTHLESS}]|~~|\\+\\+|</?(?:${TAGS}|${TAGS.toUpperCase()})(?:[ \\t][^<>\\n]{0,200})?>`
+  + String.raw`|\[(?=[^\[\]\\\n]{1,200}\]\()|\]\([^()\n]{0,500}\))`;
+const MARKS = new RegExp(`${MARK}+`, "g");
+/** For a piece of a match below. It can end inside a link, and then the start of that link is no mark by itself. */
+export const withoutMarks = (text: string) => text.replace(MARKS, "").replaceAll("[", "");
+const GAP = `(?:[ \\n\\r\\t　\\u00a0]|${MARK})`;
+const compact = (text: string) => withoutMarks(text).replace(/[ \n\r\t　\u00a0]+/g, "");
+
+/** A run of digits up to its real end, also when a part of it is bold. A space ends it, because in "第 10 條之 1 1." the second 1 begins a list. */
+const whole = (digit: string) => `${digit}(?:${MARK}*${digit})*(?!${MARK}*${digit})`;
+/** 第 10 條, 第 10 條之 1 and 第 10-1 條, and the same for the other parts of a law. Between 第 and 條 a space does not end a number. */
+const reference = (gap: string, unit: string) =>
+  `第${gap}*(${NUMBER}(?:${gap}*${NUMBER})*)(?:${gap}*[-－]${gap}*([0-9０-９](?:${gap}*[0-9０-９])*))?${gap}*(${unit})(?:${gap}*之${gap}*(${whole(NUMBER)}))?`;
 const UNIT = "[編编章節节條条項项款目點点]";
-const REFERENCE = new RegExp(
-  `第${GAP}*(${NUMBER}(?:${GAP}*${NUMBER})*)(?:${GAP}*[-－]${GAP}*([0-9０-９]+))?${GAP}*(${UNIT})(?:${GAP}*之${GAP}*(${NUMBER}+))?`, "g",
+const REFERENCE = new RegExp(reference(GAP, UNIT), "g");
+/** "第 10 條", "第十條之一", "第 10-1 條" or "Article 10" at the start of a line, and not in the middle of a sentence. */
+export const ARTICLE = new RegExp(
+  `${MARK}*(${reference(`(?:[ \\t　\\u00a0]|${MARK})`, "[條条]")}|Article[ \\t]+${MARK}*${whole("[0-9]")}(?:${MARK}*[A-Za-z](?![A-Za-z]))?)(?=${MARK}*(?:$|[\\s:：.．（(])|\\*)`, "y",
 );
 /** Stands behind the number after 之, so that 之 1 is not found in 之 11. */
 const END = "\u0001";
 /** Writes every reference in one way: 第10條之1. */
-const unify = (text: string) => text.replace(REFERENCE, (whole, number: string, part: string | undefined, unit: string, of: string | undefined) => {
-  const value = readNumber(number.replace(GAPS, ""));
-  const inserted = part === undefined ? undefined : readNumber(part);
-  if (value === null || inserted === null) return whole;
-  const below = of === undefined ? undefined : readNumber(of);
-  return `第${value}${unit}${inserted === undefined ? "" : `之${inserted}${END}`}${below === undefined ? "" : below === null ? `之${of}` : `之${below}${END}`}`;
+const unify = (text: string) => text.replace(REFERENCE, (written, number: string, part: string | undefined, unit: string, of: string | undefined) => {
+  const value = readNumber(compact(number));
+  const inserted = part === undefined ? undefined : readNumber(compact(part));
+  if (value === null || inserted === null) return written;
+  const last = of && compact(of);
+  const below = last === undefined ? undefined : readNumber(last);
+  return `第${value}${unit}${inserted === undefined ? "" : `之${inserted}${END}`}${below === undefined ? "" : below === null ? `之${last}` : `之${below}${END}`}`;
 });
 const UNIFIED = new RegExp(`(第\\d+${UNIT}(?:之\\d+${END})*)`);
 
@@ -92,8 +112,8 @@ export type Word = {
 
 /** A reference with spaces in it, such as 第 10 條, is one word. */
 export const readWords = (query: string, limit: number): Word[] =>
-  query.replace(REFERENCE, (whole) => whole.replace(GAPS, "")).split(/\s+/)
-    .map((word) => ({ text: fold(unify(word)), refers: word.search(REFERENCE) >= 0 })).filter((word) => word.text).slice(0, limit);
+  query.replace(REFERENCE, compact).split(/\s+/)
+    .map((word) => ({ text: fold(unify(word)), refers: word.search(REFERENCE) >= 0 })).filter((word) => word.text && word.text !== "~").slice(0, limit);
 
 /** Looks for all words in one text. */
 export const holdsWords = (words: Word[]) => {
@@ -104,8 +124,17 @@ export const holdsWords = (words: Word[]) => {
   };
 };
 
-// D1 takes 100 values with a statement.
+// D1 takes 100 values with a statement, and 50 bytes for a pattern.
 const SQL_VALUES = 60;
+// The folded text still has marks that are longer than one character. Where one of them follows 第 or a
+// digit, it can stand inside a reference, so such a note is read. NUMBER is in two halves, to keep the
+// patterns short, and as they are slow, they only run on a text that has such a mark at all.
+const holdsAny = (texts: string[]) => texts.map((text) => `instr(folded, '${text}') > 0`).join(" OR ");
+// CASE, because a plain AND asks for both of its sides.
+const BROKEN = `CASE WHEN ${holdsAny(["\u00ad", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"])} THEN 1
+  WHEN ${holdsAny(["<", "](", "++"])} THEN ${["0-9０-９零〇○一二三四", "五六七八九十百千第"]
+  .flatMap((half) => [`folded GLOB '*[${half}][[<+]*'`, `folded GLOB '*[${half}]](*'`]).join(" OR ")}
+  ELSE 0 END`;
 /**
  * The same question in SQL. With references it can let through a little too much, because it
  * asks for the parts of such a word one by one. It never leaves out a match.
@@ -113,16 +142,20 @@ const SQL_VALUES = 60;
 export const wordsSql = (words: Word[], column: string) => {
   const conditions: string[] = [];
   const binds: string[] = [];
+  let refers = false;
   for (const part of words.flatMap((word) => word.text.split(UNIFIED)).filter(Boolean)) {
     const [, number, unit] = UNIFIED.test(part) ? /(\d+)(.)/.exec(part)! : [];
     const forms = number ? spellings(Number(number)) : [part];
     const asked = number ? [...forms.map((form) => `第${form}${unit}`), ...forms.slice(0, 2).flatMap((form) => [`第${form}-`, `第${form}－`])] : forms;
     if (binds.length + asked.length > SQL_VALUES) continue;
-    conditions.push(`(${asked.map(() => "instr(folded, ?) > 0").join(" OR ")})`);
+    refers ||= number !== undefined;
+    conditions.push(`(${number ? "broken OR " : ""}${asked.map(() => "instr(folded, ?) > 0").join(" OR ")})`);
     binds.push(...asked);
   }
   // LIMIT keeps SQLite from folding the text again for each of the words.
-  return { sql: conditions.length ? `AND EXISTS (SELECT 1 FROM (SELECT ${foldSql(column)} AS folded LIMIT 1) WHERE ${conditions.join(" AND ")})` : "", binds };
+  const folded = `SELECT ${foldSql(column)} AS folded LIMIT 1`;
+  const from = refers ? `SELECT folded, ${BROKEN} AS broken FROM (${folded}) LIMIT 1` : folded;
+  return { sql: conditions.length ? `AND EXISTS (SELECT 1 FROM (${from}) WHERE ${conditions.join(" AND ")})` : "", binds };
 };
 
 /** Where a word stands in the text itself, or 0. */
@@ -135,6 +168,10 @@ export const placeOf = (text: string, word: Word) => {
     return 0;
   }
   let from = 0;
-  for (let left = fold(text).indexOf(word.text); from < text.length && left > 0; from++) if (!IGNORED.includes(text[from])) left--;
+  for (let left = fold(text).indexOf(word.text); from < text.length && left > 0;) {
+    const struck = text.startsWith(STRUCK, from);
+    if (!struck && !IGNORED.includes(text[from])) left--;
+    from += struck ? STRUCK.length : 1;
+  }
   return from;
 };

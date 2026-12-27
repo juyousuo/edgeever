@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { sqliteApi } from "../../../tests/fixtures/sqlite-api.mjs";
 import { createMemoRecord } from "./memo-service.ts";
 import { setMemoOriginal } from "./original-texts.ts";
-import { holdsWords, readNumber, readWords, spellings } from "./original-words.ts";
+import { splitPassages } from "./original-passages.ts";
+import { holdsWords, readNumber, readWords, spellings, wordsSql } from "./original-words.ts";
 
 const PERSON = { actorType: "user", actorId: "usr_1" };
 const holds = (query, text) => holdsWords(readWords(query, 8))(text);
@@ -44,6 +45,100 @@ describe("references in a question", () => {
     // Only in references. A quantity stays as it was written.
     expect(holds("一千平方公尺", "1000 平方公尺")).toBe(false);
     expect(holds("第二一百條", "第二一百條")).toBe(true);
+  });
+
+  // Each shows the same to a reader as the text without it.
+  const WRAPS = [["**", "**"], ["*", "*"], ["***", "***"], ["__", "__"], ["`", "`"], ["~~", "~~"], ["++", "++"], ["<u>", "</u>"], ['<span style="color: red">', "</span>"], ["<B>", "</B>"], ["[", "](https://example.com/law)"], ["[**", "**](#a)"], ["\u200b", ""], ["\ufeff", "\u00ad"]];
+
+  test("are read to the last digit, whatever part of them is formatted", () => {
+    for (const [open, close] of WRAPS) {
+      const on = (text) => `${open}${text}${close}`;
+      for (const [text, own, others] of [
+        [`第十條之十${on("一")}`, "第 10 條之 11", ["第 10 條之 10", "第 10 條之 1"]], [`第10條之1${on("1")}`, "第十條之十一", ["第十條之一"]], [`第10條之${on("1")}1`, "第十條之十一", ["第十條之一"]],
+        [`第十條之${on("十一")}`, "第 10 條之 11", ["第 10 條之 10"]], [`第十條${on("之十一")}`, "第 10 條之 11", ["第 10 條之 10"]], [`第十條之${on("十")}${on("一")}`, "第 10 條之 11", ["第 10 條之 10"]],
+        [`第10-1${on("1")}條`, "第十條之十一", ["第十條之一", "第 1 條"]], [`第${on("10")}-${on("11")}條`, "第十條之十一", ["第十條之一"]], [`第1${on("1")}條`, "第十一條", ["第 1 條"]], [`第${on("十")}一條`, "第 11 條", ["第 10 條", "第 1 條"]],
+        [`${on("第十")}一條`, "第 11 條", ["第 10 條"]], [on("第十一條"), "第 11 條", ["第 10 條", "第 1 條"]], [`第十一${on("條")}`, "第 11 條", ["第 10 條", "第 1 條"]],
+      ]) {
+        for (const sentence of [text, `依${text}規定`, `${text}　本法。`]) {
+          expect({ sentence, own, holds: holds(own, sentence) }).toEqual({ sentence, own, holds: true });
+          for (const other of others) expect({ sentence, other, holds: holds(other, sentence) }).toEqual({ sentence, other, holds: false });
+        }
+        // The article above a passage is the same one, and the passage itself stays as it was written.
+        const label = on(text).startsWith("\u200b") || on(text).startsWith("\ufeff") ? text.replace(/[\u200b\ufeff\u00ad]/g, "") : text.replaceAll(open, "").replaceAll(close, "");
+        for (const line of [`${text}\n`, `${text}　`, `**${text}**\n`]) {
+          const markdown = `第 9 條\n甲。\n${line}乙。`;
+          const last = splitPassages(markdown).at(-1);
+          expect({ markdown, section: last.section }).toEqual({ markdown, section: label });
+          // A line with nothing but the number is not a part of what stands below it.
+          expect(markdown.slice(last.start, last.end)).toBe(line.endsWith("\n") ? "乙。" : `${line}乙。`.trimStart());
+        }
+      }
+    }
+  });
+
+  test("end where a reader sees them end", async () => {
+    const { sqlite } = await sqliteApi();
+    for (const [text, own, others] of [
+      ["第 10 條之 1 1. 甲", "第 10 條之 1", ["第 10 條之 11"]], ["第十條之一\n一、甲", "第 10 條之 1", ["第 10 條之 11"]], ["**第 10 條之 1**\n1. 甲", "第 10 條之 1", ["第 10 條之 11"]],
+      ["第 10 條之 1[1]", "第 10 條之 1", ["第 10 條之 11"]], ["第 10 條之 1[^1]", "第 10 條之 1", ["第 10 條之 11"]], ["第 10 條之 1<sup>1</sup>", "第 10 條之 1", ["第 10 條之 11"]], ["第 10 條之 1<br>1、甲", "第 10 條之 1", ["第 10 條之 11"]],
+      ["第 10 條之 1~3", "第 10 條之 1", ["第 10 條之 13"]], ["第 3~5 條", "第 3~5 條", ["第 35 條", "第 3 條"]], ["第 3 \\~ 5 條", "第 3~5 條", ["第 35 條"]],
+    ]) {
+      expect({ text, own, holds: holds(own, text) }).toEqual({ text, own, holds: true });
+      for (const other of others) expect({ text, other, holds: holds(other, text) }).toEqual({ text, other, holds: false });
+    }
+    // One tilde says from where to where, also outside of a reference.
+    for (const [query, text, found] of [["3~5 公尺", "寬 3~5 公尺", true], ["3~5 公尺", "寬 35 公尺", false], ["35 公尺", "寬 3~5 公尺", false], ["35 公尺", "寬 ~~3~~5 公尺", true], ["3 ~ 5 公尺", "寬 3 至 5 公尺", true]]) {
+      const words = readWords(query, 8);
+      const { sql, binds } = wordsSql(words, "?1");
+      expect({ query, text, found: holdsWords(words)(text) }).toEqual({ query, text, found });
+      expect({ query, text, found: Boolean(sqlite.query(`SELECT 1 WHERE 1 ${sql}`).get(text, ...binds)) }).toEqual({ query, text, found });
+    }
+    // What does not end behind the number is no heading, and never the start of a longer one.
+    for (const line of ["第十條之十**一項**規定", "第 10 條之 1**1款**", "第十條規定", "第 10 條之 1、"]) expect({ line, section: splitPassages(line)[0].section }).toEqual({ line, section: undefined });
+    for (const [line, section] of [["Article 1**0**", "Article 10"], ["**Article 1**", "Article 1"], ["Article **10**A", "Article 10A"], ["Article 10**Scope**", "Article 10"], ["第　十　條　甲", "第　十　條"]]) expect({ line, section: splitPassages(`${line}\n乙`)[0].section }).toEqual({ line, section });
+  });
+
+  test("the database lets every note through that holds the words", async () => {
+    let seed = 11;
+    const pick = (list) => { seed = (seed * 48271) % 2147483647; return list[seed % list.length]; };
+    const api = await sqliteApi();
+    const numbers = [1, 3, 10, 11, 13, 35, 101, 110];
+    const wrap = (text) => {
+      const [open, close] = pick([["", ""], ["", ""], ["", ""], ...WRAPS]);
+      return open + text + close;
+    };
+    const dress = (text) => [...text].map(wrap).join("");
+    /** Longer pieces, so that a mark also stands before or behind 第 and 條 alone. */
+    const pieces = (text) => (text.includes("\n") ? [text] : text.split(new RegExp(`(?<=^.{${pick([1, 2, 3])}})`)).flatMap((piece) => piece.match(/.{1,3}/gu))).map(wrap).join("");
+    const write = ({ value, inserted }, change) => {
+      const number = change(pick(spellings(value)));
+      if (!inserted) return `第${pick(["", " "])}${number}${pick(["", "\n"])}${change("條")}`;
+      return /^[0-9]+$/.test(spellings(value)[0]) && pick([true, false]) ? `第${change(String(value))}-${change(String(inserted))} 條` : `第${number}條之${change(pick(spellings(inserted)))}`;
+    };
+    const texts = Array.from({ length: 400 }, () => {
+      const parts = [0, 1].map(() => ({ value: pick(numbers), inserted: pick([0, 0, 1, 11, 13]) }));
+      return { parts, text: parts.map((part) => `依${pick([true, false]) ? write(part, dress) : pieces(write(part, (text) => text))}規定`).join("\n") };
+    });
+    let let_through = 0;
+    let held = 0;
+    for (let round = 0; round < 60; round++) {
+      const asked = { value: pick(numbers), inserted: pick([0, 0, 1, 11, 13]) };
+      const query = `${write(asked, (text) => text).replace("\n", "")} ${pick(["規定", "依", ""])}`;
+      const words = readWords(query, 8);
+      const { sql, binds } = wordsSql(words, "t.value");
+      const rows = new Set((await api.db.prepare(`SELECT t.key AS key FROM json_each(?) t WHERE 1 ${sql}`).bind(JSON.stringify(texts.map(({ text }) => text)), ...binds).all()).results.map((row) => Number(row.key)));
+      let_through += rows.size;
+      for (const [index, { parts, text }] of texts.entries()) {
+        const expected = parts.some((part) => part.value === asked.value && (!asked.inserted || part.inserted === asked.inserted));
+        expect({ query, text, holds: holdsWords(words)(text) }).toEqual({ query, text, holds: expected });
+        if (expected) {
+          held++;
+          expect({ query, text, through: rows.has(index) }).toEqual({ query, text, through: true });
+        }
+      }
+    }
+    expect(held).toBeGreaterThan(2_000);
+    expect(let_through).toBeLessThan(60 * 400);
   });
 
   test("find the same through the tool as a list of what was written", async () => {

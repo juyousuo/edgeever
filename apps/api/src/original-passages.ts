@@ -3,7 +3,7 @@ import {
 } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { isOriginalSql, ORIGINALS_SQL } from "./original-texts";
-import { holdsWords, NUMBER, placeOf, readWords, type Word, wordsSql } from "./original-words";
+import { ARTICLE, holdsWords, placeOf, readWords, type Word, withoutMarks, wordsSql } from "./original-words";
 import type { DatabaseAdapter } from "./storage-contract";
 import { memoNotebookAccessSql, notebookAccessBinds, type NotebookAccess } from "./token-notebook-access";
 
@@ -45,8 +45,6 @@ const PAGE_MARKS = [
 const PAGE_MARK = new RegExp(PAGE_MARKS, "iy");
 const HAS_PAGE_MARK = new RegExp(`(?:^|\\f)[ \\t]*(?:${PAGE_MARKS})[ \\t]*(?:$|\\f)`, "im");
 const HEADING = /#{1,6}[ \t]+(\S.*)/y;
-// "第 10 條", "第十條之一", "第 10-1 條" and "Article 10", at the start of a line and not in the middle of a sentence.
-const ARTICLE = new RegExp(String.raw`(?:\*\*)?(第[ \t]*${NUMBER}+(?:[ \t]*[-－][ \t]*[0-9０-９]+)?[ \t]*[條条](?:[ \t]*之[ \t]*${NUMBER}+)?|Article[ \t]+\d+[A-Za-z]?)(?=$|[\s　:：.．*（(])`, "y");
 const CUE = /(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,]\d{3}[ \t]+-->/y;
 const TIME = /[[(【](?:(\d{1,3}):)?(\d{1,2}):([0-5]\d)(?:[.,]\d+)?[\])】]/y;
 
@@ -107,10 +105,10 @@ export const splitPassages = (markdown: string): Passage[] => {
     const article = at(ARTICLE, markdown, start);
     if (article) {
       close();
-      section = article[1];
+      section = withoutMarks(article[1]);
       fresh = true;
       // Only the number, and the text follows below.
-      if (/^[\s*:：.．　]*$/.test(markdown.slice(start + article[0].length, end))) continue;
+      if (/^[\s:：.．　]*$/.test(withoutMarks(markdown.slice(start + article[0].length, end)))) continue;
     }
     const cue = at(CUE, markdown, start);
     const time = cue ?? at(TIME, markdown, start);
