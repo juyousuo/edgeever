@@ -27,7 +27,9 @@ An agent is whoever calls the MCP tools or uses an API token. That includes the 
 
 The check is part of the transaction that writes. A mark that was set a moment before counts, and a request that touches one original among several notes changes none of them.
 
-A deleted file cannot come back with a transaction. While an agent deletes files, or notes with files for good, those notes therefore cannot become originals: a mark, a move or merge into a marked notebook, and a restored backup answer `original_text_busy` (409), and work again as soon as the deletion has ended. If the server stops in the middle of a deletion, that is after 15 minutes at the latest. So a mark that was accepted covers every file that the note has at that moment.
+A deleted file cannot come back with a transaction. So when an agent deletes files, or notes with files for good, the transaction takes the files from their notes first, and only then are they deleted from the storage. A file that has been taken never belongs to a note again. That is why a mark never has to wait for a deletion, and why a deletion that is still running, however long it takes, cannot reach a file of a note that is an original by then.
+
+If the storage does not answer, the deletion counts as done all the same. The file no longer belongs to any note, and EdgeEver tries again after an hour until it is gone. The table `deleted_files` lists what is still in the storage. When a person deletes, the files go first as before, and if the storage fails, everything stays as it was.
 
 Work that runs by itself counts as an agent as well, because no person decides about the note at that moment:
 
@@ -78,7 +80,7 @@ The fact index and its overviews hold decisions and findings. Originals never en
 
 - `text` is copied from the note, character by character. With `cut: true` the paragraph is longer than the 800 characters shown. Ask for the same `memoId` and `paragraph` to get all of it, up to 20,000 characters.
 - All words have to stand in one paragraph, or in the heading that it opens. Spaces, line breaks, Markdown marks and the case of A to Z make no difference. `wordsApart` names notes that hold all words, but not in one paragraph.
-- The number in a reference is found in every spelling: `第 10 條`, `第１０條`, `第十條` and `第一○條` are the same, and so are `第 10 條之 1`, `第十條之一` and `第 10-1 條`. This goes for 編, 章, 節, 條, 項, 款, 目 and 點, up to 9999. `第 10 條` also finds 第 10 條之 1, and never 第 110 條. A number ends where a reader sees it end: in `第十條之十**一**` it is 11, also in the `section`, while `第 10 條之 1[1]` and `第 3~5 條` are neither 第 10 條之 11 nor 第 35 條. Outside of references, `一千` and `1000` are different words, and so are `條` and `条`.
+- The number in a reference is found in every spelling: `第 10 條`, `第１０條`, `第十條` and `第一○條` are the same, and so are `第 10 條之 1`, `第十條之一` and `第 10-1 條`. This goes for 編, 章, 節, 條, 項, 款, 目 and 點, up to 9999. `第 10 條` also finds 第 10 條之 1, and never 第 110 條. A number ends where a reader sees it end: in `第十條之十**一**` it is 11, also in the `section`, while `第 10 條之 1[1]` and `第 3~5 條` are neither 第 10 條之 11 nor 第 35 條. A `query` with a reference is read as a reader sees it, so a piece that you copied with its link, Markdown or HTML finds the plain text too. Outside of references, `一千` and `1000` are different words, and so are `條` and `条`.
 - Without a `query`, `memoId` lists the paragraphs in order. `page`, `paragraph` and `second` narrow it down. A note that is not marked gives `not_original`, so an empty answer always means that an original was searched.
 - One answer reads up to 20 notes. `nextCursor` goes on from there.
 
