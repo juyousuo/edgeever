@@ -236,7 +236,7 @@ export const initiateResourceRestoreUpload = async (
 
   const uploadId = createId("upload");
   const filename = normalizeFilename(metadata.filename || "") || `${metadata.kind}-${metadata.id}`;
-  const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${Date.now()}-${filename}`;
+  const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${createId("blob")}-${filename}`;
   const destination = await resolveObjectStorage(context.env);
   const multipart = await destination.store.createMultipartUpload(
     objectKey,

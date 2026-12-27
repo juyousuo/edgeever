@@ -46,7 +46,7 @@ import { isTableMigrationPausedError } from "./database-errors";
 import { clampNumber, createId, isoNow, parseJsonArray } from "./entity-utils";
 import { notebookExists, workspaceInboxId } from "./notebook-service";
 import { softDeleteMemoStatements } from "./memo-trash-statements";
-import { explainOriginal, guarded, keepOriginals, keepOriginalsInPlace, keepOriginalsInTrash, notWhileDeleting, whileTrashIsNoOriginal } from "./original-texts";
+import { explainOriginal, guarded, keepOriginals, keepOriginalsInPlace, keepOriginalsInTrash } from "./original-texts";
 import { sha256 } from "./hash-utils";
 import { getRequiredString } from "./mcp-json-rpc";
 import {
@@ -65,7 +65,7 @@ import {
   shouldSnapshotMemoRevision as shouldSnapshotMemoRevisionService,
 } from "./memo-revision-service";
 import type { ImportSimilarityCheck } from "./memo-similarity-service";
-import { deleteStoredObjects } from "./object-storage";
+import { deleteFiles } from "./file-deletions";
 import { getAuditActor, getWorkspaceId } from "./request-auth";
 import {
   assertNotebookAccess,
@@ -742,21 +742,9 @@ export const deleteMemosRecord = async (
   const statements = keepOriginals(db, workspaceId, actor, uniqueMemoIds);
 
   if (permanent) {
-    return whileTrashIsNoOriginal(db, workspaceId, actor, uniqueMemoIds, async (hold) => {
-      const resourceRows = await db
-        .prepare(
-          `SELECT r.object_key, r.storage_config_id
-           FROM resources r
-           WHERE r.memo_id IN (${placeholders}) ${hold.sql}`
-        )
-        .bind(...uniqueMemoIds, ...hold.binds)
-        .all<{ object_key: string; storage_config_id: string }>();
-
-      if (resourceRows.results.length > 0) {
-        await deleteStoredObjects(env, resourceRows.results, hold);
-      }
-
+    return deleteFiles(env, actor, { sql: `FROM resources r WHERE r.memo_id IN (${placeholders})`, binds: uniqueMemoIds }, async (list) => {
       statements.push(
+        ...list,
         ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1 AND m.id IN (${placeholders})`, [workspaceId, ...uniqueMemoIds]),
         db.prepare(`DELETE FROM resources WHERE memo_id IN (${placeholders})`).bind(...uniqueMemoIds),
         db.prepare(`DELETE FROM memo_revisions WHERE memo_id IN (${placeholders})`).bind(...uniqueMemoIds),
@@ -903,7 +891,9 @@ export const restoreMemosRecord = async (
         .prepare(
           `UPDATE resources
            SET is_deleted = 0, deleted_at = NULL, updated_at = ?
-           WHERE memo_id = ? AND is_deleted = 1`
+           WHERE memo_id = ? AND is_deleted = 1 AND NOT EXISTS (
+             SELECT 1 FROM deleted_files f WHERE f.storage_config_id = resources.storage_config_id AND f.object_key = resources.object_key
+           )`
         )
         .bind(now, row.id),
       upsertMemoSearchDocumentStatement(db, row.id, row.title, row.content_text, tags.join(" ")),
@@ -914,7 +904,7 @@ export const restoreMemosRecord = async (
     );
   }
 
-  await guarded(db.batch([...statements, ...(inbox ? [notWhileDeleting(db)] : [])]));
+  await guarded(db.batch(statements));
   return uniqueMemoIds.length;
 };
 
@@ -954,31 +944,19 @@ export const emptyTrashMemosRecord = async (
     return 0;
   }
 
-  await whileTrashIsNoOriginal(db, workspaceId, actor, null, async (hold) => {
-    const resourceRows = await db
-      .prepare(
-        `SELECT r.object_key, r.storage_config_id
-         FROM resources r
-         INNER JOIN memos m ON m.id = r.memo_id
-         WHERE m.workspace_id = ? AND m.is_deleted = 1 ${hold.sql}`
-      )
-      .bind(workspaceId, ...hold.binds).all<{ object_key: string; storage_config_id: string }>();
-
-    if (resourceRows.results.length > 0) {
-      await deleteStoredObjects(env, resourceRows.results, hold);
-    }
-
-    await guarded(db.batch([
-      ...keepOriginalsInTrash(db, workspaceId, actor),
-      ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1`, [workspaceId]),
-      db.prepare(`UPDATE resources SET original_memo_id = NULL WHERE original_memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
-      db.prepare(`DELETE FROM resources WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
-      db.prepare(`DELETE FROM memo_revisions WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
-      db.prepare(`DELETE FROM memo_contents WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
-      db.prepare(`DELETE FROM memos WHERE workspace_id = ? AND is_deleted = 1`).bind(workspaceId),
-      auditStatement(db, actor.actorType, actor.actorId, "memo.trash_empty", "trash", "memos", { deleted }),
-    ]));
-  });
+  await deleteFiles(env, actor, {
+    sql: "FROM resources r INNER JOIN memos m ON m.id = r.memo_id WHERE m.workspace_id = ? AND m.is_deleted = 1", binds: [workspaceId],
+  }, async (list) => guarded(db.batch([
+    ...keepOriginalsInTrash(db, workspaceId, actor),
+    ...list,
+    ...await dropSavedIndexesForMemos(db, `m.workspace_id = ? AND m.is_deleted = 1`, [workspaceId]),
+    db.prepare(`UPDATE resources SET original_memo_id = NULL WHERE original_memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
+    db.prepare(`DELETE FROM resources WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
+    db.prepare(`DELETE FROM memo_revisions WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
+    db.prepare(`DELETE FROM memo_contents WHERE memo_id IN (SELECT id FROM memos WHERE workspace_id = ? AND is_deleted = 1)`).bind(workspaceId),
+    db.prepare(`DELETE FROM memos WHERE workspace_id = ? AND is_deleted = 1`).bind(workspaceId),
+    auditStatement(db, actor.actorType, actor.actorId, "memo.trash_empty", "trash", "memos", { deleted }),
+  ])));
 
   return deleted;
 };
@@ -1034,7 +1012,7 @@ export const moveMemosToNotebook = async (
     );
   }
 
-  await guarded(db.batch([...statements, notWhileDeleting(db)]));
+  await guarded(db.batch(statements));
   return uniqueMemoIds.length;
 };
 
@@ -1190,7 +1168,6 @@ export const mergeMemosRecord = async (
       sourceMemoIds: uniqueMemoIds,
     }),
     ...(commit?.after(newMemoId) ?? []),
-    notWhileDeleting(db),
   ]));
 
   const memo = await getMemoDetail(db, workspaceId, newMemoId);
@@ -1815,7 +1792,6 @@ export const updateMemoRecord = retryAtTableCutover(async (
         beforeTags: JSON.parse(current.tags_json), afterTags: tags },
     }),
     ...(commit?.after(id) ?? []),
-    ...(notebookId === current.notebook_id ? [] : [notWhileDeleting(db)]),
   ];
   if (currentTable && !commit?.fromRowPage) {
     const remaining = new Set(nextTable?.records.map(row => row.id));

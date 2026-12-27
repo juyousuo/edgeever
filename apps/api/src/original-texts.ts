@@ -2,7 +2,6 @@ import type { AuditActor } from "./api-context";
 import { AppError } from "./app-error";
 import { auditStatement } from "./audit";
 import { matchesDatabaseError } from "./database-errors";
-import { createId, isoNow } from "./entity-utils";
 import type { DatabaseAdapter, PreparedStatementAdapter } from "./storage-contract";
 
 /**
@@ -40,8 +39,8 @@ type Actor = Pick<AuditActor, "actorType" | "viaTool">;
 /** Whoever writes for a queued render, a sync or a public form: no person decides about this note at that moment. */
 export const unattended = <T extends Actor>(actor: T): T => ({ ...actor, viaTool: true });
 /** With a token, or through the tools with a person's sign-in, as the desktop app's agents and the assistant do. */
-const isAgent = (actor: Actor) => actor.actorType === "agent" || actor.viaTool === true;
-type Touched = { sql: string; binds: (string | null)[] };
+export const isAgent = (actor: Actor) => actor.actorType === "agent" || actor.viaTool === true;
+export type Touched = { sql: string; binds: (string | null)[] };
 
 /**
  * The guards below go first into the transaction that changes something. For an agent they
@@ -75,7 +74,7 @@ export const refuseOriginals = (db: DatabaseAdapter, workspaceId: string, actor:
 
 /** Before the trash is emptied. */
 export const keepOriginalsInTrash = (db: DatabaseAdapter, workspaceId: string, actor: Actor) => guard(db, actor, trash(workspaceId));
-/** Before a file is replaced, whichever note it belongs to by then. */
+/** Before a file is replaced or deleted, whichever note it belongs to by then. */
 export const keepOriginalFile = (db: DatabaseAdapter, actor: Actor, resourceId: string) => guard(db, actor, file(resourceId));
 
 /** Before these notes move to another notebook. A note that is marked itself stays an original anywhere. */
@@ -110,90 +109,8 @@ const below = (workspaceId: string, notebookId: string): Touched => ({
 export const keepOriginalsBelow = (db: DatabaseAdapter, workspaceId: string, actor: Actor, notebookId: string) => guard(db, actor, below(workspaceId, notebookId));
 export const refuseOriginalsBelow = (db: DatabaseAdapter, workspaceId: string, actor: Actor, notebookId: string) => refuse(db, actor, below(workspaceId, notebookId));
 
-/*
- * A deleted file does not come back when a transaction is rolled back, so a guard alone is not
- * enough where files go first. An agent's deletion therefore holds its notes and files while it
- * runs. It gets the hold only if none of them is an original. Whatever could make one of them an
- * original asks for holds in its own transaction and fails while there is one. So either the mark
- * is first and nothing is deleted, or the deletion is first and the mark waits for its end.
- */
-const HOLD = "delete_files_";
-const HOLD_END = "delete_files`";
-// Only a server that stopped half way leaves a hold behind. It is renewed long before it ends.
-const HOLD_MS = 15 * 60_000;
-const HELD_FILES_PER_CALL = 100;
-/** The id of the note or file that a row holds. */
-const HELD = "substr(l.name, length(l.owner_id) + 2)";
-
-export type FileHold = {
-  /** For a WHERE on resources r. An agent deletes only files that it holds, and not one that came in later. */
-  sql: string;
-  binds: string[];
-  /** How many files may go before the next call of keep, and what to call before each of these portions. */
-  portion?: number;
-  keep?: () => Promise<void>;
-};
-
-const holding = async <T>(db: DatabaseAdapter, actor: Actor, touched: Touched, ids: Touched, run: (hold: FileHold) => Promise<T>): Promise<T> => {
-  if (!isAgent(actor)) return run({ sql: "", binds: [] });
-  const owner = createId(HOLD.slice(0, -1));
-  const until = () => new Date(Date.now() + HOLD_MS).toISOString();
-  let renewed = Date.now();
-  // The row without an id says that the hold was given, also when there is no file.
-  const given = await db.prepare(
-    `INSERT INTO maintenance_leases (name, owner_id, acquired_at, expires_at)
-     SELECT ? || ':' || id, ?, ?, ? FROM (SELECT '' AS id UNION ALL ${ids.sql}) WHERE NOT EXISTS (${touched.sql})`,
-  ).bind(owner, owner, isoNow(), until(), ...ids.binds, ...touched.binds).run();
-  if (!given.meta.changes) throw refusal();
-  try {
-    return await run({
-      sql: "AND EXISTS (SELECT 1 FROM maintenance_leases l WHERE l.name = ? || ':' || r.id)", binds: [owner], portion: HELD_FILES_PER_CALL,
-      keep: async () => {
-        if (Date.now() - renewed < HOLD_MS / 3) return;
-        const now = Date.now();
-        const kept = await db.prepare("UPDATE maintenance_leases SET expires_at = ? WHERE name >= ? AND name < ? AND expires_at > ?")
-          .bind(until(), `${owner}:`, `${owner};`, isoNow()).run();
-        if (!kept.meta.changes) throw new AppError("delete_interrupted", "The deletion took too long and stopped. Start it again.", 409);
-        renewed = now;
-      },
-    });
-  } finally {
-    // One that stays because this fails ends by itself.
-    await db.prepare("DELETE FROM maintenance_leases WHERE name >= ? AND name < ? AND (owner_id = ? OR expires_at <= ?)")
-      .bind(HOLD, HOLD_END, owner, isoNow()).run().catch(() => undefined);
-  }
-};
-
-/** Deletes one stored file of a note. */
-export const whileFileIsNoOriginal = <T>(db: DatabaseAdapter, actor: Actor, resourceId: string, run: (hold: FileHold) => Promise<T>) =>
-  holding(db, actor, file(resourceId), { sql: "SELECT ?", binds: [resourceId] }, run);
-
-const inTrash = "m.workspace_id = ? AND m.is_deleted = 1";
-/** All of these notes and their files, if there is a file. */
-const withFiles = (condition: string, binds: string[]): Touched => {
-  const files = `SELECT r.id FROM memos m CROSS JOIN resources r ON r.memo_id = m.id WHERE ${condition}`;
-  return { sql: `SELECT m.id FROM memos m WHERE ${condition} AND EXISTS (${files}) UNION ALL ${files}`, binds: [...binds, ...binds, ...binds] };
-};
-/** Deletes notes in the trash for good, with their files. Without ids it is the whole trash. */
-export const whileTrashIsNoOriginal = <T>(db: DatabaseAdapter, workspaceId: string, actor: Actor, memoIds: string[] | null, run: (hold: FileHold) => Promise<T>) =>
-  memoIds
-    ? holding(db, actor, notes(workspaceId, memoIds), withFiles(`${inTrash} AND m.id IN (SELECT value FROM json_each(?))`, [workspaceId, JSON.stringify(memoIds)]), run)
-    : holding(db, actor, trash(workspaceId), withFiles(inTrash, [workspaceId]), run);
-
-/** Goes last into every transaction that can make a note an original: by a mark, by a move, by a merge or from a backup. */
-export const notWhileDeleting = (db: DatabaseAdapter): PreparedStatementAdapter => db.prepare(
-  `INSERT INTO original_text_guard (kept) SELECT NULL WHERE EXISTS (
-     SELECT 1 FROM maintenance_leases l CROSS JOIN memos m ON m.id = COALESCE((SELECT r.memo_id FROM resources r WHERE r.id = ${HELD}), ${HELD})
-     WHERE l.name >= ? AND l.name < ? AND l.expires_at > ? AND ${isOriginalSql("m")})`,
-).bind(HOLD, HOLD_END, isoNow());
-
 /** Says in words why a guarded transaction failed. */
-export const explainOriginal = (error: unknown) => {
-  if (matchesDatabaseError(error, /\boriginal_text_kept\b/)) return refusal();
-  return matchesDatabaseError(error, /\boriginal_text_guard\.kept\b/)
-    ? new AppError("original_text_busy", "Notes or files here are being deleted at this moment, so they cannot become an original text. Try again shortly.", 409)
-    : error;
-};
+export const explainOriginal = (error: unknown) => matchesDatabaseError(error, /\boriginal_text_kept\b/) ? refusal() : error;
 
 /** Runs a write with one of the guards. */
 export const guarded = async <T>(write: Promise<T>) => {
@@ -244,11 +161,10 @@ export const readOriginalState = async (db: DatabaseAdapter, workspaceId: string
 
 export const setMemoOriginal = async (db: DatabaseAdapter, workspaceId: string, memoId: string, original: boolean, actor: AuditActor): Promise<OriginalState> => {
   if (!await readOriginalState(db, workspaceId, memoId)) throw new AppError("not_found", "Memo not found", 404);
-  await guarded(db.batch([
+  await db.batch([
     await markOriginal(db, workspaceId, actor, { memoId }, original),
     auditStatement(db, actor.actorType, actor.actorId, original ? "memo.original_mark" : "memo.original_unmark", "memo", memoId, {}),
-    ...(original ? [notWhileDeleting(db)] : []),
-  ]));
+  ]);
   const state = await readOriginalState(db, workspaceId, memoId);
   if (!state) throw new AppError("not_found", "Memo not found", 404);
   return { marked: state.marked, original: state.original };

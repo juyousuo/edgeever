@@ -6,9 +6,10 @@ import type { AppContext, AppEnv, AuditActor } from "./api-context";
 import { AppError } from "./app-error";
 import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
 import { isoNow } from "./entity-utils";
+import { takeFiles } from "./file-deletions";
 import { apiError, badRequest, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
-import { guarded, keepOriginalFile, whileFileIsNoOriginal } from "./original-texts";
+import { guarded, isAgent, keepOriginalFile } from "./original-texts";
 import { getSharedWithMeResourceRow } from "./internal-share-service";
 import { getPendingResourceBlobRow } from "./pending-resource-service";
 import {
@@ -605,27 +606,38 @@ export const registerResourceRoutes = (
     }
 
     const actor = getAuditActor(context);
-    try {
-      await whileFileIsNoOriginal(context.env.storage.db, actor, resourceId, async () => {
-        const source = await resolveObjectStorage(context.env, resource.storage_config_id);
-        await source.store.delete(resource.object_key);
+    const logged = auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.delete", "resource", resourceId, {
+      memoId: resource.memo_id,
+      filename: resource.filename,
+      byteSize: resource.byte_size,
+    });
+    if (isAgent(actor)) {
+      const { db } = context.env.storage;
+      const now = isoNow();
+      try {
+        await takeFiles(context.env, { sql: "FROM resources r WHERE r.id = ?", binds: [resourceId] }, (list) => guarded(db.batch([
+          ...keepOriginalFile(db, actor, resourceId),
+          ...list,
+          // Also if it was in the trash with its note, because the note may have come back since.
+          db.prepare(`UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0`).bind(now, now, resourceId),
+          ...(resource.is_deleted ? [] : [logged]),
+        ])));
+      } catch (error) {
+        return appErrorResponse(context, error);
+      }
+      return context.json({ ok: true });
+    }
+    const source = await resolveObjectStorage(context.env, resource.storage_config_id);
+    await source.store.delete(resource.object_key);
 
-        if (!resource.is_deleted) {
-          const now = isoNow();
-          await context.env.storage.db.batch([
-            context.env.storage.db.prepare(
-              `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?`,
-            ).bind(now, now, resourceId),
-            auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.delete", "resource", resourceId, {
-              memoId: resource.memo_id,
-              filename: resource.filename,
-              byteSize: resource.byte_size,
-            }),
-          ]);
-        }
-      });
-    } catch (error) {
-      return appErrorResponse(context, error);
+    if (!resource.is_deleted) {
+      const now = isoNow();
+      await context.env.storage.db.batch([
+        context.env.storage.db.prepare(
+          `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?`,
+        ).bind(now, now, resourceId),
+        logged,
+      ]);
     }
     return context.json({ ok: true });
   });

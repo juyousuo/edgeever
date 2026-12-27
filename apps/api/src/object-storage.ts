@@ -57,7 +57,7 @@ export type ObjectStorageConfigRow = {
   is_active: number;
 };
 
-type ObjectStorageEnvironment = {
+export type ObjectStorageEnvironment = {
   storage: { db: DatabaseAdapter; resources: BlobStoreAdapter };
   EDGE_EVER_AUTH_PASSWORD?: string;
   EDGE_EVER_AUTH_PASSWORD_HASH?: string;
@@ -180,8 +180,6 @@ const OBJECT_DELETE_BATCH_SIZE = 1000;
 export const deleteStoredObjects = async (
   env: ObjectStorageEnvironment,
   resources: Array<{ storage_config_id?: string | null; object_key: string }>,
-  /** Smaller portions, and something to do before each of them. */
-  { portion = OBJECT_DELETE_BATCH_SIZE, keep }: { portion?: number; keep?: () => Promise<void> } = {},
 ) => {
   const groups = new Map<string, Set<string>>();
   for (const resource of resources) {
@@ -197,9 +195,8 @@ export const deleteStoredObjects = async (
   for (const [configId, uniqueKeys] of groups) {
     const objectKeys = Array.from(uniqueKeys);
     const { store } = await resolveObjectStorage(env, configId);
-    for (let index = 0; index < objectKeys.length; index += portion) {
-      await keep?.();
-      await store.delete(objectKeys.slice(index, index + portion));
+    for (let index = 0; index < objectKeys.length; index += OBJECT_DELETE_BATCH_SIZE) {
+      await store.delete(objectKeys.slice(index, index + OBJECT_DELETE_BATCH_SIZE));
     }
   }
 };

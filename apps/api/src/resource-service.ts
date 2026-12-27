@@ -11,7 +11,7 @@ import {
 } from "@edgeever/shared";
 import { format as formatContentType, parse as parseContentType } from "content-type";
 import { auditStatement } from "./audit";
-import type { AppContext, AuditActor, Bindings } from "./api-context";
+import type { AppContext, AuditActor } from "./api-context";
 import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
@@ -140,16 +140,6 @@ export const validateRestoredResourceMimeType = (kind: Resource["kind"], mimeTyp
     throw new AppError("unsupported_media_type", "Resource MIME type must contain a single valid media type.", 415);
   }
   if (kind === "image" && parsed.type !== "application/octet-stream") validateImageUpload(parsed.type, size);
-};
-
-export const deleteReleasedResourceObjects = async (
-  env: Bindings,
-  resources: { objectKey: string; storageConfigId: string }[],
-) => {
-  for (const resource of resources) {
-    const source = await resolveObjectStorage(env, resource.storageConfigId);
-    await source.store.delete(resource.objectKey).catch(() => undefined);
-  }
 };
 
 export const validateAttachmentUpload = (size: number) => {

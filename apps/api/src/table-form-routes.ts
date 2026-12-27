@@ -21,13 +21,13 @@ import { authenticateRequest } from "./auth-service";
 import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { isDemoModeEnabled } from "./demo-mode";
 import { createId, isoNow } from "./entity-utils";
+import { deleteReleasedFiles } from "./file-deletions";
 import { apiError, notFound } from "./http-errors";
 import { guarded, isOriginalSql, keepOriginals, unattended } from "./original-texts";
 import { getAuditActor, getWorkspaceId, requireUser } from "./request-auth";
 import {
   createAttachmentResource,
   createImageResource,
-  deleteReleasedResourceObjects,
   SUPPORTED_IMAGE_MIME_TYPES,
 } from "./resource-service";
 import {
@@ -189,7 +189,7 @@ const withdrawAttachments = async (c: AppContext, form: TableFormRow, rows: { id
       `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0`,
     ).bind(now, now, row.id)),
   ]));
-  await deleteReleasedResourceObjects(c.env, rows.map((row) => ({ objectKey: row.object_key, storageConfigId: row.storage_config_id })));
+  await deleteReleasedFiles(c.env, rows.map((row) => ({ objectKey: row.object_key, storageConfigId: row.storage_config_id })));
 };
 
 const retirePendingAttachments = async (c: AppContext, form: TableFormRow) => {

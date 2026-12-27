@@ -22,7 +22,7 @@ import type { ListMemosInput, ListMemosResult } from "./memo-list-service";
 import { notebookPreferenceUser } from "./notebook-service";
 import { readOriginalState, setMemoOriginal } from "./original-texts";
 import { getActorLabel, getAuditActor, getWorkspaceId, requireScopes } from "./request-auth";
-import { deleteReleasedResourceObjects } from "./resource-service";
+import { deleteReleasedFiles } from "./file-deletions";
 import {
   assertNotebookAccess,
   assertMemoNotebookWriteAccess,
@@ -514,7 +514,7 @@ export const registerMemoRoutes = (
       );
     }
     if (result.releasedResources?.length) {
-      await deleteReleasedResourceObjects(context.env, result.releasedResources);
+      await deleteReleasedFiles(context.env, result.releasedResources);
     }
     return context.json({ memo: result.memo });
   };

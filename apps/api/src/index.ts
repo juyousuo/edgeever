@@ -79,6 +79,7 @@ import {
 } from "./http-errors";
 import { audit } from "./audit";
 import { clampNumber, isoNow } from "./entity-utils";
+import { deleteFilesLeftOver } from "./file-deletions";
 import { acquireMaintenanceLease } from "./maintenance-lease";
 import {
   backfillSearchDocumentsBatch,
@@ -665,6 +666,9 @@ const worker = {
       ctx.waitUntil(refreshMemoFingerprints(runtimeEnv.storage.db, { memoLimit: 100 }).catch((error) => {
         console.warn("[similarity] scheduled fingerprint refresh failed", error);
       }));
+      ctx.waitUntil(deleteFilesLeftOver(runtimeEnv).catch((error) => {
+        console.warn("[files] scheduled deletion failed", error);
+      }));
       refreshFactOverviewsLater(runtimeEnv.storage.db, ctx);
     }
     if (!isDemoMode(runtimeEnv) || controller.cron !== (env.EDGE_EVER_DEMO_RESET_CRON || "0 19 * * *")) {
@@ -1135,6 +1139,10 @@ const resetDemoData = async (
       `SELECT object_key, storage_config_id FROM pending_resources WHERE storage_config_id IS NOT NULL`,
     ).all<{ object_key: string; storage_config_id: string }>();
     await deleteStoredObjects(env, pendingRows.results);
+    const deletedRows = await db.prepare(
+      `SELECT object_key, storage_config_id FROM deleted_files`,
+    ).all<{ object_key: string; storage_config_id: string }>();
+    await deleteStoredObjects(env, deletedRows.results);
     const publishImageRows = await db.prepare(
       `SELECT object_key, storage_config_id FROM publish_images`,
     ).all<{ object_key: string; storage_config_id: string }>();
@@ -1147,6 +1155,8 @@ const resetDemoData = async (
       db.prepare(`DELETE FROM memo_shares`),
       db.prepare(`DELETE FROM notebook_shares`),
       db.prepare(`DELETE FROM pending_resources`),
+      // The same keys are written again below.
+      db.prepare(`DELETE FROM deleted_files`),
       db.prepare(`DELETE FROM resource_download_tokens`),
       db.prepare(`DELETE FROM mobile_sync_changes`),
       db.prepare(`DELETE FROM memo_search_documents`),

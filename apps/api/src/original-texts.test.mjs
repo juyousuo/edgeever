@@ -4,15 +4,16 @@ import { globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEdgeEverClient } from "../../../packages/client/src/index.ts";
-import { parsePosterDocument, parseTableDocument, serializeTableDocument } from "@edgeever/shared";
+import { parsePosterDocument, serializeTableDocument } from "@edgeever/shared";
 import { restoreJsonMemos, restoreJsonNotebooks } from "./backup-service.ts";
 import { sha256 } from "./hash-utils.ts";
-import { callMcpTool, fetchEdgeEverApp, listWritingRoutes } from "./index.ts";
+import worker, { callMcpTool, fetchEdgeEverApp, listWritingRoutes } from "./index.ts";
 import { MCP_TOOLS } from "./mcp-tools.ts";
 import { createMemoRecord, deleteMemosRecord, emptyTrashMemosRecord, mergeMemosRecord, moveMemosToNotebook, restoreMemosRecord, updateMemoRecord } from "./memo-service.ts";
 import { refreshMemoFingerprints } from "./memo-similarity-service.ts";
 import { createNotebookRecord, restoreNotebookRecord, trashNotebookTree, updateNotebookRecord } from "./notebook-service.ts";
-import { isOriginalSql, notWhileDeleting, setMemoOriginal } from "./original-texts.ts";
+import { deleteFilesLeftOver, deleteReleasedFiles } from "./file-deletions.ts";
+import { isOriginalSql, setMemoOriginal } from "./original-texts.ts";
 import { createAttachmentResource } from "./resource-service.ts";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
 import { refreshFactOverviews } from "./table-fact-overview.ts";
@@ -683,8 +684,8 @@ describe("a mark and a deletion at the same time", () => {
     await api.markNotebook("nb_laws");
   });
 
-  /** The same storage, with something to do before each single step that goes to the database or deletes a file. */
-  const watched = (step) => {
+  /** The same storage, with something to do before each single step that goes to the database, and before files are deleted. */
+  const watched = (step, beforeFiles = step) => {
     const { db, resources } = api.storage;
     const wrap = (statement) => ({
       statement, bind: (...values) => wrap(statement.bind(...values)),
@@ -695,7 +696,7 @@ describe("a mark and a deletion at the same time", () => {
     return {
       ...api.storage,
       db: { prepare: (sql) => wrap(db.prepare(sql)), batch: async (statements) => { await step(); return db.batch(statements.map(({ statement }) => statement)); } },
-      resources: new Proxy(resources, { get: (store, key) => key === "delete" ? async (keys) => { await step(); return store.delete(keys); } : typeof store[key] === "function" ? store[key].bind(store) : store[key] }),
+      resources: new Proxy(resources, { get: (store, key) => key === "delete" ? async (keys) => { await beforeFiles(keys); return store.delete(keys); } : typeof store[key] === "function" ? store[key].bind(store) : store[key] }),
     };
   };
   const outcome = async (promise) => {
@@ -707,16 +708,33 @@ describe("a mark and a deletion at the same time", () => {
       return error.code;
     }
   };
-  const holds = () => api.sqlite.query("SELECT name FROM maintenance_leases WHERE name GLOB 'delete_files_*'").all();
+  /** What an agent asks for, on that storage. */
+  const request = (storage, method, path, body) => fetchEdgeEverApp(new Request(`https://notes.example.com${path}`, {
+    method, headers: { Authorization: "Bearer edgeever_token_agent", ...(body ? { "Content-Type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}),
+  }), { storage, EDGE_EVER_AUTH_PASSWORD: "configured", EDGE_EVER_RUNTIME: "self-hosted-bun" }, { waitUntil: () => undefined, passThroughOnException: () => undefined });
+  const listed = () => api.sqlite.query("SELECT object_key FROM deleted_files ORDER BY object_key").values().flat();
+  /** Every file that a note still has, with its bytes, or null for one that is gone from the storage. */
+  const filesOf = async (sql, ...binds) => Object.fromEntries(await Promise.all(api.sqlite.query(`SELECT r.id, r.object_key FROM resources r JOIN memos m ON m.id = r.memo_id WHERE r.is_deleted = 0 AND ${sql}`).all(...binds).map(async ({ id, object_key }) => {
+    const file = await api.storage.resources.get(object_key);
+    return [id, file ? await new Response(file.body).text() : null];
+  })));
+  /** Nothing that a note has is on the list of files to delete. */
+  const expectApart = (at) => expect({ at, both: api.sqlite.query("SELECT r.id FROM resources r JOIN deleted_files f ON f.storage_config_id = r.storage_config_id AND f.object_key = r.object_key WHERE r.is_deleted = 0").all() }).toEqual({ at, both: [] });
   const backupOf = (id, change) => ({ revisions: [], memo: {
     id, title: "Source", tags: [], isPinned: false, isArchived: false, sourceMemoIds: [], mergeSourceCount: 0, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
     contentMarkdown: "wording", contentJson: null, contentText: "wording", contentHash: "", revision: 1, ...change,
   } });
   const bookOf = (id, change) => ({ id, parentId: null, name: id, slug: id, icon: null, color: null, sortOrder: 0, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", ...change });
+  /** A file from a backup, which can have the id of one that was deleted. */
+  const restoreFile = async (memoId, id, text) => {
+    const body = new FormData();
+    body.set("metadata", JSON.stringify({ id, memoId, originalMemoId: null, kind: "attachment", mimeType: "text/plain", filename: "source.txt", byteSize: text.length, sha256: await sha256(text), width: null, height: null, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", archivePath: "resources/source.txt" }));
+    body.set("file", new File([text], "source.txt", { type: "text/plain" }));
+    expect((await api.send("PUT", `/api/v1/restores/json/resources/${id}`, body, "person")).status).toBe(200);
+  };
 
   const DELETIONS = {
-    "one file of a note": { notes: "live", run: (storage, { file }) => fetchEdgeEverApp(new Request(`https://notes.example.com/api/v1/resources/${file}`, { method: "DELETE", headers: { Authorization: "Bearer edgeever_token_agent" } }),
-      { storage, EDGE_EVER_AUTH_PASSWORD: "configured", EDGE_EVER_RUNTIME: "self-hosted-bun" }, { waitUntil: () => undefined, passThroughOnException: () => undefined }) },
+    "one file of a note": { notes: "live", run: (storage, { file }) => request(storage, "DELETE", `/api/v1/resources/${file}`) },
     "one file of a note in the trash": { notes: "trash", run: (storage, subject) => DELETIONS["one file of a note"].run(storage, subject) },
     "notes for good": { notes: "trash", run: (storage, { note, bare }) => deleteMemosRecord({ storage }, WORKSPACE, [note, bare], true, AGENT) },
     "the whole trash": { notes: "trash", run: (storage) => emptyTrashMemosRecord({ storage }, WORKSPACE, AGENT) },
@@ -734,86 +752,124 @@ describe("a mark and a deletion at the same time", () => {
       "a merge into originals": ({ note, bare }) => mergeMemosRecord(api.db, WORKSPACE, { memoIds: [note, bare], notebookId: "nb_laws" }, PERSON, "person"),
       "a backup of the note": ({ note, book }) => restoreJsonMemos(api.db, WORKSPACE, [backupOf(note, { notebookId: book, markedOriginal: true })]),
       "a backup that moves it": ({ note }) => restoreJsonMemos(api.db, WORKSPACE, [backupOf(note, { notebookId: "nb_laws" })]),
+      "a way through the trash": async ({ note }) => {
+        await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note], false, PERSON);
+        await restoreMemosRecord(api.db, WORKSPACE, [note], PERSON);
+        await setMemoOriginal(api.db, WORKSPACE, note, true, PERSON);
+      },
     },
     trash: {
       "another note of the same deletion restored and marked": async ({ bare }) => { await restoreMemosRecord(api.db, WORKSPACE, [bare], PERSON); await setMemoOriginal(api.db, WORKSPACE, bare, true, PERSON); },
       "the note restored and marked": async ({ note }) => { await restoreMemosRecord(api.db, WORKSPACE, [note], PERSON); await setMemoOriginal(api.db, WORKSPACE, note, true, PERSON); },
+      "a backup with the note and its file": async ({ note, book, file }) => {
+        await restoreJsonMemos(api.db, WORKSPACE, [backupOf(note, { notebookId: book, markedOriginal: true })]);
+        await restoreFile(note, file, "from the backup");
+      },
     },
     both: {
       "a mark on the notebook": ({ book }) => updateNotebookRecord(api.db, WORKSPACE, book, { markedOriginal: true }, PERSON),
-      "a mark on the notebook with a new name": ({ book }) => updateNotebookRecord(api.db, WORKSPACE, book, { markedOriginal: true, name: "Sources" }, PERSON),
       "a move of the notebook": ({ book }) => updateNotebookRecord(api.db, WORKSPACE, book, { parentId: "nb_laws" }, PERSON),
       "a backup of the notebook": ({ book }) => restoreJsonNotebooks(api.db, WORKSPACE, [bookOf(book, { markedOriginal: true })]),
-      "a backup that moves the notebook": ({ book }) => restoreJsonNotebooks(api.db, WORKSPACE, [bookOf(book, { parentId: "nb_laws" })]),
     },
+  };
+  /** A note with two files and one without, in a notebook of their own. */
+  const prepare = async (notes) => {
+    const { id: book } = await createNotebookRecord(api.db, WORKSPACE, { name: `Book ${++books}` }, PERSON);
+    const note = await api.add(book, "Source", "wording");
+    const bare = await api.add(book, "Without a file", "wording as well");
+    const { id: file } = await api.attach(note, `bytes ${books}`, `file ${books}.txt`);
+    await api.attach(note, `more bytes ${books}`, `more ${books}.txt`);
+    if (notes === "trash") await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note, bare], false, PERSON);
+    const own = `bytes ${books}`;
+    return {
+      book, note, bare, file,
+      originals: () => filesOf(isOriginalSql("m")),
+      stored: () => api.bytes([]).files.filter(([, text]) => text.endsWith(own)).length,
+    };
+  };
+  const tidy = async ({ book }) => {
+    api.sqlite.query("DELETE FROM original_memos").run();
+    await updateNotebookRecord(api.db, WORKSPACE, book, { markedOriginal: false, parentId: null }, PERSON);
+    await emptyTrashMemosRecord({ storage: api.storage }, WORKSPACE, PERSON);
   };
 
   for (const [name, { notes, run }] of Object.entries(DELETIONS)) {
+    const single = name.startsWith("one file");
     for (const [means, mark] of Object.entries({ ...MARKS[notes], ...MARKS.both })) {
-      test(`${name} and ${means}: one is first, whatever the moment`, async () => {
+      test(`${name} and ${means}: whatever the moment, an original keeps what it has`, async () => {
         const seen = new Set();
-        // Then the whole trash no longer has that note, and one file has nothing to do with another note.
-        const taken = name === "the whole trash" && means.endsWith("restored and marked");
-        const apart = name.startsWith("one file") && means.startsWith("another note");
         for (let moment = 1; ; moment++) {
-          const { id: book } = await createNotebookRecord(api.db, WORKSPACE, { name: `Book ${++books}` }, PERSON);
-          const note = await api.add(book, "Source", "wording");
-          const bare = await api.add(book, "Without a file", "wording as well");
-          const { id: file } = await api.attach(note, `bytes ${books}`, `file ${books}.txt`);
-          await api.attach(note, `more bytes ${books}`, `more ${books}.txt`);
-          if (notes === "trash") await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note, bare], false, PERSON);
-          const files = () => api.bytes([]).files.filter(([, text]) => text.endsWith(`bytes ${books}`));
-          // The originals among these notes, or the note that they were merged into, with all of the files.
-          const state = () => {
-            const originals = api.sqlite.query(`SELECT m.id FROM memos m WHERE (m.id IN (?1, ?2) OR m.source_memo_ids LIKE '%' || ?1 || '%') AND ${isOriginalSql("m")} ORDER BY m.id`).values(note, bare).flat();
-            return { ...api.bytes(originals), files: files(), rows: api.sqlite.query("SELECT id, memo_id, object_key, is_deleted FROM resources WHERE filename LIKE ? ORDER BY id").all(`% ${books}.txt`) };
-          };
+          const subject = await prepare(notes);
           let step = 0;
           let marked;
           let after;
+          let stored;
           let meddling;
           const deleted = await outcome(run(watched(() => {
-            if (++step === moment) meddling = (async () => { marked = await outcome(mark({ note, bare, book })); after = state(); })();
+            if (++step === moment) meddling = (async () => { marked = await outcome(mark(subject)); after = await subject.originals(); stored = subject.stored(); expectApart(`step ${moment}`); })();
             return meddling;
-          }), { note, bare, file }));
+          }), subject));
           await meddling;
+          const at = `step ${moment}: mark ${marked}, deletion ${deleted}`;
+          expect({ at, listed: listed() }).toEqual({ at, listed: [] });
           if (step < moment) {
             // The deletion alone, without a mark.
-            expect({ deleted, files: files().length }).toEqual({ deleted: "done", files: name.startsWith("one file") ? 1 : 0 });
+            expect({ deleted, files: subject.stored() }).toEqual({ deleted: "done", files: single ? 1 : 0 });
             break;
           }
-          const at = `at step ${moment}: mark ${marked}, deletion ${deleted}`;
-          // A mark that was set keeps all that was there at that moment. Otherwise the deletion was first and is complete.
-          if (marked === "done") {
-            if (!apart && !taken || means.startsWith("the note")) expect({ at, ...state() }).toEqual({ at, ...after });
-            // And a refused deletion has deleted nothing at all.
-            if (deleted === "original_text") expect({ at, files: files().length }).toEqual({ at, files: 2 });
-          } else if (!taken) expect({ at, files: files().length }).toEqual({ at, files: name.startsWith("one file") ? 1 : 0 });
-          expect({ at, known: ["done original_text", "original_text_busy done", "done done", "missing_memos done", "not_found done", "done missing_memos"].includes(`${marked} ${deleted}`) }).toEqual({ at, known: true });
-          seen.add(`${marked} ${deleted}`);
-          expect(holds()).toEqual([]);
-          // For the next moment nothing of this one is left in the trash.
-          api.sqlite.query("DELETE FROM original_memos").run();
-          await updateNotebookRecord(api.db, WORKSPACE, book, { markedOriginal: false, parentId: null }, PERSON);
-          await emptyTrashMemosRecord({ storage: api.storage }, WORKSPACE, PERSON);
+          // From the mark on, every file of an original is there, to the end and with the same bytes.
+          expect({ at, files: await subject.originals() }).toEqual({ at, files: after });
+          // Only what was deleted before the mark is not there: a note from the trash shows such a file again.
+          const gone = Object.keys(after).filter((id) => after[id] === null);
+          expect({ at, gone }).toEqual({ at, gone: gone.length && deleted === "done" && ["a way through the trash", "the note restored and marked"].includes(means) ? [subject.file] : [] });
+          // A refused deletion has deleted nothing. A mark never waits: it only finds no note any more where the deletion was first.
+          if (deleted === "original_text") expect({ at, stored: subject.stored() }).toEqual({ at, stored });
+          expect({ at, known: ["done original_text", "done done", "missing_memos done", "not_found done", "done missing_memos"].includes(`${marked} ${deleted}`) }).toEqual({ at, known: true });
+          seen.add(deleted);
+          await tidy(subject);
         }
-        // Both orders have happened.
-        expect([...seen]).toContain(taken || apart ? "done done" : "done original_text");
-        if (!apart) expect([...seen]).toContain("original_text_busy done");
+        seen.delete("missing_memos");
+        // Both orders have happened, unless the deletion then has nothing to do with the original.
+        const apart = means.startsWith("another note") && single || name === "the whole trash" && !(means in MARKS.both);
+        expect([...seen].sort()).toEqual(apart ? ["done"] : ["done", "original_text"]);
       });
     }
+
+    test(`${name}: a deletion that hangs for hours does not touch what has become an original meanwhile`, async () => {
+      try {
+        for (const [means, mark] of Object.entries({ ...MARKS[notes], ...MARKS.both, ...(notes === "trash" ? {} : { "a backup with the note and its file": MARKS.trash["a backup with the note and its file"] }) })) {
+          const subject = await prepare(notes);
+          const { promise: hang, resolve: release } = Promise.withResolvers();
+          const { promise: begun, resolve: begin } = Promise.withResolvers();
+          const deletion = outcome(run(watched(() => undefined, () => { begin(); return hang; }), subject));
+          await begun;
+          // Its files are off the notes already, and the storage still has them.
+          expect({ means, stored: subject.stored(), listed: listed().length }).toEqual({ means, stored: 2, listed: single ? 1 : 2 });
+          setSystemTime(new Date(Date.now() + 5 * 60 * 60_000));
+          const marked = await outcome(mark(subject));
+          expect({ means, known: ["done", "missing_memos", "not_found"].includes(marked) }).toEqual({ means, known: true });
+          const after = await subject.originals();
+          expectApart(means);
+          expect({ means, gone: Object.values(after).includes(null) }).toEqual({ means, gone: false });
+          release();
+          expect(await deletion).toBe("done");
+          expect({ means, files: await subject.originals() }).toEqual({ means, files: after });
+          expect({ means, stored: subject.stored(), listed: listed() }).toEqual({ means, stored: single ? 1 : 0, listed: [] });
+          await tidy(subject);
+          setSystemTime();
+        }
+      } finally {
+        setSystemTime();
+      }
+    });
   }
 
   test("an original that a person puts in the trash meanwhile keeps its file, whatever the moment", async () => {
     const seen = new Set();
     for (let moment = 1; ; moment++) {
-      const { id: book } = await createNotebookRecord(api.db, WORKSPACE, { name: `Book ${++books}` }, PERSON);
-      const note = await api.add(book, "Draft", "wording");
-      await api.attach(note, `draft ${books}`, `draft ${books}.txt`);
-      await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note], false, PERSON);
+      const draft = await prepare("trash");
       const source = await api.add("nb_laws", "Source", "wording");
       await api.attach(source, `source ${books}`, `source ${books}.txt`);
-      const before = api.bytes([source]);
       let step = 0;
       const deleted = await outcome(emptyTrashMemosRecord({ storage: watched(async () => {
         if (++step === moment) await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [source], false, PERSON);
@@ -822,144 +878,219 @@ describe("a mark and a deletion at the same time", () => {
         expect(deleted).toBe("done");
         break;
       }
-      expect({ moment, ...api.bytes([source]).files.filter(([, text]) => text === `source ${books}`) }).toEqual({ moment, ...before.files.filter(([, text]) => text === `source ${books}`) });
-      expect(api.sqlite.query("SELECT COUNT(*) AS count FROM resources WHERE memo_id = ?").get(source)).toEqual({ count: 1 });
-      seen.add(deleted);
+      // Refused as a whole, so the files of the other notes are still there as well.
+      expect({ moment, deleted, others: draft.stored() }).toEqual({ moment, deleted, others: deleted === "done" ? 0 : 2 });
       await restoreMemosRecord(api.db, WORKSPACE, [source], PERSON);
-      await emptyTrashMemosRecord({ storage: api.storage }, WORKSPACE, PERSON);
+      expect(Object.values(await filesOf("m.id = ?", source))).toEqual([`source ${books}`]);
+      seen.add(deleted);
+      await tidy(draft);
     }
-    // It is done only where the original comes after the last write.
-    expect([...seen]).toEqual(["original_text", "done"]);
+    expect([...seen].sort()).toEqual(["done", "original_text"]);
   });
 
-  test("a file that comes in after the deletion has begun is not deleted unasked", async () => {
-    const notes = [await api.add("nb_work", "Without a file", "wording"), await api.add("nb_work", "Without one as well", "wording")];
-    await deleteMemosRecord({ storage: api.storage }, WORKSPACE, notes, false, PERSON);
-    let begun = false;
-    const deleted = await outcome(deleteMemosRecord({ storage: watched(async () => {
-      if (begun || !holds().length) return;
-      begun = true;
-      await restoreMemosRecord(api.db, WORKSPACE, notes, PERSON);
-      await api.attach(notes[0], "came in later", "later.txt");
-      await setMemoOriginal(api.db, WORKSPACE, notes[0], true, PERSON);
-      await deleteMemosRecord({ storage: api.storage }, WORKSPACE, notes, false, PERSON);
-    }) }, WORKSPACE, notes, true, AGENT));
-    expect({ begun, deleted, kept: api.bytes([]).files.filter(([, text]) => text === "came in later").length }).toEqual({ begun: true, deleted: "original_text", kept: 1 });
+  test("a note that comes back meanwhile never has a file that is being deleted, whatever the moment", async () => {
+    for (const name of ["one file of a note in the trash", "notes for good", "the whole trash"]) {
+      for (let moment = 1; ; moment++) {
+        const subject = await prepare("trash");
+        let step = 0;
+        let back = "";
+        const deleted = await outcome(DELETIONS[name].run(watched(async () => {
+          if (++step === moment) back = await outcome(restoreMemosRecord(api.db, WORKSPACE, [subject.note], PERSON));
+          expectApart(`${name}, step ${step} of ${moment}`);
+        }), subject));
+        expect({ name, moment, listed: listed() }).toEqual({ name, moment, listed: [] });
+        if (step < moment) break;
+        if (back === "done" && api.sqlite.query("SELECT is_deleted FROM memos WHERE id = ?").get(subject.note)?.is_deleted === 0) {
+          await setMemoOriginal(api.db, WORKSPACE, subject.note, true, PERSON);
+          const files = await subject.originals();
+          // The one file that was deleted alone shows again only if it was deleted before the note came back.
+          expect({ name, moment, deleted, gone: Object.keys(files).filter((id) => files[id] === null).filter((id) => id !== subject.file || name !== "one file of a note in the trash") }).toEqual({ name, moment, deleted, gone: [] });
+        }
+        await tidy(subject);
+      }
+    }
   });
 
-  const filled = async (count) => {
-    const { id: book } = await createNotebookRecord(api.db, WORKSPACE, { name: `Book ${++books}` }, PERSON);
-    const note = await api.add(book, "Source", "wording");
-    const own = `held in ${books}: `;
-    for (let index = 0; index < count; index++) await api.attach(note, `${own}${index}`, `held ${index}.txt`);
-    await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note], false, PERSON);
-    const left = () => api.bytes([note]).files.filter(([, text]) => text.startsWith(own)).length;
-    return { book, note, left };
-  };
-  /** Deletes for good, and says before which portion of the files something is to happen. */
-  const slowly = (note, before) => {
-    let portion = 0;
-    const storage = watched(() => undefined);
-    const { resources } = storage;
-    storage.resources = new Proxy(resources, { get: (store, key) => key === "delete" ? async (keys) => { await before(++portion); return store.delete(keys); } : store[key] });
-    return outcome(deleteMemosRecord({ storage }, WORKSPACE, [note], true, AGENT));
-  };
-  const minutes = (count) => setSystemTime(new Date(Date.now() + count * 60_000));
+  test("files are told apart by their storage as well, and by their workspace", async () => {
+    const subject = await prepare("trash");
+    const [{ object_key: key }] = api.sqlite.query("SELECT object_key FROM resources WHERE id = ?").all(subject.file);
+    // The same key in another storage is another file.
+    api.sqlite.query("INSERT INTO deleted_files VALUES ('elsewhere', ?, '2026-01-01', '2999-01-01')").run(key);
+    api.sqlite.exec(`
+      INSERT INTO memos (id, workspace_id, notebook_id, title, is_deleted) VALUES ('memo_apart', 'ws_other', 'nb_theirs', 'Apart', 1);
+      INSERT INTO resources (id, memo_id, object_key, kind) VALUES ('res_apart', 'memo_apart', 'apart', 'attachment');
+    `);
+    await restoreMemosRecord(api.db, WORKSPACE, [subject.note], PERSON);
+    expect(Object.keys(await filesOf("m.id = ?", subject.note))).toContain(subject.file);
+    // Released, but only the one in the other storage.
+    api.sqlite.query("UPDATE resources SET is_deleted = 1 WHERE id = ?").run(subject.file);
+    await deleteReleasedFiles({ storage: api.storage }, [{ objectKey: key, storageConfigId: "elsewhere" }]);
+    expect({ stored: subject.stored(), listed: listed() }).toEqual({ stored: 2, listed: [key] });
 
-  test("a long deletion keeps its hold, and stops when it has lost it", async () => {
+    await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [subject.note], false, PERSON);
+    const all = [];
+    await emptyTrashMemosRecord({ storage: watched(() => undefined, (keys) => { all.push(...keys); }) }, WORKSPACE, AGENT);
+    expect({ files: all.length, other: all.includes("apart"), stored: subject.stored(), listed: listed() }).toEqual({ files: 2, other: false, stored: 0, listed: [key] });
+    api.sqlite.exec("DELETE FROM deleted_files");
+  });
+
+  test("a file that is deleted once more is logged once, and a request that has saved does not fail for its files", async () => {
+    const logged = (id) => api.sqlite.query("SELECT COUNT(*) AS count FROM audit_events WHERE action = 'resource.delete' AND entity_id = ?").get(id).count;
+    const subject = await prepare("live");
+    for (const _ of [1, 2]) expect(await outcome(DELETIONS["one file of a note"].run(api.storage, subject))).toBe("done");
+    expect({ logged: logged(subject.file), stored: subject.stored() }).toEqual({ logged: 1, stored: 1 });
+    const broken = { ...api.storage, db: { prepare: () => { throw new Error("database unavailable"); } } };
+    await deleteReleasedFiles({ storage: broken }, [{ objectKey: "key", storageConfigId: "builtin" }]);
+  });
+
+  test("files that a storage could not delete are on a list and go later, and not with a note that comes back", async () => {
     try {
-      const long = await filled(250);
-      const answers = [];
-      expect(await slowly(long.note, async (portion) => {
-        minutes(7);
-        answers.push([portion, await outcome(api.markNotebook(long.book))]);
-      })).toBe("done");
-      expect(answers).toEqual([[1, "original_text_busy"], [2, "original_text_busy"], [3, "original_text_busy"]]);
-      expect(long.left()).toBe(0);
-      expect(await outcome(api.markNotebook(long.book))).toBe("done");
+      const subject = await prepare("live");
+      const other = await prepare("trash");
+      let down = true;
+      const storage = watched(() => undefined, () => { if (down) throw new Error("storage unavailable"); });
+      // The request itself is done: the files are off the notes.
+      expect(await outcome(DELETIONS["one file of a note"].run(storage, subject))).toBe("done");
+      expect(await outcome(DELETIONS["notes for good"].run(storage, other))).toBe("done");
+      expect(api.bytes([other.note, other.bare]).places).toEqual([]);
+      expect({ listed: listed().length, stored: [subject.stored(), other.stored()] }).toEqual({ listed: 3, stored: [2, 2] });
+      // One storage that stays away does not keep the files in another one.
+      api.sqlite.query("INSERT INTO deleted_files VALUES ('gone', 'elsewhere', '2026-01-01', '2026-01-01')").run();
+      expect(api.sqlite.query("SELECT COUNT(*) AS count FROM deleted_files WHERE due_at > ?").get(new Date().toISOString())).toEqual({ count: 3 });
 
-      // A single request that hangs for longer than that: the mark can come in, and no other file goes.
-      const lost = await filled(150);
-      expect(await slowly(lost.note, async (portion) => {
-        expect(portion).toBe(1);
-        minutes(16);
-      })).toBe("delete_interrupted");
-      expect(lost.left()).toBe(50);
-      expect(holds()).toEqual([]);
+      await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [subject.note], false, PERSON);
+      await restoreMemosRecord(api.db, WORKSPACE, [subject.note], PERSON);
+      await setMemoOriginal(api.db, WORKSPACE, subject.note, true, PERSON);
+      const kept = await subject.originals();
+      expect(Object.keys(kept)).not.toContain(subject.file);
+      expect(Object.values(kept)).toContain(`more bytes ${books - 1}`);
+
+      // Not before its time, and then until it works.
+      down = false;
+      await deleteFilesLeftOver({ storage });
+      expect(listed()).toHaveLength(4);
+      setSystemTime(new Date(Date.now() + 61 * 60_000));
+      down = true;
+      await deleteFilesLeftOver({ storage });
+      expect(listed()).toHaveLength(4);
+      setSystemTime(new Date(Date.now() + 61 * 60_000));
+      down = false;
+      await deleteFilesLeftOver({ storage });
+      expect({ listed: listed(), stored: [subject.stored(), other.stored()] }).toEqual({ listed: ["elsewhere"], stored: [1, 0] });
+      expect(await subject.originals()).toEqual(kept);
+      api.sqlite.query("DELETE FROM deleted_files").run();
+      await tidy(subject);
     } finally {
       setSystemTime();
     }
   });
 
-  test("what a stopped server left behind ends by itself, and holds only its own notes", async () => {
-    try {
-      const { book, note } = await filled(1);
-      const other = await filled(1);
-      const hang = new Promise(() => undefined);
-      void slowly(note, () => hang);
-      while (!holds().length) await Bun.sleep(1);
-      expect(await outcome(api.markNotebook(book))).toBe("original_text_busy");
-      expect(await outcome(api.markNotebook(other.book))).toBe("done");
-      minutes(14);
-      expect(await outcome(api.markNotebook(book))).toBe("original_text_busy");
-      minutes(2);
-      expect(await outcome(api.markNotebook(book))).toBe("done");
-      expect(holds().length).toBeGreaterThan(0);
-      // The next deletion clears it away.
-      const last = await filled(1);
-      expect(await slowly(last.note, () => undefined)).toBe("done");
-      expect(holds()).toEqual([]);
-    } finally {
-      setSystemTime();
+  test("what a stopped server has left is deleted by the next one, more than one portion of it", async () => {
+    const subject = await prepare("trash");
+    api.sqlite.query("INSERT INTO resources (id, memo_id, object_key, kind) SELECT 'res_many_' || value, ?, 'many/' || value, 'attachment' FROM json_each(?)").run(subject.note, JSON.stringify(Array.from({ length: 1500 }, (_, index) => index)));
+    void DELETIONS["notes for good"].run(watched(() => undefined, () => new Promise(() => undefined)), subject);
+    while (!listed().length) await Bun.sleep(1);
+    expect(listed()).toHaveLength(1502);
+    const portions = [];
+    const storage = watched(() => undefined, (keys) => { portions.push(keys.length); });
+    await deleteFilesLeftOver({ storage });
+    expect(listed()).toHaveLength(502);
+    await deleteFilesLeftOver({ storage });
+    expect({ portions, listed: listed(), stored: subject.stored() }).toEqual({ portions: [1000, 502], listed: [], stored: 0 });
+    // One request deletes all of its files itself.
+    const next = await prepare("trash");
+    api.sqlite.query("INSERT INTO resources (id, memo_id, object_key, kind) SELECT 'res_many_' || value, ?, 'many/' || value, 'attachment' FROM json_each(?)").run(next.note, JSON.stringify(Array.from({ length: 1500 }, (_, index) => index)));
+    portions.length = 0;
+    expect(await outcome(DELETIONS["notes for good"].run(storage, next))).toBe("done");
+    expect({ portions, listed: listed(), stored: next.stored() }).toEqual({ portions: [1000, 502], listed: [], stored: 0 });
+  });
+
+  test("a person's deletion goes as before: files first, and everything stays if the storage fails", async () => {
+    const subject = await prepare("trash");
+    await api.markNotebook(subject.book);
+    const list = [];
+    let down = true;
+    const storage = watched(() => { list.push(...listed()); }, () => { if (down) throw new Error("storage unavailable"); });
+    await expect(deleteMemosRecord({ storage }, WORKSPACE, [subject.note], true, PERSON)).rejects.toThrow("storage unavailable");
+    await expect(emptyTrashMemosRecord({ storage }, WORKSPACE, PERSON)).rejects.toThrow("storage unavailable");
+    expect({ places: api.bytes([subject.note]).places, stored: subject.stored() }).toEqual({ places: [{ id: subject.note, notebook_id: subject.book, is_deleted: 1 }], stored: 2 });
+    down = false;
+    expect(await deleteMemosRecord({ storage }, WORKSPACE, [subject.note], true, PERSON)).toBe(1);
+    expect({ list, stored: subject.stored() }).toEqual({ list: [], stored: 0 });
+  });
+
+  test("a file that a saved note no longer uses is deleted, but not after it has come back with its note", async () => {
+    for (const comesBack of [false, true]) {
+      const note = await api.add("nb_work", "Note", "wording");
+      const { id: file } = await api.attach(note, `released ${comesBack}`, "released.txt");
+      const { promise: hang, resolve: release } = Promise.withResolvers();
+      const { promise: begun, resolve: begin } = Promise.withResolvers();
+      // As the transaction of the save leaves it.
+      const files = [{ objectKey: api.sqlite.query("SELECT object_key FROM resources WHERE id = ?").get(file).object_key, storageConfigId: "builtin" }];
+      api.sqlite.query("UPDATE resources SET is_deleted = 1 WHERE id = ?").run(file);
+      if (comesBack) {
+        await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note], false, PERSON);
+        await restoreMemosRecord(api.db, WORKSPACE, [note], PERSON);
+        await setMemoOriginal(api.db, WORKSPACE, note, true, PERSON);
+      }
+      const deletion = deleteReleasedFiles({ storage: watched(() => undefined, () => { begin(); return hang; }) }, files);
+      if (!comesBack) {
+        await begun;
+        await deleteMemosRecord({ storage: api.storage }, WORKSPACE, [note], false, PERSON);
+        await restoreMemosRecord(api.db, WORKSPACE, [note], PERSON);
+        await setMemoOriginal(api.db, WORKSPACE, note, true, PERSON);
+      }
+      const after = await filesOf("m.id = ?", note);
+      expect(after).toEqual(comesBack ? { [file]: "released true" } : {});
+      release();
+      await deletion;
+      expect(await filesOf("m.id = ?", note)).toEqual(after);
+      expect(listed()).toEqual([]);
     }
   });
 
-  test("a note from the trash that would come back among originals, and a table from a backup, wait as well", async () => {
-    const hold = (id) => api.sqlite.query("INSERT INTO maintenance_leases (name, owner_id, acquired_at, expires_at) VALUES (?, 'delete_files_1', '', '2999')").run(`delete_files_1:${id}`);
-    const release = () => api.sqlite.query("DELETE FROM maintenance_leases WHERE owner_id = 'delete_files_1'").run();
-    const { book, note } = await filled(1);
-    await trashNotebookTree(api.db, WORKSPACE, book, PERSON, { restricted: false, readableNotebookIds: [], writableNotebookIds: [], defaultWrite: true });
-    const inbox = api.sqlite.query("SELECT id FROM notebooks WHERE slug = 'inbox' AND workspace_id = ?").get(WORKSPACE).id;
-    hold(note);
-    expect(await outcome(api.markNotebook(inbox))).toBe("done");
-    expect(await outcome(restoreMemosRecord(api.db, WORKSPACE, [note], PERSON))).toBe("original_text_busy");
-    release();
-    expect(await outcome(restoreMemosRecord(api.db, WORKSPACE, [note], PERSON))).toBe("done");
-    await api.markNotebook(inbox, false);
-
-    const sheet = await api.add("nb_work", "Sheet", table([{ topic: "a" }]));
-    const { memo } = (await api.send("GET", `/api/v1/memos/${sheet}`, undefined, "person")).body;
-    const send = (id, body) => api.send("POST", `/api/v1/restores/json/tables/${id}`, body, "person");
-    const publish = async () => {
-      const id = crypto.randomUUID();
-      const { records, ...header } = parseTableDocument(table([{ topic: "a" }]));
-      expect((await send(id, { action: "start", memo: { ...memo, contentMarkdown: "", contentText: "", contentJson: null, markedOriginal: true }, snapshots: 1 })).status).toBe(200);
-      expect((await send(id, { action: "snapshot", ordinal: 0, revision: null, table: { header: { ...header, records: [] }, rowCount: 1 } })).status).toBe(200);
-      expect((await send(id, { action: "rows", ordinal: 0, rows: records.map((record, position) => ({ ...record, position: position + 1 })) })).status).toBe(200);
-      return send(id, { action: "publish" });
+  test("both servers delete what is left by themselves", async () => {
+    const left = async (sqlite, resources) => {
+      await resources.put("left/over", new Blob(["bytes"]));
+      sqlite.query("INSERT INTO deleted_files VALUES ('builtin', 'left/over', '2026-01-01', '2026-01-01')").run();
+      return async () => ({ listed: sqlite.query("SELECT COUNT(*) AS count FROM deleted_files").get().count, stored: Boolean(await resources.get("left/over")) });
     };
-    hold(sheet);
-    expect(await publish()).toMatchObject({ status: 409, body: { error: { code: "original_text_busy" } } });
-    release();
-    expect((await publish()).status).toBe(200);
-    expect((await api.send("GET", `/api/v1/memos/${sheet}/original`)).body).toEqual({ marked: true, original: true });
-  });
+    const cloud = await left(api.sqlite, api.storage.resources);
+    const work = [];
+    const run = (cron) => worker.scheduled({ cron }, { DB: api.db, RESOURCES: api.storage.resources }, { waitUntil: (promise) => work.push(promise) });
+    await run("15 1 * * *");
+    await Promise.all(work);
+    expect(await cloud()).toEqual({ listed: 1, stored: true });
+    await run("*/5 * * * *");
+    await Promise.all(work);
+    expect(await cloud()).toEqual({ listed: 0, stored: false });
 
-  test("a failed deletion leaves the notes to try again, and no hold", async () => {
-    const { book, note, left } = await filled(2);
-    await expect(slowly(note, () => { throw new Error("storage unavailable"); })).rejects.toThrow("storage unavailable");
-    expect({ holds: holds(), left: left(), places: api.bytes([note]).places }).toEqual({ holds: [], left: 2, places: [{ id: note, notebook_id: book, is_deleted: 1 }] });
-    expect(await slowly(note, () => undefined)).toBe("done");
-    expect(left()).toBe(0);
-  });
-
-  test("a person deletes without a hold, and nothing asks for one", async () => {
-    const { note, book, left } = await filled(1);
-    await api.markNotebook(book);
-    const during = [];
-    const storage = watched(() => { during.push(...holds()); });
-    expect(await deleteMemosRecord({ storage }, WORKSPACE, [note], true, PERSON)).toBe(1);
-    expect({ during, left: left() }).toEqual({ during: [], left: 0 });
-    await api.db.batch([notWhileDeleting(api.db)]);
-  });
+    const directory = mkdtempSync(join(tmpdir(), "edgeever-left-over-"));
+    const probe = Bun.serve({ port: 0, fetch: () => new Response() });
+    const { port } = probe;
+    await probe.stop(true);
+    const server = Bun.spawn(["bun", "scripts/self-hosted-server.mjs"], {
+      cwd: join(import.meta.dir, "../../.."), stdout: "pipe", stderr: "inherit",
+      env: { PATH: process.env.PATH, HOME: directory, EDGE_EVER_DATA_DIR: directory, EDGE_EVER_HOST: "127.0.0.1", PORT: String(port), EDGE_EVER_ALLOW_UNAUTHENTICATED: "true" },
+    });
+    let sqlite;
+    try {
+      let output = "";
+      const decoder = new TextDecoder();
+      for await (const part of server.stdout) {
+        output += decoder.decode(part);
+        if (output.includes("listening on")) break;
+      }
+      sqlite = new Database(join(directory, "edgeever.sqlite"));
+      sqlite.exec("PRAGMA busy_timeout = 5000");
+      const own = await left(sqlite, createSelfHostedStorageAdapter(sqlite, join(directory, "resources")).resources);
+      while ((await own()).listed) await Bun.sleep(100);
+      expect(await own()).toEqual({ listed: 0, stored: false });
+    } finally {
+      sqlite?.close();
+      server.kill();
+      await server.exited;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

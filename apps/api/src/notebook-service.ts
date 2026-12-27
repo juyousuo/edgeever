@@ -4,7 +4,7 @@ import { AppError } from "./app-error";
 import { auditStatement } from "./audit";
 import { createId, isoNow, slugify } from "./entity-utils";
 import { softDeleteMemoStatements } from "./memo-trash-statements";
-import { guarded, keepOriginalNotebookInPlace, keepOriginalsBelow, markOriginal, notWhileDeleting, refuseOriginalsBelow } from "./original-texts";
+import { guarded, keepOriginalNotebookInPlace, keepOriginalsBelow, markOriginal, refuseOriginalsBelow } from "./original-texts";
 import { memoNotebookAccessSql, notebookAccessBinds, notebookIdsBind, notebookInListSql, type NotebookAccess } from "./token-notebook-access";
 import type { DatabaseAdapter } from "./storage-contract";
 import { isInboxNotebook, workspaceInboxId } from "./workspace-provisioning";
@@ -279,15 +279,13 @@ export const updateNotebookRecord = async (
     ...(preference ? [preference] : []),
     ...(markedOriginal === undefined ? [] : [await markOriginal(db, workspaceId, actor, { notebookId: id }, markedOriginal)]),
   ];
-  const becomesOriginal = markedOriginal || (input.parentId ?? null) !== null;
   if (settings.length && Object.keys(metadata).length === 0) {
-    await guarded(db.batch([
+    await db.batch([
       ...settings,
       db.prepare(`INSERT INTO mobile_sync_changes (workspace_id, entity_type, entity_id, operation)
         VALUES (?, 'notebook', ?, 'upsert')`).bind(workspaceId, id),
       auditStatement(db, actor.actorType, actor.actorId, "notebook.update", "notebook", id, input),
-      ...(becomesOriginal ? [notWhileDeleting(db)] : []),
-    ]));
+    ]);
     return { ...current, ...(preference ? { hiddenFromAllNotes } : {}), ...(markedOriginal === undefined ? {} : { markedOriginal }) };
   }
 
@@ -326,7 +324,6 @@ export const updateNotebookRecord = async (
         input.textColor === undefined ? current.textColor : input.textColor,
         input.colorTarget ?? current.colorTarget ?? "icon", Number(input.isBold ?? current.isBold ?? false), Number(input.iconInverted ?? current.iconInverted ?? false), Number(input.rowInverted ?? current.rowInverted ?? false), now, id, workspaceId),
     auditStatement(db, actor.actorType, actor.actorId, "notebook.update", "notebook", id, input),
-    ...(becomesOriginal ? [notWhileDeleting(db)] : []),
   ]));
 
   const notebook = await getNotebook(db, workspaceId, id, undefined, userId);

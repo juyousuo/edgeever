@@ -2,6 +2,7 @@ import { backfillMemoTitleFeed } from "../apps/api/src/memo-title-backfill.ts";
 import { runOnlineTableMigration } from "../apps/api/src/table-storage-migration.ts";
 import { backfillSearchDocumentsBatch } from "../apps/api/src/memo-search-index.ts";
 import { refreshMemoFingerprints } from "../apps/api/src/memo-similarity-service.ts";
+import { deleteFilesLeftOver } from "../apps/api/src/file-deletions.ts";
 import { readSharedMemoMarkdown } from "../apps/api/src/table-memo-storage.ts";
 import { Database } from "bun:sqlite";
 import { mkdir, readdir, readFile } from "node:fs/promises";
@@ -168,6 +169,8 @@ let migrationTimer;
 let migrationTick;
 let searchBackfillTimer;
 let searchBackfillTick;
+let leftOverTimer;
+let leftOverTick;
 const migrateTables = () => {
   migrationTick = runOnlineTableMigration(storage.db).then(
     (state) => { if (!shuttingDown && (state.phase !== "active" || state.backfillPending)) migrationTimer = setTimeout(migrateTables, 1000); },
@@ -191,13 +194,21 @@ const backfillSearchIndex = () => {
     },
   );
 };
+// As the Worker's cron does.
+const deleteLeftOver = () => {
+  leftOverTick = deleteFilesLeftOver(env)
+    .catch((error) => console.warn("[self-hosted] deleting left over files failed", error))
+    .then(() => { if (!shuttingDown) leftOverTimer = setTimeout(deleteLeftOver, 5 * 60_000); });
+};
 migrationTimer = setTimeout(migrateTables, 1000);
 searchBackfillTimer = setTimeout(backfillSearchIndex, 1500);
+leftOverTimer = setTimeout(deleteLeftOver, 2000);
 const shutdown = async (signal) => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(migrationTimer);
   clearTimeout(searchBackfillTimer);
+  clearTimeout(leftOverTimer);
   console.log(`[self-hosted] received ${signal}; shutting down`);
 
   let forceStopTimer;
@@ -212,6 +223,7 @@ const shutdown = async (signal) => {
     await Promise.race([stopped, forcedStop]);
     await migrationTick;
     await searchBackfillTick;
+    await leftOverTick;
     sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     sqlite.close();
     console.log("[self-hosted] shutdown complete");

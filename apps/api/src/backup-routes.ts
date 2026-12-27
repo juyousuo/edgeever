@@ -22,7 +22,7 @@ import { z } from "zod";
 import type { Hono } from "hono";
 import type { AppContext, AppEnv } from "./api-context";
 import { AppError } from "./app-error";
-import { isoNow, parseJsonArray } from "./entity-utils";
+import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { apiError, badRequest, conflict, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
 import { AI_PROMPT_SELECT_COLUMNS, mapAiPromptTemplateRow, type AiPromptTemplateRow } from "./ai-prompt-service";
@@ -609,7 +609,7 @@ export const registerBackupRoutes = (
     validateRestoredResourceMimeType(metadata.kind, mimeType, file.size);
 
     const filename = normalizeFilename(metadata.filename || file.name) || `${metadata.kind}-${metadata.id}`;
-    const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${Date.now()}-${filename}`;
+    const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${createId("blob")}-${filename}`;
     const bytes = new Uint8Array(await file.arrayBuffer());
     const foreignResource = await context.env.storage.db.prepare(
       `SELECT r.id FROM resources r INNER JOIN memos m ON m.id = r.memo_id

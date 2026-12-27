@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { callMcpTool } from "../apps/api/src/index.ts";
-import { deleteMemosRecord, emptyTrashMemosRecord, moveMemosToNotebook } from "../apps/api/src/memo-service.ts";
+import { deleteFilesLeftOver } from "../apps/api/src/file-deletions.ts";
+import { deleteMemosRecord, emptyTrashMemosRecord, moveMemosToNotebook, restoreMemosRecord } from "../apps/api/src/memo-service.ts";
 import { setMemoOriginal } from "../apps/api/src/original-texts.ts";
 import { openLocalD1 } from "./fixtures/local-d1.mjs";
 
@@ -65,35 +66,50 @@ test("deleting an empty notebook looks only around it", async () => {
   await expect(call("delete_notebook", { notebookId: "laws" })).rejects.toMatchObject({ code: "notebook_not_empty" });
 });
 
-test("a mark waits for a deletion that is running, and the deletion for none", async () => {
+test("a deletion takes the files from the notes first, and a mark does not wait for it", async () => {
   const { db } = local;
   const agent = { actorType: "agent", actorId: "tok", viaTool: true };
   const files = (ids) => ids.map((id) => db.prepare("INSERT INTO resources (id, memo_id, object_key, kind) VALUES (?, ?, ?, 'attachment')").bind(`res_${id}`, id, `key_${id}`));
   const code = (promise) => promise.then(() => "done", (error) => error.code ?? String(error));
+  const count = async (table) => (await db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).first()).count;
   const deleted = [];
   let during = () => undefined;
   const env = { storage: { db, resources: { delete: async (keys) => { await during(); deleted.push(...keys); } } } };
 
-  await db.batch([...files(["memo_100", "memo_101", "memo_102", "law_01"]), db.prepare("UPDATE memos SET is_deleted = 1 WHERE id IN ('memo_100', 'memo_101')")]);
+  await db.batch([
+    ...files(["memo_100", "memo_101", "memo_102", "memo_103", "memo_104", "memo_105", "law_01"]),
+    db.prepare("UPDATE memos SET is_deleted = 1 WHERE id IN ('memo_100', 'memo_101', 'memo_103')"),
+    db.prepare("INSERT INTO deleted_files VALUES ('builtin', 'key_memo_105', '2026-01-01', '2026-01-01')"),
+  ]);
   const answers = [];
   during = async () => {
-    answers.push(await code(db.batch([db.prepare("INSERT INTO original_memos VALUES ('memo_103')")])));
-    await db.prepare("UPDATE memos SET is_deleted = 0 WHERE id = 'memo_100'").run();
-    answers.push(await code(setMemoOriginal(db, "ws", "memo_100", true, agent)), await code(moveMemosToNotebook(db, "ws", ["memo_100"], "laws", agent, "agent")), await code(moveMemosToNotebook(db, "ws", ["memo_102"], "laws", agent, "agent")));
-    await db.prepare("UPDATE memos SET is_deleted = 1 WHERE id = 'memo_100'").run();
+    expect((await db.prepare("SELECT object_key FROM deleted_files ORDER BY object_key").all()).results.map((row) => row.object_key)).toEqual(["key_memo_100", "key_memo_105"]);
+    await restoreMemosRecord(db, "ws", ["memo_103"], agent);
+    answers.push(await code(setMemoOriginal(db, "ws", "memo_103", true, agent)), await code(moveMemosToNotebook(db, "ws", ["memo_102"], "laws", agent, "agent")));
   };
   expect(await deleteMemosRecord(env, "ws", ["memo_100"], true, agent)).toBe(1);
-  expect(answers).toEqual(["done", "original_text_busy", "original_text_busy", "done"]);
-  expect(deleted).toEqual(["key_memo_100"]);
+  expect({ answers, deleted }).toEqual({ answers: ["done", "done"], deleted: ["key_memo_100"] });
+  // A listed file does not come back with its note.
+  await db.batch(["memo_104", "memo_105"].flatMap((id) => [db.prepare("UPDATE memos SET is_deleted = 1 WHERE id = ?").bind(id), db.prepare("UPDATE resources SET is_deleted = 1 WHERE memo_id = ?").bind(id)]));
+  await restoreMemosRecord(db, "ws", ["memo_104", "memo_105"], agent);
+  expect((await db.prepare("SELECT memo_id FROM resources WHERE is_deleted = 0 ORDER BY memo_id").all()).results.map((row) => row.memo_id)).toEqual(["law_01", "memo_101", "memo_102", "memo_103", "memo_104"]);
 
-  during = () => undefined;
+  during = () => { throw new Error("storage unavailable"); };
   const { queries, rowsRead, rowsWritten } = await local.measure(() => emptyTrashMemosRecord(env, "ws", agent));
-  expect(deleted).toEqual(["key_memo_100", "key_memo_101"]);
   // It looks at the trash and what belongs to it, and at none of the other notes.
   expect({ queries: queries < 25, rowsRead: rowsRead < 150, rowsWritten: rowsWritten < 60 }).toEqual({ queries: true, rowsRead: true, rowsWritten: true });
+  expect({ deleted, listed: await count("deleted_files") }).toEqual({ deleted: ["key_memo_100"], listed: 2 });
+  during = () => undefined;
+  await deleteFilesLeftOver(env);
+  await db.prepare("UPDATE deleted_files SET due_at = '2026-01-01'").run();
+  await deleteFilesLeftOver(env);
+  expect({ deleted, listed: await count("deleted_files") }).toEqual({ deleted: ["key_memo_100", "key_memo_105", "key_memo_101"], listed: 0 });
+
   await db.prepare("UPDATE memos SET is_deleted = 1 WHERE id = 'law_01'").run();
   expect(await code(emptyTrashMemosRecord(env, "ws", agent))).toBe("original_text");
   expect(await code(deleteMemosRecord(env, "ws", ["law_01"], true, agent))).toBe("original_text");
-  expect(deleted).toHaveLength(2);
-  expect((await db.prepare("SELECT COUNT(*) AS count FROM maintenance_leases").first()).count).toBe(0);
+  expect({ deleted: deleted.length, listed: await count("deleted_files") }).toEqual({ deleted: 3, listed: 0 });
+  // With nothing to do, a look at the list costs next to nothing.
+  const idle = await local.measure(() => deleteFilesLeftOver(env));
+  expect({ queries: idle.queries, rowsRead: idle.rowsRead < 5 }).toEqual({ queries: 1, rowsRead: true });
 });
