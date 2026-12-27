@@ -1,0 +1,54 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { callMcpTool } from "../apps/api/src/index.ts";
+import { openLocalD1 } from "./fixtures/local-d1.mjs";
+
+const auth = {
+  kind: "agent", actorType: "agent", actorId: "tok", username: "agent", displayName: null,
+  scopes: ["read:memos", "write:memos", "read:notebooks", "write:notebooks"], workspaceId: "ws", role: "member", notebookAccess: null,
+};
+let local;
+let call;
+beforeAll(async () => {
+  local = await openLocalD1();
+  const { db } = local;
+  call = (tool, args) => local.measure(() => callMcpTool({ env: { storage: { db, resources: {} } }, get: (key) => (key === "auth" ? auth : undefined) }, auth, tool, args));
+  const notes = Array.from({ length: 660 }, (_, index) => index < 60
+    ? { id: `law_${String(index).padStart(2, "0")}`, notebook: "laws", text: `${index === 59 ? "第一百十條" : "第 11 條"}\n設計規定。\n\n第 200 條\n${"文字。".repeat(200)}` }
+    : { id: `memo_${index}`, notebook: "nb", text: "第 110 條 設計規定" });
+  await db.batch([
+    db.prepare("INSERT INTO workspaces (id, name, is_personal) VALUES ('ws', 'Test', 1)"),
+    db.prepare("INSERT INTO notebooks (id, workspace_id, name, sort_order, created_at, updated_at) VALUES ('nb', 'ws', 'Notes', 0, '', ''), ('laws', 'ws', 'Laws', 0, '', ''), ('empty', 'ws', 'Empty', 0, '', '')"),
+    db.prepare("INSERT INTO original_notebooks VALUES ('laws')"),
+    db.prepare("INSERT INTO memos (id, workspace_id, notebook_id, title) SELECT json_extract(value, '$.id'), 'ws', json_extract(value, '$.notebook'), 'Note' FROM json_each(?)").bind(JSON.stringify(notes)),
+    db.prepare("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) SELECT json_extract(value, '$.id'), '{}', json_extract(value, '$.text'), 'hash' FROM json_each(?)").bind(JSON.stringify(notes)),
+  ]);
+}, 60_000);
+afterAll(() => local?.dispose());
+
+test("the database picks the notes that hold an article, whatever its spelling", async () => {
+  const { result, queries, rowsRead } = await call("find_original_passages", { query: "第 110 條" });
+  expect(result).toMatchObject({ passages: [{ memoId: "law_59", section: "第一百十條" }] });
+  // Without that, the first twenty notes would come back empty, with a cursor.
+  expect(result).not.toHaveProperty("nextCursor");
+  expect(queries).toBe(1);
+  // The originals, and none of the other notes.
+  expect(rowsRead).toBeLessThan(400);
+});
+
+test("a question with many references is not more than D1 takes", async () => {
+  const query = Array.from({ length: 8 }, (_, index) => `第 ${1010 + index} 條第 ${110 + index} 項`).join(" ");
+  expect((await call("find_original_passages", { query })).result).toEqual({ passages: [] });
+});
+
+test("one page of one note does not read the others", async () => {
+  const { result, rowsRead } = await call("find_original_passages", { memoId: "law_59", paragraph: 2 });
+  expect(result.passages).toHaveLength(1);
+  expect(rowsRead).toBeLessThan(12);
+});
+
+test("deleting an empty notebook looks only around it", async () => {
+  const { result, rowsRead } = await call("delete_notebook", { notebookId: "empty" });
+  expect(result).toMatchObject({ deleted: true });
+  expect(rowsRead).toBeLessThan(100);
+  await expect(call("delete_notebook", { notebookId: "laws" })).rejects.toMatchObject({ code: "notebook_not_empty" });
+});

@@ -3,6 +3,7 @@ import {
 } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { isOriginalSql, ORIGINALS_SQL } from "./original-texts";
+import { holdsWords, NUMBER, placeOf, readWords, type Word, wordsSql } from "./original-words";
 import type { DatabaseAdapter } from "./storage-contract";
 import { memoNotebookAccessSql, notebookAccessBinds, type NotebookAccess } from "./token-notebook-access";
 
@@ -44,9 +45,8 @@ const PAGE_MARKS = [
 const PAGE_MARK = new RegExp(PAGE_MARKS, "iy");
 const HAS_PAGE_MARK = new RegExp(`(?:^|\\f)[ \\t]*(?:${PAGE_MARKS})[ \\t]*(?:$|\\f)`, "im");
 const HEADING = /#{1,6}[ \t]+(\S.*)/y;
-const CJK_NUMBER = "[0-9０-９零〇一二三四五六七八九十百千]+";
-// "第 10 條", "第十條之一" and "Article 10", at the start of a line and not in the middle of a sentence.
-const ARTICLE = new RegExp(String.raw`(?:\*\*)?(第[ \t]*${CJK_NUMBER}[ \t]*[條条](?:[ \t]*之[ \t]*${CJK_NUMBER})?|Article[ \t]+\d+[A-Za-z]?)(?=$|[\s　:：.．*（(])`, "y");
+// "第 10 條", "第十條之一", "第 10-1 條" and "Article 10", at the start of a line and not in the middle of a sentence.
+const ARTICLE = new RegExp(String.raw`(?:\*\*)?(第[ \t]*${NUMBER}+(?:[ \t]*[-－][ \t]*[0-9０-９]+)?[ \t]*[條条](?:[ \t]*之[ \t]*${NUMBER}+)?|Article[ \t]+\d+[A-Za-z]?)(?=$|[\s　:：.．*（(])`, "y");
 const CUE = /(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,]\d{3}[ \t]+-->/y;
 const TIME = /[[(【](?:(\d{1,3}):)?(\d{1,2}):([0-5]\d)(?:[.,]\d+)?[\])】]/y;
 
@@ -126,23 +126,11 @@ export const splitPassages = (markdown: string): Passage[] => {
   return passages;
 };
 
-// The same in SQL and here: ASCII case, spaces, line breaks and Markdown marks make no difference.
-const IGNORED = [" ", "\n", "\r", "\t", "　", "\u00a0", "*", "_", "`", "~", "\\"];
-const IGNORED_RUN = /[ \n\r\t　\u00a0*_`~\\]+/g;
-const fold = (text: string) => text.replace(IGNORED_RUN, "").replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-const foldSql = (column: string) =>
-  `lower(${IGNORED.reduce((sql, character) => `replace(${sql}, char(${character.charCodeAt(0)}), '')`, column)})`;
-
 /** The slice to show, around the first of the words, and never in the middle of a character. */
-const show = (text: string, words: string[], length: number) => {
+const show = (text: string, words: Word[], length: number) => {
   if (text.length <= length) return { text };
-  const first = words[0];
-  let from = 0;
-  if (first) {
-    // Walks to the same place in the text itself.
-    for (let left = fold(text).indexOf(first); from < text.length && left > 0; from++) if (!IGNORED.includes(text[from])) left--;
-    from = Math.min(Math.max(0, from - Math.floor(length / 4)), text.length - length);
-  }
+  const first = words.length ? placeOf(text, words[0]) : 0;
+  const from = Math.min(Math.max(0, first - Math.floor(length / 4)), text.length - length);
   const whole = (index: number) => (/[\uDC00-\uDFFF]/.test(text[index] ?? "") ? index + 1 : index);
   return { text: text.slice(whole(from), whole(from + length)), cut: true as const };
 };
@@ -179,7 +167,9 @@ export const findOriginalPassages = async (db: DatabaseAdapter, workspaceId: str
   page?: number | null; paragraph?: number | null; second?: number | null;
   limit: number; cursor?: string | null; notebookAccess?: NotebookAccess;
 }) => {
-  const words = (options.query ?? "").split(/\s+/).map(fold).filter(Boolean).slice(0, WORD_LIMIT);
+  const words = readWords(options.query ?? "", WORD_LIMIT);
+  const holds = holdsWords(words);
+  const asked = wordsSql(words, "c.content_markdown");
   const place = [options.page, options.paragraph, options.second].some((value) => value !== null && value !== undefined);
   if (!words.length && !options.memoId) throw new AppError("invalid_params", "Pass a query, a memoId or both", 400);
   if (place && !options.memoId) throw new AppError("invalid_params", "page, paragraph and second need a memoId", 400);
@@ -201,11 +191,11 @@ export const findOriginalPassages = async (db: DatabaseAdapter, workspaceId: str
      FROM marked CROSS JOIN memos m ON m.id = marked.id CROSS JOIN memo_contents c ON c.memo_id = m.id
      WHERE m.workspace_id = ? AND m.is_deleted = 0 ${access?.restricted ? `AND ${memoNotebookAccessSql("m.notebook_id", access, "read")}` : ""}
        ${options.notebookId ? "AND m.notebook_id IN (SELECT id FROM below)" : ""} ${after ? "AND m.id >= ?" : ""}
-       ${words.map(() => `AND instr(${foldSql("c.content_markdown")}, ?) > 0`).join(" ")}
+       ${asked.sql}
      ORDER BY m.id LIMIT ${NOTES_PER_CALL + 1}`,
   ).bind(
     options.notebookId ?? "", workspaceId, options.memoId ?? workspaceId, workspaceId, ...(access?.restricted ? notebookAccessBinds(access, "read") : []),
-    ...(after ? [after.memoId] : []), ...words,
+    ...(after ? [after.memoId] : []), ...asked.binds,
   ).all<Row>()).results;
 
   if (options.memoId && !rows.length) {
@@ -241,8 +231,7 @@ export const findOriginalPassages = async (db: DatabaseAdapter, workspaceId: str
       if (options.second != null && (!begun || passage.second !== begun.second)) continue;
       const text = row.content_markdown.slice(passage.start, passage.end);
       // A heading counts as part of the passage that it opens.
-      const folded = fold(`${passage.opensSection ? passage.section : ""}\n${text}`);
-      if (!words.every((word) => folded.includes(word))) continue;
+      if (!holds(`${passage.opensSection ? passage.section : ""}\n${text}`)) continue;
       found = true;
       if (after && row.id === after.memoId && passage.paragraph <= after.paragraph) continue;
       if (passages.length === options.limit) {
@@ -258,7 +247,7 @@ export const findOriginalPassages = async (db: DatabaseAdapter, workspaceId: str
       });
     }
     if (nextCursor) break;
-    if (!found && words.length && !place) apart.push({ memoId: row.id, title: row.title });
+    if (!found && words.length && !place && holds(row.content_markdown)) apart.push({ memoId: row.id, title: row.title });
   }
   return {
     passages,

@@ -388,7 +388,7 @@ const MCP_TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        query: { type: "string", minLength: 1, description: "Words that must all stand in one paragraph, or in the heading that it opens. Spaces, line breaks and ASCII case make no difference. Needed without memoId." },
+        query: { type: "string", minLength: 1, description: "Words that must all stand in one paragraph, or in the heading that it opens. Spaces, line breaks and ASCII case make no difference, nor does the way a number is written in a reference: 第 10 條 also finds 第十條. Needed without memoId." },
         memoId: { type: "string", minLength: 1, description: "Only this note. Without a query, its paragraphs in order." },
         notebookId: { type: "string", minLength: 1, description: "Only this notebook and those below it." },
         page: { type: "integer", minimum: 0, description: "Only this page of memoId." },
@@ -401,7 +401,7 @@ const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "mark_original_texts",
-    description: "Mark a notebook, with everything below it, or one note as original text whose wording must stay as it is, such as laws, contracts and official letters. From then on agents can read, quote and add originals, and change titles and tags, but not change their text or files, move them out, merge or delete them. People still can. Originals stay out of the fact index and its overviews. Mark only what the user asked for: only a person can take a mark off, on the site.",
+    description: "Mark a notebook, with everything below it, or one note as original text whose wording must stay as it is, such as laws, contracts and official letters. From then on agents can read, quote and add originals, and change titles and tags, but not change their text or files, move them out, merge or delete them, or delete a marked notebook. People still can. Originals stay out of the fact index and its overviews. Mark only what the user asked for: only a person can take a mark off, on the site.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
