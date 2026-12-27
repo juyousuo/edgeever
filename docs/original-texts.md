@@ -19,11 +19,19 @@ An agent is whoever calls the MCP tools or uses an API token. That includes the 
 | Agents can | Agents cannot (`original_text`, 403) |
 |---|---|
 | Read, search and quote originals | Change the text, or restore an earlier version of it |
-| Add notes and files | Replace or delete files |
+| Add notes, files and notebooks | Replace, rename or delete files |
 | Change titles and tags | Move them out of the marked notebook |
 | Bring them back from the trash | Merge or trash them, or empty a trash that holds one |
+| | Delete a notebook that is marked, stands below a marked one or holds an original, also if it is empty or the original is in the trash |
+| | Have a poster drawn again, because the result is saved into it |
 
 The check is part of the transaction that writes. A mark that was set a moment before counts, and a request that touches one original among several notes changes none of them.
+
+Work that runs by itself counts as an agent as well, because no person decides about the note at that moment:
+
+- A sync with a connected service does not write into an original. The link shows a conflict, and a person can take the change over for that note. The rest of the sync goes on.
+- A public form is closed while its table is an original.
+- A poster that was queued for drawing before the mark is not saved.
 
 People can do all of this on the site as before. The protection is against agents that tidy up, not against you. If you want a law to stay as it is, do not edit it either.
 
@@ -67,7 +75,8 @@ The fact index and its overviews hold decisions and findings. Originals never en
 ```
 
 - `text` is copied from the note, character by character. With `cut: true` the paragraph is longer than the 800 characters shown. Ask for the same `memoId` and `paragraph` to get all of it, up to 20,000 characters.
-- All words have to stand in one paragraph, or in the heading that it opens. Spaces, line breaks, Markdown marks and the case of A to Z make no difference. Other spellings do: `第十條` and `第 10 條` are different words. `wordsApart` names notes that hold all words, but not in one paragraph.
+- All words have to stand in one paragraph, or in the heading that it opens. Spaces, line breaks, Markdown marks and the case of A to Z make no difference. `wordsApart` names notes that hold all words, but not in one paragraph.
+- The number in a reference is found in every spelling: `第 10 條`, `第１０條`, `第十條` and `第一○條` are the same, and so are `第 10 條之 1`, `第十條之一` and `第 10-1 條`. This goes for 編, 章, 節, 條, 項, 款, 目 and 點, up to 9999. `第 10 條` also finds 第 10 條之 1, and never 第 110 條. Outside of references, `一千` and `1000` are different words, and so are `條` and `条`.
 - Without a `query`, `memoId` lists the paragraphs in order. `page`, `paragraph` and `second` narrow it down. A note that is not marked gives `not_original`, so an empty answer always means that an original was searched.
 - One answer reads up to 20 notes. `nextCursor` goes on from there.
 
@@ -77,7 +86,7 @@ No AI model is involved. The places are worked out from the note's own text whil
 |---|---|
 | `paragraph` | Always there. Counted through the note from 1, without headings and page marks. It belongs to `revision`: after an edit the numbers can be others. |
 | `page` | A line of its own that says that a page starts: `## Page 12`, `## 第 12 頁`, `<!-- page 12 -->`, `[Page 12]`, `【第 12 頁】`, or form feeds if there is none of these. |
-| `section` | The heading above, or an article number at the start of a line: `第 12 條`, `第 12 條之 1`, `Article 12`. |
+| `section` | The heading above, or an article number at the start of a line: `第 12 條`, `第 12 條之 1`, `第 12-1 條`, `Article 12`. |
 | `second` | The time in front of a line of a transcript, such as `[00:12:30]`, or the times of SRT and VTT subtitles. |
 
 A bare `Page 12` or `12` is ignored, because it is usually the foot of the page that ends there. So when you turn a PDF into a note, put `## Page 12` in front of the text of each page. Without page marks there is no `page`, and nothing is guessed.
