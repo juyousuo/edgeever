@@ -71,11 +71,13 @@ export const readNumber = (text: string) => {
 // width, inline HTML and both ends of a link. <sup> is not among them, because 1<sup>2</sup> is a footnote.
 const TAGS = "a|b|big|code|del|em|font|i|ins|kbd|mark|s|small|span|strike|strong|u";
 const WIDTHLESS = "\\u00ad\\u200b-\\u200d\\u2060\\ufeff";
-const MARK = `(?:[*_\`\\\\${WIDTHLESS}]|~~|\\+\\+|</?(?:${TAGS}|${TAGS.toUpperCase()})(?:[ \\t][^<>\\n]{0,200})?>`
-  + String.raw`|\[(?=[^\[\]\\\n]{1,200}\]\()|\]\([^()\n]{0,500}\))`;
+const MARK = `(?:[*_\`\\\\${WIDTHLESS}]|~~|\\+\\+|</?(?:${TAGS}|${TAGS.toUpperCase()})(?:[ \\t][^<>\\n]{0,1000})?>`
+  + String.raw`|\[(?=(?:[^\[\]\\\n]|\n(?!\s*\n)){1,200}\]\()|\]\((?:[^()\n]|\([^()\n]{0,200}\)){0,1000}\))`;
 const MARKS = new RegExp(`${MARK}+`, "g");
+/** What a reader sees of a whole text. */
+const seen = (text: string) => text.replace(MARKS, "");
 /** For a piece of a match below. It can end inside a link, and then the start of that link is no mark by itself. */
-export const withoutMarks = (text: string) => text.replace(MARKS, "").replaceAll("[", "");
+export const withoutMarks = (text: string) => seen(text).replaceAll("[", "");
 const GAP = `(?:[ \\n\\r\\t　\\u00a0]|${MARK})`;
 const compact = (text: string) => withoutMarks(text).replace(/[ \n\r\t　\u00a0]+/g, "");
 
@@ -110,31 +112,42 @@ export type Word = {
   refers: boolean;
 };
 
-/** A reference with spaces in it, such as 第 10 條, is one word. */
-export const readWords = (query: string, limit: number): Word[] =>
-  query.replace(REFERENCE, compact).split(/\s+/)
-    .map((word) => ({ text: fold(unify(word)), refers: word.search(REFERENCE) >= 0 })).filter((word) => word.text && word.text !== "~").slice(0, limit);
+/** What a copied question can have besides: footnotes, other tags, and links whose address stands elsewhere. A space takes its place, as none of it joins two numbers. */
+const COPIED = /<sup\b[^<>]*>[^<>]*<\/sup>|<\/?[A-Za-z][^<>]*>|&nbsp;|\[\^[^[\]]*\]|\]\[[^[\]]*\]|[[\]]/gi;
+/** A lone sign, such as the one of a heading, a quote or a list. */
+const SIGN = /^(?:~|#{1,6}|[>+-])$/;
+/**
+ * A reference with spaces in it, such as 第 10 條, is one word. A question with a reference can be
+ * copied from a formatted text, as [第 10 條](address) or <p>第 10 條</p>, and is read as it is seen there.
+ */
+export const readWords = (query: string, limit: number): Word[] => {
+  const plain = seen(query).replace(COPIED, " ");
+  const refers = plain.search(REFERENCE) >= 0;
+  return (refers ? plain : query).replace(REFERENCE, compact).split(/\s+/)
+    .map((word) => ({ text: fold(unify(word)), refers: word.search(REFERENCE) >= 0 }))
+    .filter((word) => word.text && !(refers ? SIGN : /^~$/).test(word.text)).slice(0, limit);
+};
 
-/** Looks for all words in one text. */
+/** Looks for all words in one text. With a reference among them, the text is read without its marks as well. */
 export const holdsWords = (words: Word[]) => {
   const refers = words.some((word) => word.refers);
   return (text: string) => {
-    const folded = fold(refers ? unify(text) : text);
+    const folded = fold(refers ? unify(seen(text)) : text);
     return words.every((word) => folded.includes(word.text));
   };
 };
 
 // D1 takes 100 values with a statement, and 50 bytes for a pattern.
 const SQL_VALUES = 60;
-// The folded text still has marks that are longer than one character. Where one of them follows 第 or a
-// digit, it can stand inside a reference, so such a note is read. NUMBER is in two halves, to keep the
-// patterns short, and as they are slow, they only run on a text that has such a mark at all.
+// The folded text still has the marks that are longer than one character. A word can stand on both sides of
+// one, so such a note is read. For a number, the mark has to follow 第 or a digit. NUMBER is in two halves
+// there, to keep the patterns short, and as they are slow, they only run on a text that has such a mark.
 const holdsAny = (texts: string[]) => texts.map((text) => `instr(folded, '${text}') > 0`).join(" OR ");
+const INVISIBLE = holdsAny(["\u00ad", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"]);
+const MARKED = `${INVISIBLE} OR ${holdsAny(["<", "](", "++"])}`;
 // CASE, because a plain AND asks for both of its sides.
-const BROKEN = `CASE WHEN ${holdsAny(["\u00ad", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"])} THEN 1
-  WHEN ${holdsAny(["<", "](", "++"])} THEN ${["0-9０-９零〇○一二三四", "五六七八九十百千第"]
-  .flatMap((half) => [`folded GLOB '*[${half}][[<+]*'`, `folded GLOB '*[${half}]](*'`]).join(" OR ")}
-  ELSE 0 END`;
+const BROKEN = `CASE WHEN marked THEN ${INVISIBLE} OR ${["0-9０-９零〇○一二三四", "五六七八九十百千第"]
+  .flatMap((half) => [`folded GLOB '*[${half}][[<+]*'`, `folded GLOB '*[${half}]](*'`]).join(" OR ")} ELSE 0 END`;
 /**
  * The same question in SQL. With references it can let through a little too much, because it
  * asks for the parts of such a word one by one. It never leaves out a match.
@@ -142,19 +155,17 @@ const BROKEN = `CASE WHEN ${holdsAny(["\u00ad", "\u200b", "\u200c", "\u200d", "\
 export const wordsSql = (words: Word[], column: string) => {
   const conditions: string[] = [];
   const binds: string[] = [];
-  let refers = false;
+  const refers = words.some((word) => word.refers);
   for (const part of words.flatMap((word) => word.text.split(UNIFIED)).filter(Boolean)) {
     const [, number, unit] = UNIFIED.test(part) ? /(\d+)(.)/.exec(part)! : [];
-    const forms = number ? spellings(Number(number)) : [part];
-    const asked = number ? [...forms.map((form) => `第${form}${unit}`), ...forms.slice(0, 2).flatMap((form) => [`第${form}-`, `第${form}－`])] : forms;
+    const asked = number ? spellings(Number(number)).flatMap((form) => [`第${form}${unit}`, `第${form}-`]) : [refers ? part.replaceAll("－", "-") : part];
     if (binds.length + asked.length > SQL_VALUES) continue;
-    refers ||= number !== undefined;
-    conditions.push(`(${number ? "broken OR " : ""}${asked.map(() => "instr(folded, ?) > 0").join(" OR ")})`);
+    conditions.push(`(${number ? "broken OR " : refers ? "marked OR " : ""}${asked.map(() => "instr(folded, ?) > 0").join(" OR ")})`);
     binds.push(...asked);
   }
   // LIMIT keeps SQLite from folding the text again for each of the words.
-  const folded = `SELECT ${foldSql(column)} AS folded LIMIT 1`;
-  const from = refers ? `SELECT folded, ${BROKEN} AS broken FROM (${folded}) LIMIT 1` : folded;
+  const folded = `SELECT ${refers ? `replace(${foldSql(column)}, '－', '-')` : foldSql(column)} AS folded LIMIT 1`;
+  const from = refers ? `SELECT folded, marked, ${BROKEN} AS broken FROM (SELECT folded, ${MARKED} AS marked FROM (${folded}) LIMIT 1) LIMIT 1` : folded;
   return { sql: conditions.length ? `AND EXISTS (SELECT 1 FROM (${from}) WHERE ${conditions.join(" AND ")})` : "", binds };
 };
 

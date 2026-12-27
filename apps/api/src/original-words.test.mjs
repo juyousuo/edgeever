@@ -98,11 +98,74 @@ describe("references in a question", () => {
     for (const [line, section] of [["Article 1**0**", "Article 10"], ["**Article 1**", "Article 1"], ["Article **10**A", "Article 10A"], ["Article 10**Scope**", "Article 10"], ["第　十　條　甲", "第　十　條"]]) expect({ line, section: splitPassages(`${line}\n乙`)[0].section }).toEqual({ line, section });
   });
 
+  test("are found from a formatted question too, in a plain and in a formatted text", async () => {
+    const api = await sqliteApi();
+    const link = "https://example.com/law_(2026)?article=11&part=3 \"第 9 條\"";
+    const wraps = [...WRAPS, ["[", `](${link})`], ["[<u>", `</u>](${link})`], [`<a href="${"x".repeat(400)}">`, "</a>"]];
+    // Around all of it, a part of it, the number after 之, and the words next to it.
+    const ways = (on) => [on("第十條之十一"), on("第10-11條"), `${on("第")}十條之十一`, `第${on("10")}條之11`, `第１０${on("條")}之11`, `第10條${on("之")}十一`, `第10條之${on("11")}`, `第10條之1${on("1")}`, `第1${on("0條之1")}1`];
+    const others = ["第十條之一", "第十一條", "第11條之10", "第10條", "第10-1條", "第 3~5 條"];
+    const texts = [...others, "第10條之11", "第十條之十一", "第 10-11 條", "第十－１１條", ...wraps.flatMap(([open, close]) => ways((text) => `${open}${text}${close}`))];
+    const notes = new Map();
+    for (const [index, text] of texts.entries()) {
+      const { id } = await createMemoRecord(api.db, "ws_a", { notebookId: "nb_a", title: `Note ${index}`, contentMarkdown: `依${text}規定辦理` }, PERSON, "test");
+      await setMemoOriginal(api.db, "ws_a", id, true, PERSON);
+      notes.set(id, index);
+    }
+    const search = async (query) => {
+      const found = [];
+      let cursor;
+      do {
+        const answer = await api.call("find_original_passages", { query, limit: 50, ...(cursor ? { cursor } : {}) });
+        found.push(...answer.passages.map((passage) => notes.get(passage.memoId)));
+        // Words that are only in the note as a whole would be a match that the passage missed.
+        expect(answer).not.toHaveProperty("wordsApart");
+        cursor = answer.nextCursor;
+      } while (cursor);
+      return found.sort((one, other) => one - other);
+    };
+    const all = texts.map((_, index) => index).slice(others.length);
+    expect(await search("第十條之十一")).toEqual(all);
+    for (const [open, close] of wraps) {
+      const on = (text) => `${open}${text}${close}`;
+      for (const query of ways(on)) expect({ query, found: await search(query) }).toEqual({ query, found: all });
+      for (const query of [on("依第十條之十一規定"), `依${on("第10條之11")}規定`, `${on("第10條之11")} ${on("規定")}`, `依第10條之${on("11規定辦")}理`]) expect({ query, found: await search(query) }).toEqual({ query, found: all });
+      // And never another article.
+      expect({ on: on(""), found: await search(on("第10條之1")) }).toEqual({ on: on(""), found: [0, 4] });
+      expect({ on: on(""), found: await search(`第1${on("1")}條`) }).toEqual({ on: on(""), found: [1, 2] });
+    }
+    // The rest of what comes along when a piece of a page or a note is copied.
+    const copies = [
+      (text) => `<p>${text}</p>`, (text) => `<h2 class="article">${text}</h2>`, (text) => `<li><a\nhref="${"x".repeat(40)}">${text}</a></li>`, (text) => `<td>${text}</td><td>規定</td>`, (text) => `## ${text}`, (text) => `> - ${text}`, (text) => `+ ${text}`,
+      (text) => `[${text}][1]`, (text) => `[${text}][law]`, (text) => `[[${text}]]`, (text) => `${text}[^1]`, (text) => `${text}<sup>[2]</sup>`, (text) => `${text}<sup>1</sup>`, (text) => `<https://example.com/law> ${text}`, (text) => `\\[${text}\\](https://example.com/law)`,
+    ];
+    for (const copy of copies) {
+      for (const text of ["第10條之11", "第<b>十</b>條之[11](https://example.com/a)", "第&nbsp;10&nbsp;條之 11", "第<br>10-11條"]) expect({ query: copy(text), found: await search(copy(text)) }).toEqual({ query: copy(text), found: all });
+      expect({ query: copy("第10條之1"), found: await search(copy("第10條之1")) }).toEqual({ query: copy("第10條之1"), found: [0, 4] });
+    }
+    // A number next to it stays a number of its own.
+    expect(readWords("第10條之1[1][2] 第10條之1<br>1、", 8).map((word) => word.text.replace("\u0001", ""))).toEqual(["第10條之1", "1", "第10條之1", "1、"]);
+    // Beside a reference, the words are looked for as before.
+    const both = await createMemoRecord(api.db, "ws_a", { notebookId: "nb_a", title: "Dash", contentMarkdown: "第9999條 甲－乙\\ 丙-丁" }, PERSON, "test");
+    await setMemoOriginal(api.db, "ws_a", both.id, true, PERSON);
+    notes.set(both.id, -1);
+    expect([await search("第9999條 甲－乙"), await search("[第9999條](https://example.com/a) 丙-丁"), await search("第9999條 甲乙")]).toEqual([[-1], [-1], []]);
+    // A question without a reference is taken as it is.
+    expect(readWords("<p> # [甲][1] ~ >", 8).map((word) => word.text)).toEqual(["<p>", "#", "[甲][1]", ">"]);
+    // The passage is quoted as it was written, and the article above it is found from a formatted question.
+    const { id } = await createMemoRecord(api.db, "ws_a", { notebookId: "nb_a", title: "Law", contentMarkdown: `[第二十條](${link})\n甲。\n\n<u>第二十條之一</u>　乙。` }, PERSON, "test");
+    await setMemoOriginal(api.db, "ws_a", id, true, PERSON);
+    const quote = async (query) => (await api.call("find_original_passages", { query, memoId: id })).passages.map(({ section, text }) => ({ section, text }));
+    expect(await quote("[第20條](https://example.com/a) 甲")).toEqual([{ section: "第二十條", text: "甲。" }]);
+    expect(await quote("第20條之[1](https://example.com/a)")).toEqual([{ section: "第二十條之一", text: "<u>第二十條之一</u>　乙。" }]);
+  });
+
   test("the database lets every note through that holds the words", async () => {
     let seed = 11;
     const pick = (list) => { seed = (seed * 48271) % 2147483647; return list[seed % list.length]; };
     const api = await sqliteApi();
     const numbers = [1, 3, 10, 11, 13, 35, 101, 110];
+    const plain = (text) => text;
     const wrap = (text) => {
       const [open, close] = pick([["", ""], ["", ""], ["", ""], ...WRAPS]);
       return open + text + close;
@@ -113,17 +176,20 @@ describe("references in a question", () => {
     const write = ({ value, inserted }, change) => {
       const number = change(pick(spellings(value)));
       if (!inserted) return `第${pick(["", " "])}${number}${pick(["", "\n"])}${change("條")}`;
-      return /^[0-9]+$/.test(spellings(value)[0]) && pick([true, false]) ? `第${change(String(value))}-${change(String(inserted))} 條` : `第${number}條之${change(pick(spellings(inserted)))}`;
+      return /^[0-9]+$/.test(spellings(value)[0]) && pick([true, false]) ? `第${change(pick([String(value), ...spellings(value)]))}${pick(["-", "－"])}${change(String(inserted))} 條` : `第${number}條之${change(pick(spellings(inserted)))}`;
     };
+    const formatted = (part) => pick([true, false]) ? write(part, dress) : pieces(write(part, plain));
     const texts = Array.from({ length: 400 }, () => {
       const parts = [0, 1].map(() => ({ value: pick(numbers), inserted: pick([0, 0, 1, 11, 13]) }));
-      return { parts, text: parts.map((part) => `依${pick([true, false]) ? write(part, dress) : pieces(write(part, (text) => text))}規定`).join("\n") };
+      return { parts, text: parts.map((part) => pick([true, false]) ? `依${formatted(part)}規定` : pieces(`依${write(part, plain)}規定`)).join("\n") };
     });
     let let_through = 0;
     let held = 0;
-    for (let round = 0; round < 60; round++) {
+    for (let round = 0; round < 120; round++) {
       const asked = { value: pick(numbers), inserted: pick([0, 0, 1, 11, 13]) };
-      const query = `${write(asked, (text) => text).replace("\n", "")} ${pick(["規定", "依", ""])}`;
+      // The question can come from a formatted text as well.
+      const reference = (round % 2 ? formatted(asked) : write(asked, plain)).replace("\n", "");
+      const query = pick([`${reference} 規定`, `${reference} **依**`, reference, `依${reference}`, pieces(`依${write(asked, plain).replace("\n", "")}`)]);
       const words = readWords(query, 8);
       const { sql, binds } = wordsSql(words, "t.value");
       const rows = new Set((await api.db.prepare(`SELECT t.key AS key FROM json_each(?) t WHERE 1 ${sql}`).bind(JSON.stringify(texts.map(({ text }) => text)), ...binds).all()).results.map((row) => Number(row.key)));
@@ -137,8 +203,8 @@ describe("references in a question", () => {
         }
       }
     }
-    expect(held).toBeGreaterThan(2_000);
-    expect(let_through).toBeLessThan(60 * 400);
+    expect(held).toBeGreaterThan(4_000);
+    expect(let_through).toBeLessThan(120 * 400);
   });
 
   test("find the same through the tool as a list of what was written", async () => {
