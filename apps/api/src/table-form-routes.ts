@@ -21,12 +21,13 @@ import { authenticateRequest } from "./auth-service";
 import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { isDemoModeEnabled } from "./demo-mode";
 import { createId, isoNow } from "./entity-utils";
+import { deleteReleasedFiles } from "./file-deletions";
 import { apiError, notFound } from "./http-errors";
+import { guarded, isOriginalSql, keepOriginals, unattended } from "./original-texts";
 import { getAuditActor, getWorkspaceId, requireUser } from "./request-auth";
 import {
   createAttachmentResource,
   createImageResource,
-  deleteReleasedResourceObjects,
   SUPPORTED_IMAGE_MIME_TYPES,
 } from "./resource-service";
 import {
@@ -71,6 +72,7 @@ const loadForm = (c: AppContext, token: string) => c.env.storage.db.prepare(
      AND EXISTS (
        SELECT 1 FROM memos m
        WHERE m.id = table_forms.memo_id AND m.workspace_id = table_forms.workspace_id AND m.is_deleted = 0
+         AND NOT ${isOriginalSql("m")}
      )`,
 ).bind(token).first<TableFormRow>();
 
@@ -177,6 +179,19 @@ const collectResourceIds = (cells: Record<string, unknown>) => {
   return ids;
 };
 
+/** Takes back uploads that no answer uses, unless the table has become an original since the form was read. */
+const withdrawAttachments = async (c: AppContext, form: TableFormRow, rows: { id: string; object_key: string; storage_config_id: string }[]) => {
+  const { db } = c.env.storage;
+  const now = isoNow();
+  await guarded(db.batch([
+    ...keepOriginals(db, form.workspace_id, unattended({ actorType: "user" }), [form.memo_id]),
+    ...rows.map((row) => db.prepare(
+      `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0`,
+    ).bind(now, now, row.id)),
+  ]));
+  await deleteReleasedFiles(c.env, rows.map((row) => ({ objectKey: row.object_key, storageConfigId: row.storage_config_id })));
+};
+
 const retirePendingAttachments = async (c: AppContext, form: TableFormRow) => {
   const cutoff = new Date(Date.now() - PENDING_ATTACHMENT_MS).toISOString();
   const stale = await c.env.storage.db.prepare(
@@ -187,15 +202,7 @@ const retirePendingAttachments = async (c: AppContext, form: TableFormRow) => {
        AND json_extract(metadata_json, '$.pending') = 1
        AND created_at < ?`,
   ).bind(form.memo_id, form.id, cutoff).all<{ id: string; object_key: string; storage_config_id: string }>();
-  if (!stale.results.length) return;
-  const now = isoNow();
-  await c.env.storage.db.batch(stale.results.map((row) => c.env.storage.db.prepare(
-    `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0`,
-  ).bind(now, now, row.id)));
-  await deleteReleasedResourceObjects(c.env, stale.results.map((row) => ({
-    objectKey: row.object_key,
-    storageConfigId: row.storage_config_id,
-  })));
+  if (stale.results.length) await withdrawAttachments(c, form, stale.results);
 };
 
 const markAttachmentsUsed = async (c: AppContext, form: TableFormRow, resourceIds: string[]) => {
@@ -329,15 +336,9 @@ export const registerPublicTableFormRoutes = (
     // withdraw it if the form went over the limit.
     if (await countPendingAttachments(c, form) > PENDING_ATTACHMENT_LIMIT) {
       const stored = await c.env.storage.db.prepare(
-        `SELECT object_key, storage_config_id FROM resources WHERE id = ?`,
-      ).bind(resource.id).first<{ object_key: string; storage_config_id: string }>();
-      const now = isoNow();
-      await c.env.storage.db.prepare(
-        `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ? AND is_deleted = 0`,
-      ).bind(now, now, resource.id).run();
-      if (stored) {
-        await deleteReleasedResourceObjects(c.env, [{ objectKey: stored.object_key, storageConfigId: stored.storage_config_id }]);
-      }
+        `SELECT id, object_key, storage_config_id FROM resources WHERE id = ?`,
+      ).bind(resource.id).first<{ id: string; object_key: string; storage_config_id: string }>();
+      if (stored) await withdrawAttachments(c, form, [stored]);
       return apiError(c, "table_form_rate_limited", "Too many uploads. Try again later.", 429);
     }
     c.header("Cache-Control", "private, no-store");

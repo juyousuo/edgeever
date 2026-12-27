@@ -10,6 +10,7 @@ import { claimPosterRender, readPosterRenderJob, posterRenderJob } from './poste
 import { getMemoDetail, updateMemoRecord } from './memo-service';
 import { getResourceRow, listResourcesForMemo } from './resource-service';
 import { isoNow } from './entity-utils';
+import { unattended } from './original-texts';
 
 export function registerPosterRenderRoutes(app: Hono<AppEnv>) {
   app.use('/api/v1/poster-render/*', bodyLimit({ maxSize: 1024 * 1024 }));
@@ -44,10 +45,11 @@ export function registerPosterRenderRoutes(app: Hono<AppEnv>) {
     if (!preview || preview.memo_id !== memo.id || preview.kind !== 'image' || preview.mime_type !== 'image/png' || preview.byte_size > 4 * 1024 * 1024) return apiError(c, 'invalid_params', 'Use a PNG preview belonging to this poster, at most 4 MiB', 400);
     const owned = new Set((await listResourcesForMemo(db, workspace, memo.id)).filter(resource => resource.kind === 'image').map(resource => resource.id));
     if (document.elements.some(element => element.type === 'image' && !owned.has(element.resourceId))) return apiError(c, 'invalid_params', 'Image resources must belong to this poster', 400);
+    // An agent asked for this render, so it leaves an original alone, also one that was marked after the request.
     // CHECK failure aborts the entire memo batch if either the lease or source
     // changed between validation and commit. No read-then-write race window.
     try {
-      const result = await updateMemoRecord(db, workspace, memo.id, { expectedRevision: row.expected_revision, contentMarkdown: serializePosterDocument(document) }, getAuditActor(c), getActorLabel(c), false, {
+      const result = await updateMemoRecord(db, workspace, memo.id, { expectedRevision: row.expected_revision, contentMarkdown: serializePosterDocument(document) }, unattended(getAuditActor(c)), getActorLabel(c), false, {
         before: [db.prepare(`UPDATE poster_render_jobs SET commit_guard = CASE WHEN status = 'rendering' AND claim_token = ? AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
           AND EXISTS (SELECT 1 FROM memo_contents mc JOIN memos m ON m.id = mc.memo_id WHERE mc.memo_id = ? AND mc.revision = ? AND m.is_deleted = 0 AND m.workspace_id = ?) THEN 1 ELSE 0 END
           WHERE id = ? AND workspace_id = ?`).bind(input.claimToken, memo.id, row.expected_revision, workspace, row.id, workspace)],

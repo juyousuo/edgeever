@@ -121,6 +121,7 @@ const toBackupNotebook = (notebook: Notebook): JsonBackupNotebook => ({
   icon: notebook.icon, color: notebook.color, textColor: notebook.textColor ?? null,
   colorTarget: notebook.colorTarget ?? "icon", isBold: notebook.isBold ?? false,
   iconInverted: notebook.iconInverted ?? false, rowInverted: notebook.rowInverted ?? false,
+  ...(notebook.markedOriginal ? { markedOriginal: true } : {}),
   sortOrder: notebook.sortOrder,
   createdAt: notebook.createdAt, updatedAt: notebook.updatedAt,
 });

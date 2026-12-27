@@ -29,6 +29,7 @@ const createFixture = () => {
       ('nb_notes', 'ws_1', 'Notes', 'notes', 0, '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z');
   `);
   sqlite.exec(readFileSync("migrations/0117_all_notes_hidden_notebooks.sql", "utf8"));
+  sqlite.exec(readFileSync("migrations/0124_original_texts.sql", "utf8"));
   return { sqlite, db: createSelfHostedStorageAdapter(sqlite, "/tmp/edgeever-notebook-service-test-unused").db };
 };
 

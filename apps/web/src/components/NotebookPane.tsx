@@ -619,6 +619,7 @@ export const NotebookPane = ({
   onImportMarkdown,
   onEditNotebookAppearance,
   onToggleAllNotes,
+  onToggleOriginal,
   onDeleteNotebook,
   onMoveNotebook,
   onMoveMemos,
@@ -660,6 +661,7 @@ export const NotebookPane = ({
   onImportMarkdown: (notebookId: string) => void;
   onEditNotebookAppearance: (notebook: Notebook) => void;
   onToggleAllNotes: (notebook: Notebook) => void;
+  onToggleOriginal: (notebook: Notebook) => void;
   onDeleteNotebook: (notebook: Notebook) => void;
   onMoveNotebook: (notebookId: string, targetNotebookId: string, position: NotebookDropPosition) => void;
   onMoveMemos: (memoIds: string[], targetNotebookId: string) => void;
@@ -1048,6 +1050,7 @@ export const NotebookPane = ({
                 onImportMarkdown={onImportMarkdown}
                 onEditNotebookAppearance={onEditNotebookAppearance}
                 onToggleAllNotes={onToggleAllNotes}
+                onToggleOriginal={onToggleOriginal}
                 onDeleteNotebook={onDeleteNotebook}
                 onMoveNotebook={handleMoveNotebook}
                 onMoveMemos={onMoveMemos}

@@ -10,6 +10,7 @@ export const notebookUpdateFromPayload = (payload: Record<string, unknown>): Not
   iconInverted: typeof payload.iconInverted === "boolean" ? payload.iconInverted : undefined,
   rowInverted: typeof payload.rowInverted === "boolean" ? payload.rowInverted : undefined,
   hiddenFromAllNotes: typeof payload.hiddenFromAllNotes === "boolean" ? payload.hiddenFromAllNotes : undefined,
+  markedOriginal: typeof payload.markedOriginal === "boolean" ? payload.markedOriginal : undefined,
   isBold: typeof payload.isBold === "boolean" ? payload.isBold : undefined,
   colorTarget: payload.colorTarget === "icon" || payload.colorTarget === "name" || payload.colorTarget === "both" ? payload.colorTarget : undefined,
 });

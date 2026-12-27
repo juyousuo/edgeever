@@ -39,7 +39,10 @@ export const NotebookUpdateSchema = z.object({
   iconInverted: z.boolean().optional(),
   rowInverted: z.boolean().optional(),
   hiddenFromAllNotes: z.boolean().optional(),
+  markedOriginal: z.boolean().optional(),
 });
+
+export const MemoOriginalSchema = z.object({ marked: z.boolean() });
 
 export const MemoCreateSchema = z.object({
   notebookId: z.string().trim().min(1),

@@ -692,7 +692,7 @@ describe("safety", () => {
     const steps = log.filter((sql) => /table_fact_/.test(sql) && /\bmemos m\b/.test(sql))
       .flatMap((sql) => sqlite.query(`EXPLAIN QUERY PLAN ${sql}`).all().map((step) => step.detail)).filter((step) => /^(SCAN|SEARCH) m\b/.test(step));
     expect(steps.length).toBeGreaterThan(15);
-    expect(steps.filter((step) => !step.endsWith("(id=?)"))).toEqual([]);
+    expect(steps.filter((step) => !/\bid=\?\)$/.test(step))).toEqual([]);
   });
 
   test("makes no network request", async () => {

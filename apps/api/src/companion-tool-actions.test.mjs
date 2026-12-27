@@ -12,6 +12,7 @@ import { companionWorkspaceCursor, proposeCompanionToolAction } from "./companio
 import { getCompanionAction, applyCompanionAction, dismissCompanionAction } from "./companion-actions.ts";
 import { COMPANION_MCP_TOOLS, validateCompanionTool } from "./companion-tool-catalog.ts";
 import { MCP_TOOLS } from "./mcp-tools.ts";
+import { setMemoOriginal } from "./original-texts.ts";
 import { companionToolDefinitions, createCompanionTools, explicitDiagramKind, requestsInfographic, resolveWorkspaceInboxId } from "./companion-agent-tools.ts";
 import { companionExecutionReceipts } from "./test-support/companion-model.ts";
 
@@ -223,6 +224,19 @@ describe("shared companion MCP adapter", () => {
     expect(tools.create_ai_instruction).toBeUndefined();
     expect(await tools.get_memo.execute({ memoId: f.notes[0].id })).toMatchObject({ content: "One original content" });
     expect(f.sqlite.query("SELECT COUNT(*) AS n FROM companion_actions").get().n).toBe(0);
+  });
+  test("what the assistant changes without asking leaves originals alone, though a person is signed in", async () => {
+    const f = await setup();
+    const signedIn = { auth: f.context.get("auth") };
+    const context = { ...f.context, get: (key) => signedIn[key], set: (key, value) => { signedIn[key] = value; } };
+    const [law, own] = f.notes;
+    await setMemoOriginal(f.db, scope.workspaceId, law.id, true, actor);
+    const tools = createCompanionTools({ ...f, context, scope, signal: new AbortController().signal, assertActive: async () => {}, sources: [] });
+    for (const { id } of f.notes) await tools.get_memo.execute({ memoId: id });
+    await expect(tools.update_memo.execute({ memoId: law.id, contentMarkdown: "A summary" })).rejects.toMatchObject({ code: "original_text" });
+    await expect(tools.trash_memos.execute({ memoIds: [own.id, law.id] })).rejects.toMatchObject({ code: "original_text" });
+    expect(await getMemoDetail(f.db, scope.workspaceId, law.id)).toMatchObject({ contentMarkdown: law.contentMarkdown, revision: law.revision, isDeleted: false });
+    expect(await getMemoDetail(f.db, scope.workspaceId, own.id)).toMatchObject({ isDeleted: false });
   });
   test("create_memo, update_memo and trash_memos execute immediately", async () => {
     const f = await setup();

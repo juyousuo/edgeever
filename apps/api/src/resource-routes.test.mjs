@@ -40,6 +40,8 @@ const agentAuth = {
   role: "member",
 };
 
+const personAuth = { ...agentAuth, kind: "user", actorType: "user", actorId: "usr_1", scopes: ["write:resources"] };
+
 const createEnvironment = () => ({
   storage: {
     db: {
@@ -427,6 +429,7 @@ describe("resource route contracts", () => {
     expect(reads).toBe(0);
   });
 
+  // For a person. What an agent deletes is taken from its note first: see original-texts.test.mjs.
   test("deletes object bytes before marking the resource deleted", async () => {
     const events = [];
     const environment = createEnvironment();
@@ -436,7 +439,7 @@ describe("resource route contracts", () => {
     environment.storage.db.batch = async () => { events.push("database"); return []; };
     let includeDeleted = false;
     const response = await createApp(
-      { ...agentAuth, scopes: ["write:resources"] },
+      personAuth,
       async (_database, _workspaceId, _resourceId, requestedIncludeDeleted) => {
         includeDeleted = requestedIncludeDeleted;
         return { ...resourceRow, storage_config_id: null, is_deleted: 0 };
@@ -461,7 +464,7 @@ describe("resource route contracts", () => {
     };
     environment.storage.db.batch = async () => { batches += 1; return []; };
     const response = await createApp(
-      { ...agentAuth, scopes: ["write:resources"] },
+      personAuth,
       async () => ({ ...resourceRow, storage_config_id: null, is_deleted: 0 }),
     ).request(
       "/api/v1/resources/res_1",
@@ -482,7 +485,7 @@ describe("resource route contracts", () => {
     };
     environment.storage.db.batch = async () => { batches += 1; return []; };
     const response = await createApp(
-      { ...agentAuth, scopes: ["write:resources"] },
+      personAuth,
       async () => ({ ...resourceRow, storage_config_id: null, is_deleted: 1 }),
     ).request(
       "/api/v1/resources/res_1",

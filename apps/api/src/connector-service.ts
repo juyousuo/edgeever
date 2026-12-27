@@ -35,6 +35,7 @@ import { auditStatement } from "./audit";
 import { createId, isoNow } from "./entity-utils";
 import { sha256 } from "./hash-utils";
 import { createMemoRecord, getMemoDetail, updateMemoRecord } from "./memo-service";
+import { unattended } from "./original-texts";
 import { decryptSecret, encryptSecret } from "./secret-encryption";
 import type { DatabaseAdapter } from "./storage-contract";
 
@@ -1011,34 +1012,40 @@ export const ingestConnectorDocuments = async (
             continue;
           }
 
+          const holdBack = async (reason: string) => {
+            await db.prepare(
+              `UPDATE connector_memo_links
+               SET binding_id = COALESCE(binding_id, ?),
+                   sync_state = 'conflict',
+                   conflict_remote_revision = ?,
+                   conflict_detected_at = ?,
+                   last_error = ?,
+                   updated_at = ?
+               WHERE workspace_id = ? AND connector_id = ? AND external_id = ?`,
+            ).bind(
+              input.binding.id,
+              doc.revision ?? null,
+              now,
+              reason,
+              now,
+              workspaceId,
+              input.connector.id,
+              doc.externalId,
+            ).run();
+            conflictedMemoIds.push(existingMemo.id);
+          };
+
           if (bindingDirection === "bidirectional" && !input.forceApplyRemote) {
             const localSyncHash = await computeConnectorSyncHash(existingMemo.title, existingMemo.contentMarkdown);
             const localChanged = Boolean(existingLink.content_hash) && localSyncHash !== existingLink.content_hash;
             if (localChanged) {
-              await db.prepare(
-                `UPDATE connector_memo_links
-                 SET binding_id = COALESCE(binding_id, ?),
-                     sync_state = 'conflict',
-                     conflict_remote_revision = ?,
-                     conflict_detected_at = ?,
-                     last_error = ?,
-                     updated_at = ?
-                 WHERE workspace_id = ? AND connector_id = ? AND external_id = ?`,
-              ).bind(
-                input.binding.id,
-                doc.revision ?? null,
-                now,
-                "Both the local memo and remote document changed since the last sync.",
-                now,
-                workspaceId,
-                input.connector.id,
-                doc.externalId,
-              ).run();
-              conflictedMemoIds.push(existingMemo.id);
+              await holdBack("Both the local memo and remote document changed since the last sync.");
               continue;
             }
           }
 
+          // A sync goes through many notes at once, so it leaves originals alone, whoever starts it.
+          // The change stays open on the link, and a person can take it over for that note.
           const updated = await updateMemoRecord(
             db,
             workspaceId,
@@ -1048,10 +1055,17 @@ export const ingestConnectorDocuments = async (
               contentMarkdown: doc.markdown,
               tags: normalizeTags([...existingMemo.tags, ...mergedTags]),
             },
-            input.actor,
+            unattended(input.actor),
             input.actorLabel,
             false,
-          );
+          ).catch((error: unknown) => {
+            if (error instanceof AppError && error.code === "original_text") return null;
+            throw error;
+          });
+          if (!updated) {
+            await holdBack("The remote document changed, and this memo is kept as an original text. Only a person can take the change over.");
+            continue;
+          }
           if ("error" in updated && updated.error) {
             throw new AppError(updated.error, updated.message, updated.status ?? 400);
           }

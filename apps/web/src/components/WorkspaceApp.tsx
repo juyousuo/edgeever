@@ -1843,6 +1843,17 @@ export const WorkspaceApp = ({
     });
   };
 
+  const handleToggleOriginal = (notebook: Notebook) => {
+    const markedOriginal = !notebook.markedOriginal;
+    updateNotebookMutation.mutate({ notebookId: notebook.id, payload: { markedOriginal } }, {
+      onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["memo-original"] }),
+      onError: () => setAppNoticeDialog({
+        title: t(markedOriginal ? "notebookTree.markOriginal" : "notebookTree.unmarkOriginal"),
+        description: t("notebookTree.originalSaveFailed"),
+      }),
+    });
+  };
+
   const handleSubmitNotebookName = (name: string) => {
     if (!notebookNameDialog) {
       return;
@@ -3456,6 +3467,7 @@ export const WorkspaceApp = ({
                   onImportMarkdown={notebookId => noteImport.open("markdown", notebookId)}
                   onEditNotebookAppearance={setAppearanceNotebook}
                   onToggleAllNotes={handleToggleAllNotes}
+                  onToggleOriginal={handleToggleOriginal}
                   onDeleteNotebook={handleDeleteNotebook}
                   onMoveNotebook={handleMoveNotebook}
                   onMoveMemos={handleMoveDraggedMemos}

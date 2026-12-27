@@ -154,3 +154,5 @@ The answer itself is then read in one statement that checks again that the index
 What a query costs depends on the question. An exact subject is an index lookup, so its cost does not grow with the table, only with the number of indexed tables and of versions of that subject. Searching by words or `text`, and listing everything, reads every entry of the tables asked. The first query after many edits also pays for bringing the index up to date.
 
 Renaming a mapped field rebuilds the index. If a mapped field was deleted, the answer lists it under `brokenMappings` until the mapping is set again.
+
+A table that is marked as an [original text](original-texts.md), such as the articles of a law, has no place among decisions and findings. It cannot get an index, and one that was set before stands aside until the mark is taken off.

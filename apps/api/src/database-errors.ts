@@ -1,5 +1,5 @@
 // Cloudflare wraps binding failures in Error.cause.
-const matchesDatabaseError = (error: unknown, pattern: RegExp): boolean => {
+export const matchesDatabaseError = (error: unknown, pattern: RegExp): boolean => {
   const seen = new Set<unknown>();
   let current = error;
   for (let depth = 0; depth < 8 && current instanceof Error && !seen.has(current); depth++) {

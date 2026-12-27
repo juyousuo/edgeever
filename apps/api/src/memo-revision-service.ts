@@ -16,6 +16,7 @@ import { auditStatement } from "./audit";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { sha256 } from "./hash-utils";
 import { upsertMemoSearchDocumentStatement } from "./memo-search-index";
+import { guarded, keepOriginals } from "./original-texts";
 import type { DatabaseAdapter, PreparedStatementAdapter } from "./storage-contract";
 import type { updateMemoRecord } from "./memo-service";
 import { hydrateSharedMemo, hydrateSharedMemoRows, readActiveTableStorage } from "./table-memo-storage";
@@ -226,7 +227,8 @@ export const restoreMemoRevision = async (
   const nextRevision = current.revision + 1;
   const now = isoNow();
 
-  await db.batch([
+  await guarded(db.batch([
+    ...(contentHash === current.content_hash ? [] : keepOriginals(db, workspaceId, actor, [memoId])),
     createMemoRevisionStatement(db, current, actorLabel, now),
     db.prepare(
       `UPDATE memos
@@ -245,7 +247,7 @@ export const restoreMemoRevision = async (
       restoredRevision: revision.revision,
       revision: nextRevision,
     }),
-  ]);
+  ]));
 
   const memo = await dependencies.getMemoDetail(db, workspaceId, memoId);
   if (!memo) throw new AppError("not_found", "Memo not found after revision restore", 404);

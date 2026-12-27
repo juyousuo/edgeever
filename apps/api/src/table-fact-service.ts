@@ -2,6 +2,7 @@ import { parseTableDocument, type TableDocument } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { clampNumber } from "./entity-utils";
 import { getTableMemoSource } from "./memo-service";
+import { isOriginalSql, readOriginalState } from "./original-texts";
 import { SharedTableStore } from "./shared-table-store";
 import type { DatabaseAdapter, PreparedStatementAdapter } from "./storage-contract";
 import {
@@ -36,8 +37,11 @@ export type FactSource = {
   header_json: string | null;
 };
 
-export const accessSql = (access: NotebookAccess | undefined, level: "read" | "write") =>
+const accessSql = (access: NotebookAccess | undefined, level: "read" | "write") =>
   access?.restricted ? `AND ${memoNotebookAccessSql("m.notebook_id", access, level)}` : "";
+/** The notes that facts may come from: those the caller can reach, without original texts. Binds like accessSql. */
+export const factAccessSql = (access: NotebookAccess | undefined, level: "read" | "write") =>
+  `AND NOT ${isOriginalSql("m")} ${accessSql(access, level)}`;
 export const accessBinds = (access: NotebookAccess | undefined, level: "read" | "write") =>
   access?.restricted ? notebookAccessBinds(access, level) : [];
 
@@ -52,7 +56,7 @@ const listSources = async (
    JOIN memo_contents_for_read c ON c.memo_id = m.id
    LEFT JOIN ee_table_heads h ON h.workspace_id = m.workspace_id AND h.table_id = m.id AND h.revision = c.shared_table_revision
    WHERE s.workspace_id = ? AND m.is_deleted = 0 AND (? IS NULL OR s.table_id = ?)
-     ${accessSql(access, "read")}
+     ${factAccessSql(access, "read")}
    ORDER BY s.table_id LIMIT ${TABLE_LIMIT}`,
 ).bind(workspaceId, tableId, tableId, ...accessBinds(access, "read")).all<FactSource>()).results;
 
@@ -71,7 +75,7 @@ const writeEntries = async (
 ) => {
   const table = source.table_id;
   const stillCurrent = `EXISTS (SELECT 1 FROM table_fact_sources s CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
-    WHERE s.table_id = ? AND s.mapping_json = ? AND s.built_version IS ? AND s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")})`;
+    WHERE s.table_id = ? AND s.mapping_json = ? AND s.built_version IS ? AND s.workspace_id = ? AND m.is_deleted = 0 ${factAccessSql(caller.access, "read")})`;
   const guard = [table, source.mapping_json, source.built_version, caller.workspaceId, ...accessBinds(caller.access, "read")];
   const ids = JSON.stringify(entries.map((entry) => entry.recordId));
   const statements: PreparedStatementAdapter[] = [
@@ -214,7 +218,7 @@ export const readCurrentFacts = async <T>(
     if (layouts.size + gone.size < sources.length) continue;
     const readable = `CROSS JOIN memos m ON m.id = s.table_id AND m.workspace_id = s.workspace_id
         JOIN memo_contents_for_read c ON c.memo_id = m.id
-        WHERE s.workspace_id = ? AND m.is_deleted = 0 ${accessSql(caller.access, "read")}`;
+        WHERE s.workspace_id = ? AND m.is_deleted = 0 ${factAccessSql(caller.access, "read")}`;
     const readableBinds = [caller.workspaceId, ...accessBinds(caller.access, "read")];
     const { tables, answer } = await read({
       mappings,
@@ -247,10 +251,10 @@ export const setTableFactIndex = async (
   db: DatabaseAdapter, workspaceId: string, memoId: string, document: TableDocument, mappingInput: unknown, notebookAccess?: NotebookAccess,
 ) => {
   // Asked again with each write: the table can be moved or deleted after the caller was checked.
-  const writable = `SELECT m.id FROM memos m WHERE m.id = ? AND m.workspace_id = ? AND m.is_deleted = 0 ${accessSql(notebookAccess, "write")}`;
+  const writable = (access: typeof accessSql) => `SELECT m.id FROM memos m WHERE m.id = ? AND m.workspace_id = ? AND m.is_deleted = 0 ${access(notebookAccess, "write")}`;
   const writableBinds = [memoId, workspaceId, ...accessBinds(notebookAccess, "write")];
   if (mappingInput === null) {
-    const removed = await db.prepare(`DELETE FROM table_fact_sources WHERE table_id IN (${writable}) RETURNING table_id`)
+    const removed = await db.prepare(`DELETE FROM table_fact_sources WHERE table_id IN (${writable(accessSql)}) RETURNING table_id`)
       .bind(...writableBinds).all();
     return { memoId, removed: removed.results.length > 0 };
   }
@@ -261,11 +265,15 @@ export const setTableFactIndex = async (
     .bind(workspaceId, memoId).first<{ n: number }>();
   if ((others?.n ?? 0) >= TABLE_LIMIT) throw new AppError("fact_index_limit", `At most ${TABLE_LIMIT} tables can have a fact index`, 409);
   const saved = await db.prepare(
-    `INSERT INTO table_fact_sources (table_id, workspace_id, mapping_json) SELECT id, ?, ? FROM (${writable}) WHERE true
+    `INSERT INTO table_fact_sources (table_id, workspace_id, mapping_json) SELECT id, ?, ? FROM (${writable(factAccessSql)}) WHERE true
      ON CONFLICT(table_id) DO UPDATE SET mapping_json = excluded.mapping_json, built_layout = NULL, built_version = NULL
      RETURNING table_id`,
   ).bind(workspaceId, mappingJson, ...writableBinds).all();
-  if (!saved.results.length) throw new AppError("not_found", "Memo not found", 404);
+  if (!saved.results.length) {
+    throw (await readOriginalState(db, workspaceId, memoId))?.original
+      ? new AppError("original_text", "This is kept as an original text. A fact index holds what was decided or learned, so it leaves originals out. Keep the records in a table of their own, and quote the original there.", 409)
+      : new AppError("not_found", "Memo not found", 404);
+  }
   // Made from the mapping that was just replaced.
   await db.prepare("DELETE FROM table_fact_overviews WHERE table_id = ?").bind(memoId).run();
   type Row = {

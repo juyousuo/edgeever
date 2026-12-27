@@ -89,6 +89,8 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 如需直接查询结构化表格中现在或某一天适用的内容，而不必翻阅整张表格，请设置[表格事实索引](table-facts.zh-CN.md)。它也可以备好一页现行内容总览，随时读取。
 
+如需让法规、合同和公文保持原样，并在引用时注明页码和段落，请将其标记为[原文](original-texts.zh-CN.md)。标记后 Agent 可以读取和新增，但不能改动。
+
 ## 3. 上传本地文件
 
 `upload_memo_image` 和 `upload_memo_attachment` 需要在工具调用中以 base64 传入文件，只适合很小的文件。如果 Agent 可以执行命令行，请先上传文件，再用它创建或更新笔记：

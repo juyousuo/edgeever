@@ -94,6 +94,8 @@ export type AuthContext = {
   notebookAccess?: TokenNotebookAccess[] | null;
   /** The single access level applied to the whole notebook whitelist. */
   notebookAccessLevel?: TokenNotebookAccessLevel;
+  /** The request calls tools, so an agent acts, also when it uses a person's sign-in. */
+  viaTool?: true;
   /** Recovery-code session that must rebind TOTP before any other access. */
   mfaRestricted?: boolean;
 };
@@ -101,6 +103,8 @@ export type AuthContext = {
 export type AuditActor = {
   actorType: "user" | "agent";
   actorId: string | null;
+  /** No person decides about this write: an agent's tool call, or work that runs by itself. */
+  viaTool?: true;
 };
 
 export type AppEnv = {

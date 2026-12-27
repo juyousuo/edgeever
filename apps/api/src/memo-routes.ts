@@ -2,6 +2,7 @@ import {
   DeleteMemosSchema,
   DuplicateMemoSchema,
   MemoCreateSchema,
+  MemoOriginalSchema,
   MergeMemosSchema,
   MemoUpdateSchema,
   MoveMemosSchema,
@@ -19,8 +20,9 @@ import { createId } from "./entity-utils";
 import { apiError, badRequest, notFound } from "./http-errors";
 import type { ListMemosInput, ListMemosResult } from "./memo-list-service";
 import { notebookPreferenceUser } from "./notebook-service";
+import { readOriginalState, setMemoOriginal } from "./original-texts";
 import { getActorLabel, getAuditActor, getWorkspaceId, requireScopes } from "./request-auth";
-import { deleteReleasedResourceObjects } from "./resource-service";
+import { deleteReleasedFiles } from "./file-deletions";
 import {
   assertNotebookAccess,
   assertMemoNotebookWriteAccess,
@@ -400,6 +402,36 @@ export const registerMemoRoutes = (
     return context.json({ ok: true, deleted });
   });
 
+  // Whether a note is kept as an original text: marked itself, or through a notebook.
+  app.get("/api/v1/memos/:id/original", async (context) => {
+    const denied = requireScopes(context, "read:memos");
+    if (denied) return denied;
+
+    try {
+      const id = context.req.param("id");
+      await assertMemoAccess(context, id, "read", await resolveRequestNotebookAccess(context), "read this memo");
+      const state = await readOriginalState(context.env.storage.db, getWorkspaceId(context), id);
+      return state ? context.json({ marked: state.marked, original: state.original }) : notFound(context, "Memo not found");
+    } catch (error) {
+      return handleAppError(context, error);
+    }
+  });
+
+  app.put("/api/v1/memos/:id/original", zValidator("json", MemoOriginalSchema), async (context) => {
+    const denied = requireScopes(context, "write:memos");
+    if (denied) return denied;
+
+    try {
+      const id = context.req.param("id");
+      await assertMemoAccess(context, id, "write", await resolveRequestNotebookAccess(context), "mark this memo");
+      return context.json(await setMemoOriginal(
+        context.env.storage.db, getWorkspaceId(context), id, context.req.valid("json").marked, getAuditActor(context),
+      ));
+    } catch (error) {
+      return handleAppError(context, error);
+    }
+  });
+
   app.get("/api/v1/memos/:id/revisions", async (context) => {
     const denied = requireScopes(context, "read:memos");
     if (denied) return denied;
@@ -482,7 +514,7 @@ export const registerMemoRoutes = (
       );
     }
     if (result.releasedResources?.length) {
-      await deleteReleasedResourceObjects(context.env, result.releasedResources);
+      await deleteReleasedFiles(context.env, result.releasedResources);
     }
     return context.json({ memo: result.memo });
   };

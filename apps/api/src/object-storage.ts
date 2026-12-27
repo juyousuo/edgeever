@@ -57,7 +57,7 @@ export type ObjectStorageConfigRow = {
   is_active: number;
 };
 
-type ObjectStorageEnvironment = {
+export type ObjectStorageEnvironment = {
   storage: { db: DatabaseAdapter; resources: BlobStoreAdapter };
   EDGE_EVER_AUTH_PASSWORD?: string;
   EDGE_EVER_AUTH_PASSWORD_HASH?: string;

@@ -22,7 +22,7 @@ import { z } from "zod";
 import type { Hono } from "hono";
 import type { AppContext, AppEnv } from "./api-context";
 import { AppError } from "./app-error";
-import { isoNow, parseJsonArray } from "./entity-utils";
+import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { apiError, badRequest, conflict, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
 import { AI_PROMPT_SELECT_COLUMNS, mapAiPromptTemplateRow, type AiPromptTemplateRow } from "./ai-prompt-service";
@@ -62,6 +62,7 @@ export type BackupMemoDetailRow = {
   merge_source_count: number;
   merged_into_memo_id: string | null;
   has_history?: number;
+  marked_original?: number;
 };
 
 type BackupRevisionRow = {
@@ -148,7 +149,8 @@ const sharedBackupBody = (alias: string, compact: boolean) => ["content_json", "
 const memoExportSelectSql = (compact = false) => `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
             m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, mc.revision,
             ${sharedBackupBody("mc", compact)}, mc.content_hash, mc.shared_table_revision,
-            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id${compact ? ", EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id) AS has_history" : ""}
+            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id,
+            m.id IN (SELECT memo_id FROM original_memos) AS marked_original${compact ? ", EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id) AS has_history" : ""}
      FROM memos m
      INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id`;
 const MEMO_EXPORT_SELECT_SQL = memoExportSelectSql();
@@ -607,7 +609,7 @@ export const registerBackupRoutes = (
     validateRestoredResourceMimeType(metadata.kind, mimeType, file.size);
 
     const filename = normalizeFilename(metadata.filename || file.name) || `${metadata.kind}-${metadata.id}`;
-    const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${Date.now()}-${filename}`;
+    const objectKey = `workspaces/${workspaceId}/restores/${metadata.memoId}/${metadata.id}/${createId("blob")}-${filename}`;
     const bytes = new Uint8Array(await file.arrayBuffer());
     const foreignResource = await context.env.storage.db.prepare(
       `SELECT r.id FROM resources r INNER JOIN memos m ON m.id = r.memo_id

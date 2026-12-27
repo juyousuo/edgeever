@@ -1433,6 +1433,8 @@ test("0116 upgrades active tables, opens a row once and restores the same note t
     Object.assign(source, source.open());
     const { db, sqlite } = source;
     expect(await getMemoDetail(db, workspace, id)).toEqual(before);
+    // The rest of the upgrade, which the current code expects.
+    for (const file of globSync("migrations/*.sql").sort().filter((file) => file > "migrations/0117")) sqlite.exec(readFileSync(file, "utf8"));
     const makeClient = (database) => {
       const app = new Hono();
       app.use("*", async (c, next) => {
