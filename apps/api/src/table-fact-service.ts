@@ -19,6 +19,8 @@ const RESULT_LIMIT = 100;
 /** Times a question is started over because a table changed while it was answered. */
 const ATTEMPTS = 3;
 const REPLACEMENTS_SHOWN = 5;
+/** Characters of a value that a glance at an entry shows. The record itself holds the rest. */
+const GLANCE_LENGTH = 120;
 
 /** Whose question it is. Every statement that reads or writes for it applies the same access. */
 export type Caller = { workspaceId: string; access: NotebookAccess | undefined };
@@ -309,12 +311,12 @@ export const setTableFactIndex = async (
 };
 
 /**
- * WITH items that say for the entries in `found(table_id, record_id)` when each ended and
- * whether it applies at the time of its scope. Lookups and overviews share them, so both
- * always mean the same by "applies". Binds the present time once.
+ * WITH items ending in `name`, which say for the entries in `from(table_id, record_id)` when each
+ * ended and whether it applies at the time of its scope. Every answer uses them, so all of them
+ * mean the same by "applies". Binds the present time once.
  */
-export const JUDGED_SQL = `-- Entries that replace this one: first those that give its end, then undated ones, then those dated before its start.
-  linked AS MATERIALIZED (
+export const judgedSql = (from: string, name: string) => `-- Entries that replace this one: first those that give its end, then undated ones, then those dated before its start.
+  ${name}_linked AS MATERIALIZED (
     SELECT e.*, s.at, (
       SELECT json_group_array(json_array(name, ends_at, valid_from_day, rank)) FROM (
         SELECT COALESCE(NULLIF(newer.entry, ''), newer.record_id) AS name, newer.valid_from_day,
@@ -332,46 +334,68 @@ export const JUDGED_SQL = `-- Entries that replace this one: first those that gi
       )
     ) AS replacements
     -- CROSS JOIN keeps this order. Otherwise SQLite starts from the table and reads every entry of it.
-    FROM (SELECT DISTINCT table_id, record_id FROM found) f CROSS JOIN scope s ON s.table_id = f.table_id
+    FROM (SELECT DISTINCT table_id, record_id FROM ${from}) f CROSS JOIN scope s ON s.table_id = f.table_id
     CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
   ),
-  dated AS (
+  ${name}_dated AS (
     SELECT *, valid_from IS NULL OR valid_from <= at AS started,
       CASE WHEN replacements ->> '$[0][3]' = 0 THEN replacements ->> '$[0][1]' END AS valid_to
-    FROM linked
+    FROM ${name}_linked
   ),
   -- A status tells how things stand today. An end that nobody recorded is therefore in the past, at some unknown time.
-  judged AS (
+  ${name} AS (
     SELECT *, started AND state IS NOT 'other' AND (
       state IS 'current' OR (state IS NULL AND replacements = '[]') OR NOT ended
     ) AS in_force
-    FROM (SELECT *, COALESCE(valid_to <= at, at >= ?) AS ended FROM dated)
+    FROM (SELECT *, COALESCE(valid_to <= at, at >= ?) AS ended FROM ${name}_dated)
   )`;
 
-export type TableFact = {
-  subject: string;
+type FactDetails = {
   /** Attribute name to value. */
   facts: Record<string, string | number | boolean>;
   entry?: string;
   status?: string;
-  /** Only in a history, where entries in force and older ones stand together. */
-  current?: boolean;
   validFrom?: string;
   validTo?: string;
   replacedBy?: string;
   /** What the source table leaves open, so that a reader does not take a guess for a fact. */
   note?: string;
-  memoId: string;
   recordId: string;
 };
 
-/** One entry as JUDGED_SQL returns it. */
+export type TableFact = FactDetails & {
+  subject: string;
+  /** Only in a history, where entries in force and older ones stand together. */
+  current?: boolean;
+  /** This entry does not match the question itself. One that it replaced, or that replaces it, does. */
+  foundThrough?: "older entry" | "newer entry";
+  /** The entries that this one replaced directly, latest first, with shortened values. subject only when it was another one. */
+  previous?: (FactDetails & { subject?: string })[];
+  previousNotShown?: number;
+  memoId: string;
+};
+
+/** One entry as judgedSql returns it. */
 export type JudgedRow = {
   table_id: string | null; record_id: string; entry: string; subject: string; facts_json: string; status: string; state: TableFactEntry["state"];
   in_force: number | null; started: number; ended: number | null; valid_from: string | null; valid_from_day: number; valid_from_unreadable: number;
   replacements: string; valid_to: string | null;
 };
-type FactRow = JudgedRow & { tables: number; matched: number; total: number; starting_later: number };
+type FactRow = JudgedRow & {
+  tables: number; matched: number; total: number; starting_later: number; replaced_total: number; pending_total: number;
+  way: number; previous_json: string; previous_total: number | null;
+};
+const JUDGED_COLUMNS = [
+  "table_id", "record_id", "entry", "subject", "facts_json", "status", "state", "in_force", "started", "ended",
+  "valid_from", "valid_from_day", "valid_from_unreadable", "replacements", "valid_to",
+] satisfies (keyof JudgedRow)[];
+
+/** A long text on one line, cut to what a glance needs. */
+export const glance = <T extends string | number | boolean>(value: T): T | string => {
+  if (typeof value !== "string") return value;
+  const text = [...value.replace(/\s+/g, " ")];
+  return text.length > GLANCE_LENGTH ? `${text.slice(0, GLANCE_LENGTH - 1).join("").trimEnd()}…` : text.join("");
+};
 
 const words = (value: string) => value.split(/\s+/).map(factKey).filter(Boolean).slice(0, 8);
 
@@ -429,6 +453,24 @@ export const queryTableFacts = async (
   };
 
   const caller = { workspaceId, access: options.notebookAccess };
+  // From entries that match, along the links to newer entries (1) and to older ones (-1).
+  const follow = (name: string, links = "") => `UNION
+         SELECT f.table_id, r.record_id, 1 FROM ${name} f
+         CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
+         CROSS JOIN table_fact_replacements r ON r.table_id = e.table_id AND r.replaces_key = e.entry_key ${links}
+         WHERE f.direction >= 0 AND e.entry_key <> ''
+         UNION
+         SELECT f.table_id, old.record_id, -1 FROM ${name} f
+         CROSS JOIN table_fact_replacements r ON r.table_id = f.table_id AND r.record_id = f.record_id ${links}
+         CROSS JOIN table_fact_entries old ON old.table_id = r.table_id AND old.entry_key = r.replaces_key
+         WHERE f.direction <= 0`;
+  // A pending entry has not replaced anything, so what it names does not lead from one decision to another.
+  const settledLinks = `CROSS JOIN table_fact_entries by_entry
+           ON by_entry.table_id = r.table_id AND by_entry.record_id = r.record_id AND by_entry.state IS NOT 'other'`;
+  const way = (name: string) =>
+    `(SELECT w.direction FROM ${name} w WHERE w.table_id = page.table_id AND w.record_id = page.record_id ORDER BY abs(w.direction) LIMIT 1)`;
+  // Words can also stand only in an entry that no longer applies, or does not yet. The answer is then the entry in force.
+  const leads = text.length > 0 && !options.history;
   const { answer, layouts, unreadable } = await readCurrentFacts(db, caller, { memoId: options.memoId, at }, async (scope) => {
     // A topic can be renamed when an entry replaces an older one. The old name
     // therefore also finds the newer entries, and the new name the older ones.
@@ -437,33 +479,52 @@ export const queryTableFacts = async (
        found(table_id, record_id, direction) AS (
          SELECT e.table_id, e.record_id, 0 FROM scope s CROSS JOIN table_fact_entries e ON e.table_id = s.table_id
          WHERE ${terms ? terms.map(() => "instr(e.subject_key, ?) > 0").join(" AND ") : subject ? "e.subject_key = ?" : "1 = 1"}
-         ${subject ? `UNION
-         SELECT f.table_id, r.record_id, 1 FROM found f
-         CROSS JOIN table_fact_entries e ON e.table_id = f.table_id AND e.record_id = f.record_id
-         CROSS JOIN table_fact_replacements r ON r.table_id = e.table_id AND r.replaces_key = e.entry_key
-         WHERE f.direction >= 0 AND e.entry_key <> ''
-         UNION
-         SELECT f.table_id, old.record_id, -1 FROM found f
-         CROSS JOIN table_fact_replacements r ON r.table_id = f.table_id AND r.record_id = f.record_id
-         CROSS JOIN table_fact_entries old ON old.table_id = r.table_id AND old.entry_key = r.replaces_key
-         WHERE f.direction <= 0` : ""}
+         ${subject ? follow("found") : ""}
        ),
-       ${JUDGED_SQL},
+       ${judgedSql("found", "judged")},
        result AS MATERIALIZED (
-         SELECT * FROM judged
-         WHERE ${text.map(() => `(instr(lower(subject), lower(?)) > 0
-           OR EXISTS (SELECT 1 FROM json_each(facts_json) fact WHERE instr(lower(fact.value), lower(?)) > 0))`).join(" AND ") || "1 = 1"}
+         SELECT *, ${text.map(() => `(instr(lower(subject), lower(?)) > 0
+           OR EXISTS (SELECT 1 FROM json_each(facts_json) fact WHERE instr(lower(fact.value), lower(?)) > 0))`).join(" AND ") || "1"} AS hit
+         FROM judged
        ),
+       ${leads ? `led(table_id, record_id, direction) AS (
+         SELECT table_id, record_id, CASE WHEN started OR state IS 'other' THEN 1 ELSE -1 END FROM result WHERE hit AND NOT in_force
+         ${follow("led", settledLinks)}
+       ),` : ""}
        listed AS MATERIALIZED (
-         SELECT * FROM result WHERE ${options.history ? "1 = 1" : "in_force"}
-       )
-       SELECT ${scope.count} AS tables, EXISTS (SELECT 1 FROM found) AS matched, (SELECT COUNT(*) FROM listed) AS total,
-         (SELECT COUNT(*) FROM result WHERE NOT started AND state IS NOT 'other') AS starting_later, page.*
-       FROM (SELECT 1) LEFT JOIN (
+         SELECT * FROM result WHERE ${options.history ? "hit" : `in_force AND (hit${leads ? " OR (table_id, record_id) IN (SELECT table_id, record_id FROM led)" : ""})`}
+       ),
+       page AS MATERIALIZED (
          SELECT * FROM listed ORDER BY valid_from IS NULL, valid_from DESC, entry DESC, record_id LIMIT ? OFFSET ?
-       ) page ORDER BY page.valid_from IS NULL, page.valid_from DESC, page.entry DESC, page.record_id`,
+       ),
+       -- What the entries on this page replaced. A pending entry has not replaced anything.
+       older AS MATERIALIZED (
+         SELECT * FROM (
+           SELECT old.table_id, old.record_id, page.record_id AS newer_id, COUNT(*) OVER (PARTITION BY page.table_id, page.record_id) AS amount,
+             ROW_NUMBER() OVER (PARTITION BY page.table_id, page.record_id ORDER BY old.valid_from IS NULL, old.valid_from DESC, old.record_id) AS nth
+           FROM page CROSS JOIN table_fact_replacements r ON r.table_id = page.table_id AND r.record_id = page.record_id
+           -- Named, because SQLite would otherwise read all entries of the table here.
+           CROSS JOIN table_fact_entries old INDEXED BY idx_table_fact_entries_entry ON old.table_id = r.table_id AND old.entry_key = r.replaces_key
+           WHERE page.state IS NOT 'other'
+         ) WHERE nth <= ${REPLACEMENTS_SHOWN}
+       ),
+       ${judgedSql("older", "previous")}
+       SELECT ${scope.count} AS tables, EXISTS (SELECT 1 FROM found) AS matched, (SELECT COUNT(*) FROM listed) AS total,
+         counts.*, page.*,
+         CASE WHEN page.hit THEN ${subject ? way("found") : "0"} ELSE ${leads ? way("led") : "0"} END AS way,
+         (SELECT MAX(o.amount) FROM older o WHERE o.table_id = page.table_id AND o.newer_id = page.record_id) AS previous_total,
+         (SELECT json_group_array(json(entry)) FROM (
+           SELECT json_object(${JUDGED_COLUMNS.map((name) => `'${name}', p.${name}`).join(", ")}) AS entry
+           FROM older o JOIN previous p ON p.table_id = o.table_id AND p.record_id = o.record_id
+           WHERE o.table_id = page.table_id AND o.newer_id = page.record_id ORDER BY o.nth
+         )) AS previous_json
+       FROM (
+         SELECT COALESCE(SUM(NOT started AND state IS NOT 'other'), 0) AS starting_later,
+           COALESCE(SUM(started AND NOT in_force AND state IS NOT 'other'), 0) AS replaced_total, COALESCE(SUM(state IS 'other'), 0) AS pending_total
+         FROM result WHERE hit
+       ) counts LEFT JOIN page ORDER BY page.valid_from IS NULL, page.valid_from DESC, page.entry DESC, page.record_id`,
     ).bind(
-      ...scope.binds, ...(terms ?? (subjectKey ? [subjectKey] : [])), now, ...text.flatMap((word) => [word, word]), limit, offset,
+      ...scope.binds, ...(terms ?? (subjectKey ? [subjectKey] : [])), now, ...text.flatMap((word) => [word, word]), limit, offset, now,
     ).all<FactRow>()).results;
     let rows = await find(null);
     // An exact subject is an index lookup. Only without one are subjects searched by their words.
@@ -474,26 +535,39 @@ export const queryTableFacts = async (
   const { rows, exact, mappings } = answer;
 
   const wanted = options.attributes && new Set(options.attributes.map(factKey));
+  /** `newest` is the entry that lists this one as previous. What it already says is not repeated, and values are shortened. */
+  const details = (row: JudgedRow, mapping: TableFactMapping, newest?: JudgedRow): FactDetails => {
+    const zone = mappingOffset(mapping);
+    const newer = JSON.parse(row.replacements) as Replacement[];
+    const all = Object.entries(JSON.parse(row.facts_json) as FactDetails["facts"]);
+    const note = openPoints(row, mapping);
+    const showsEnd = row.valid_to && (row.state !== "current" || !row.ended);
+    return {
+      facts: Object.fromEntries((wanted ? all.filter(([name]) => wanted.has(factKey(name))) : all)
+        .map(([name, value]) => [name, newest ? glance(value) : value])),
+      ...(row.entry ? { entry: row.entry } : {}),
+      ...(row.status && !(newest && row.state === "replaced") ? { status: row.status } : {}),
+      ...(row.valid_from ? { validFrom: formatFactTime(row.valid_from, Boolean(row.valid_from_day), zone) } : {}),
+      ...(showsEnd ? { validTo: formatFactTime(row.valid_to!, Boolean(newer[0][2]), zone) } : {}),
+      ...(newer.length && newer[0][0] !== (newest && (newest.entry || newest.record_id)) ? { replacedBy: newer[0][0] } : {}),
+      ...(note ? { note } : {}),
+      recordId: row.record_id,
+    };
+  };
   const facts = rows.flatMap((row): TableFact[] => {
     if (row.table_id === null) return [];
     const mapping = mappings.get(row.table_id)!;
-    const zone = mappingOffset(mapping);
-    const newer = JSON.parse(row.replacements) as Replacement[];
-    const all = Object.entries(JSON.parse(row.facts_json) as TableFact["facts"]);
-    const note = openPoints(row, mapping);
-    const showsEnd = row.valid_to && (row.state !== "current" || !row.ended);
+    const previous = JSON.parse(row.previous_json) as JudgedRow[];
+    const { recordId, ...rest } = details(row, mapping);
     return [{
       subject: row.subject,
-      facts: Object.fromEntries(wanted ? all.filter(([name]) => wanted.has(factKey(name))) : all),
-      ...(row.entry ? { entry: row.entry } : {}),
-      ...(row.status ? { status: row.status } : {}),
+      ...rest,
       ...(options.history ? { current: Boolean(row.in_force) } : {}),
-      ...(row.valid_from ? { validFrom: formatFactTime(row.valid_from, Boolean(row.valid_from_day), zone) } : {}),
-      ...(showsEnd ? { validTo: formatFactTime(row.valid_to!, Boolean(newer[0][2]), zone) } : {}),
-      ...(newer.length ? { replacedBy: newer[0][0] } : {}),
-      ...(note ? { note } : {}),
+      ...(row.way ? { foundThrough: row.way > 0 ? "older entry" : "newer entry" } : {}),
+      ...(previous.length ? { previous: previous.map((old) => ({ ...(old.subject === row.subject ? {} : { subject: old.subject }), ...details(old, mapping, row) })) } : {}),
+      ...(row.previous_total! > previous.length ? { previousNotShown: row.previous_total! - previous.length } : {}),
       memoId: row.table_id,
-      recordId: row.record_id,
+      recordId,
     }];
   });
   const total = rows[0]?.total ?? 0;
@@ -508,6 +582,9 @@ export const queryTableFacts = async (
     total,
     // Without this, an entry that is already in the table but starts later would seem to be missing.
     ...(!options.history && rows[0]?.starting_later ? { startingLater: rows[0].starting_later } : {}),
+    // The same for a topic whose entries were all replaced or are only proposed.
+    ...(!options.history && rows[0]?.replaced_total ? { replacedEntries: rows[0].replaced_total } : {}),
+    ...(!options.history && rows[0]?.pending_total ? { pendingEntries: rows[0].pending_total } : {}),
     ...(offset + facts.length < total && facts.length ? { nextOffset: offset + facts.length } : {}),
     ...(broken.length ? { brokenMappings: broken } : {}),
   };

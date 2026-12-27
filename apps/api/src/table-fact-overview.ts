@@ -2,12 +2,10 @@ import { AppError } from "./app-error";
 import type { DatabaseAdapter } from "./storage-contract";
 import { builtAttributeNames, formatFactTime, layoutFollowsRules, mappingOffset, missingMappedFields } from "./table-fact-rules";
 import {
-  accessBinds, accessSql, JUDGED_SQL, openPoints, readCurrentFacts, VERSION_SQL, type Caller, type JudgedRow,
+  accessBinds, accessSql, glance, judgedSql, openPoints, readCurrentFacts, VERSION_SQL, type Caller, type JudgedRow,
 } from "./table-fact-service";
 import type { NotebookAccess } from "./token-notebook-access";
 
-/** Characters of a value that an overview shows. The record itself holds the rest. */
-const VALUE_LENGTH = 120;
 /** Entries left out for a doubtful reason that are named, so that none disappears unseen. */
 const DOUBTS_SHOWN = 5;
 const TABLE_LIMIT = 50;
@@ -16,7 +14,7 @@ const REFRESH_LIMIT = 5;
 
 type OverviewItem = {
   subject: string;
-  /** The first attribute, cut to VALUE_LENGTH. */
+  /** The first attribute, shortened. */
   value?: string | number | boolean;
   entry?: string;
   validFrom?: string;
@@ -39,11 +37,6 @@ export type FactOverview = {
   leftOut: { replaced: number; pending: number; startingLater: number };
   /** Left out because another entry replaces them, although that entry is dated earlier. */
   doubtful?: string[];
-};
-
-const cut = (value: string) => {
-  const text = [...value.replace(/\s+/g, " ")];
-  return text.length > VALUE_LENGTH ? `${text.slice(0, VALUE_LENGTH - 1).join("").trimEnd()}…` : text.join("");
 };
 
 type PageRow = JudgedRow & {
@@ -73,7 +66,7 @@ const buildOverview = async (db: DatabaseAdapter, caller: Caller, tableId: strin
          SELECT e.table_id, e.record_id FROM scope s CROSS JOIN table_fact_entries e ON e.table_id = s.table_id
          ${only ? "WHERE EXISTS (SELECT 1 FROM json_each(e.facts_json) fact WHERE fact.key = ? AND fact.value IN (SELECT value FROM json_each(?)))" : ""}
        ),
-       ${JUDGED_SQL},
+       ${judgedSql("found", "judged")},
        -- Entries without a subject have nothing in common.
        topics AS MATERIALIZED (
          SELECT *, CASE subject_key WHEN '' THEN record_id ELSE 'of ' || subject_key END AS topic FROM judged
@@ -104,7 +97,7 @@ const buildOverview = async (db: DatabaseAdapter, caller: Caller, tableId: strin
       const note = openPoints(row, mapping);
       return {
         subject: row.subject,
-        ...(value === undefined ? {} : { value: typeof value === "string" ? cut(value) : value }),
+        ...(value === undefined ? {} : { value: glance(value) }),
         ...(row.entry ? { entry: row.entry } : {}),
         ...(row.valid_from ? { validFrom: formatFactTime(row.valid_from, Boolean(row.valid_from_day), zone) } : {}),
         ...(row.same_subject > 1 ? { others: row.same_subject - 1 } : {}),

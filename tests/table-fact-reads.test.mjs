@@ -31,8 +31,11 @@ beforeAll(async () => {
     db.prepare("INSERT INTO memo_contents (memo_id, content_json, content_markdown, content_hash) SELECT 'memo_' || value, '{}', 'Note', value FROM json_each(?)").bind(numbers),
   ]);
   for (let step = 0; step < 50; step++) if ((await runOnlineTableMigration(db, 100)).phase === "active") break;
-  const fields = ["no", "topic", "rule"].map((id) => ({ id, name: id, type: "text" }));
-  const records = Array.from({ length: 5 }, (_, index) => ({ id: `rec_${index}`, cells: { no: `N-${index}`, topic: `Topic ${index}`, rule: `Rule ${index}` } }));
+  const fields = ["no", "topic", "rule", "old"].map((id) => ({ id, name: id, type: "text" }));
+  // The last one replaces the one on Topic 3.
+  const records = Array.from({ length: 6 }, (_, index) => ({
+    id: `rec_${index}`, cells: { no: `N-${index}`, topic: `Topic ${index === 5 ? 3 : index}`, rule: `Rule ${index}`, old: index === 5 ? "N-3" : "" },
+  }));
   memoId = (await createMemoRecord(
     db, "ws", { notebookId: "nb", title: "Register", contentMarkdown: serializeTableDocument({ schemaVersion: 1, fields, records, view: { filters: [], sort: null } }) },
     { actorType: "user", actorId: "u" }, "test",
@@ -43,13 +46,14 @@ afterAll(() => local?.dispose());
 describe("rows read by table facts in the local D1 emulator", () => {
   const limited = { ...auth, notebookAccess: [{ notebookId: "nb", read: true, write: true }] };
   const steps = [
-    ["setting the index", () => ["set_table_fact_index", { memoId, mapping: { subjectFieldId: "topic", attributeFieldIds: ["rule"], entryFieldId: "no", overview: {} } }]],
+    ["setting the index", () => ["set_table_fact_index", { memoId, mapping: { subjectFieldId: "topic", attributeFieldIds: ["rule"], entryFieldId: "no", replacesFieldId: "old", overview: {} } }]],
     ["the overview, built by the first reader", () => ["query_table_facts", { overview: true }]],
     ["one subject", () => ["query_table_facts", { memoId, subject: "Topic 3" }]],
     ["one subject in any table", () => ["query_table_facts", { subject: "Topic 3" }]],
     ["one subject, for a token limited to a notebook", () => ["query_table_facts", { subject: "Topic 3" }, limited]],
     ["its history", () => ["query_table_facts", { memoId, subject: "Topic 3", history: true }]],
     ["a word anywhere", () => ["query_table_facts", { text: "Rule" }]],
+    ["a word that stands only in a replaced entry", () => ["query_table_facts", { text: "Rule 3" }]],
   ];
   for (const [name, step] of steps) {
     test(`${name} does not read the other notes`, async () => {
@@ -75,9 +79,17 @@ describe("rows read by table facts in the local D1 emulator", () => {
     expect(rowsWritten).toBe(0);
   });
 
+  test("the entry before comes with the answer in the same statement", async () => {
+    for (const ask of [{ subject: "Topic 3" }, { text: "Rule 3" }]) {
+      const { queries, result } = await local.measure(() => call("query_table_facts", { memoId, ...ask }));
+      expect(result.facts).toMatchObject([{ facts: { rule: "Rule 5" }, previous: [{ facts: { rule: "Rule 3" }, entry: "N-3", recordId: "rec_3" }] }]);
+      expect(queries).toBeLessThanOrEqual(2);
+    }
+  });
+
   test("the first question after an edit does not read the other notes", async () => {
     const { revision } = await call("get_table_records", { memoId, limit: 1 });
-    await call("update_table_record", { memoId, recordId: "rec_3", expectedRevision: revision, cells: { rule: "Changed" } });
+    await call("update_table_record", { memoId, recordId: "rec_5", expectedRevision: revision, cells: { rule: "Changed" } });
     const { rowsRead, result } = await local.measure(() => call("query_table_facts", { subject: "Topic 3" }));
     expect(result.facts[0].facts).toEqual({ rule: "Changed" });
     expect(rowsRead).toBeLessThan(NOTES / 2);
