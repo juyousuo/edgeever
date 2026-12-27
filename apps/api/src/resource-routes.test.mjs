@@ -53,6 +53,7 @@ const createEnvironment = () => ({
             image_count: 0,
             attachment_count: 1,
           } : null,
+          run: async () => ({ meta: { changes: 1 } }),
         }),
       }),
       batch: async () => [],

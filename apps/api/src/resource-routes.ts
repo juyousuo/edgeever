@@ -8,7 +8,7 @@ import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
 import { isoNow } from "./entity-utils";
 import { apiError, badRequest, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
-import { guarded, keepOriginals, refuseOriginals } from "./original-texts";
+import { guarded, keepOriginalFile, whileFileIsNoOriginal } from "./original-texts";
 import { getSharedWithMeResourceRow } from "./internal-share-service";
 import { getPendingResourceBlobRow } from "./pending-resource-service";
 import {
@@ -555,7 +555,7 @@ export const registerResourceRoutes = (
       const actor = getAuditActor(context);
       try {
         await guarded(context.env.storage.db.batch([
-          ...keepOriginals(context.env.storage.db, workspaceId, actor, [resource.memo_id]),
+          ...keepOriginalFile(context.env.storage.db, actor, resourceId),
           context.env.storage.db.prepare(
             `UPDATE resources SET filename = ?, updated_at = ? WHERE id = ?`,
           ).bind(filename, now, resourceId),
@@ -606,25 +606,26 @@ export const registerResourceRoutes = (
 
     const actor = getAuditActor(context);
     try {
-      await refuseOriginals(context.env.storage.db, getWorkspaceId(context), actor, [resource.memo_id]);
+      await whileFileIsNoOriginal(context.env.storage.db, actor, resourceId, async () => {
+        const source = await resolveObjectStorage(context.env, resource.storage_config_id);
+        await source.store.delete(resource.object_key);
+
+        if (!resource.is_deleted) {
+          const now = isoNow();
+          await context.env.storage.db.batch([
+            context.env.storage.db.prepare(
+              `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?`,
+            ).bind(now, now, resourceId),
+            auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.delete", "resource", resourceId, {
+              memoId: resource.memo_id,
+              filename: resource.filename,
+              byteSize: resource.byte_size,
+            }),
+          ]);
+        }
+      });
     } catch (error) {
       return appErrorResponse(context, error);
-    }
-    const source = await resolveObjectStorage(context.env, resource.storage_config_id);
-    await source.store.delete(resource.object_key);
-
-    if (!resource.is_deleted) {
-      const now = isoNow();
-      await context.env.storage.db.batch([
-        context.env.storage.db.prepare(
-          `UPDATE resources SET is_deleted = 1, deleted_at = ?, updated_at = ? WHERE id = ?`,
-        ).bind(now, now, resourceId),
-        auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.delete", "resource", resourceId, {
-          memoId: resource.memo_id,
-          filename: resource.filename,
-          byteSize: resource.byte_size,
-        }),
-      ]);
     }
     return context.json({ ok: true });
   });

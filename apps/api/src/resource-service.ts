@@ -16,7 +16,7 @@ import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
 import { resolveObjectStorage } from "./object-storage";
-import { explainOriginal, keepOriginals } from "./original-texts";
+import { explainOriginal, keepOriginalFile } from "./original-texts";
 import { getWorkspaceId } from "./request-auth";
 import {
   memoNotebookAccessSql,
@@ -487,7 +487,7 @@ export const replaceResourceContent = async (
       current.id,
       input.expectedContentHash,
     );
-    const kept = keepOriginals(db, workspaceId, input.actor, [current.memo_id]);
+    const kept = keepOriginalFile(db, input.actor, current.id);
     await (kept.length ? db.batch([...kept, swap]) : swap.run());
 
     const updated = await getResourceRow(context.env.storage.db, workspaceId, current.id);

@@ -9,6 +9,7 @@ import type { AppContext, AuditActor } from "./api-context";
 import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { resolveObjectStorage } from "./object-storage";
+import { explainOriginal, keepOriginalFile } from "./original-texts";
 import {
   SUPPORTED_IMAGE_MIME_TYPES,
   getResourceRow,
@@ -368,6 +369,8 @@ const completeRestoredResourceUpload = async (
 
   try {
     await context.env.storage.db.batch([
+      // A person started the restore, but the last step may come from an agent.
+      ...keepOriginalFile(context.env.storage.db, actor, metadata.id),
       context.env.storage.db.prepare(
         `INSERT INTO resources (
           id, memo_id, original_memo_id, bucket_name, object_key, storage_config_id, kind, mime_type, filename,
@@ -422,7 +425,7 @@ const completeRestoredResourceUpload = async (
   } catch (error) {
     const destination = await resolveObjectStorage(context.env, upload.storage_config_id);
     await destination.store.delete(upload.object_key).catch(() => undefined);
-    throw error;
+    throw explainOriginal(error);
   }
 
   if (previous?.object_key && previous.object_key !== upload.object_key) {

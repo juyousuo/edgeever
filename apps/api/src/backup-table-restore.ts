@@ -10,7 +10,7 @@ import { sha256 } from "./hash-utils";
 import { upsertMemoSearchDocumentStatement } from "./memo-search-index";
 import { indexStatements, type SharedFieldIndex } from "./shared-table-index";
 import { normalizeSharedRecord, recordProjection, tableHeader } from "./shared-table-store";
-import { restoredMarks } from "./original-texts";
+import { explainOriginal, notWhileDeleting, restoredMarks } from "./original-texts";
 import type { DatabaseAdapter } from "./storage-contract";
 import { compactSharedMemo } from "./table-memo-storage";
 import { tableStatement } from "./table-query-sql";
@@ -287,8 +287,11 @@ export class ChunkedTableRestore {
         sql`UPDATE ee_table_restore_jobs SET published = 1, updated_at = ${now}, memo_json = '{}', content_json = '{}', content_markdown = '', content_text = '' WHERE id = ${id}`,
         sql`DELETE FROM ee_table_restore_snapshots WHERE job_id = ${id}`,
         sql`DELETE FROM ee_table_restore_values WHERE job_id = ${id}`,
+        notWhileDeleting(this.db),
       ]);
-    } catch (error) {
+    } catch (failure) {
+      const error = explainOriginal(failure);
+      if (error !== failure) throw error;
       if ((await this.job())?.published) return;
       if (((await currentTarget())?.token ?? null) !== job.target_token) throw changed();
       if (!(await complete())?.ok) throw incomplete();
