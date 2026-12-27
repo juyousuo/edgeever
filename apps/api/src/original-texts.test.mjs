@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { globSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createEdgeEverClient } from "../../../packages/client/src/index.ts";
-import { serializeTableDocument } from "@edgeever/shared";
+import { parsePosterDocument, serializeTableDocument } from "@edgeever/shared";
 import { sha256 } from "./hash-utils.ts";
-import { fetchEdgeEverApp } from "./index.ts";
+import { callMcpTool, fetchEdgeEverApp, listWritingRoutes } from "./index.ts";
 import { MCP_TOOLS } from "./mcp-tools.ts";
 import { createMemoRecord, deleteMemosRecord, emptyTrashMemosRecord, mergeMemosRecord, moveMemosToNotebook, restoreMemosRecord, updateMemoRecord } from "./memo-service.ts";
 import { refreshMemoFingerprints } from "./memo-similarity-service.ts";
@@ -34,6 +34,8 @@ const LETTER = [
 ].join("\n");
 const MINUTES = "[00:00:05] 主席：開始開會。\n\n[00:12:30] 決議：外牆改用防火材料。\n\n會後補充，沒有時間。\n\n[01:02:03] 散會。";
 
+const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 const directories = [];
 afterAll(() => directories.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
@@ -44,13 +46,16 @@ const create = async () => {
   for (const file of globSync("migrations/*.sql").sort()) sqlite.exec(readFileSync(file, "utf8"));
   sqlite.exec("PRAGMA foreign_keys = ON");
   const files = join(directory, "resources");
+  mkdirSync(files);
   const storage = createSelfHostedStorageAdapter(sqlite, files);
   for (let step = 0; step < 20; step++) if ((await runOnlineTableMigration(storage.db, 100)).phase === "active") break;
   sqlite.exec(`
     INSERT INTO workspaces (id, name, is_personal) VALUES ('ws_other', 'Other', 1);
     INSERT INTO notebooks (id, workspace_id, parent_id, name, slug) VALUES
       ('nb_laws', '${WORKSPACE}', NULL, 'Laws', 'laws'), ('nb_fire', '${WORKSPACE}', 'nb_laws', 'Fire safety', 'fire'),
-      ('nb_work', '${WORKSPACE}', NULL, 'Work', 'work'), ('nb_theirs', 'ws_other', NULL, 'Theirs', 'theirs');
+      ('nb_work', '${WORKSPACE}', NULL, 'Work', 'work'), ('nb_empty', '${WORKSPACE}', 'nb_laws', 'Nothing yet', 'empty'),
+      ('nb_shelf', '${WORKSPACE}', NULL, 'Shelf', 'shelf'), ('nb_binder', '${WORKSPACE}', 'nb_shelf', 'Binder', 'binder'),
+      ('nb_box', '${WORKSPACE}', NULL, 'Box', 'box'), ('nb_theirs', 'ws_other', NULL, 'Theirs', 'theirs');
   `);
   const addToken = async (name, scopes = SCOPES, notebooks = null) => sqlite.query(
     `INSERT INTO api_tokens (id, workspace_id, name, token_hash, scopes_json, notebook_access_json, notebook_access_level) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -96,12 +101,13 @@ const create = async () => {
     { memoId, filename, mimeType: "text/plain", bytes: new TextEncoder().encode(text), actor: PERSON },
   );
   const markNotebook = (id, markedOriginal = true) => updateNotebookRecord(db, WORKSPACE, id, { markedOriginal }, PERSON);
-  /** Everything that must not change on an original: its text in all forms, its place, its files and their bytes. */
+  /** Everything that must not change on an original: its text in all forms, its place, its files with their names and bytes, and the notebooks. */
   const bytes = (memoIds) => ({
     contents: sqlite.query(`SELECT memo_id, content_markdown, content_json, content_text, content_hash, revision FROM memo_contents WHERE memo_id IN (SELECT value FROM json_each(?)) ORDER BY memo_id`).all(JSON.stringify(memoIds)),
     places: sqlite.query(`SELECT id, notebook_id, is_deleted FROM memos WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id`).all(JSON.stringify(memoIds)),
     rows: sqlite.query(`SELECT table_id, record_id, position, cells_json FROM ee_table_records WHERE table_id IN (SELECT value FROM json_each(?)) ORDER BY table_id, position`).all(JSON.stringify(memoIds)),
-    resources: sqlite.query(`SELECT id, memo_id, object_key, sha256, byte_size, is_deleted FROM resources WHERE memo_id IN (SELECT value FROM json_each(?)) ORDER BY id`).all(JSON.stringify(memoIds)),
+    resources: sqlite.query(`SELECT id, memo_id, filename, object_key, sha256, byte_size, is_deleted FROM resources WHERE memo_id IN (SELECT value FROM json_each(?)) ORDER BY id`).all(JSON.stringify(memoIds)),
+    notebooks: sqlite.query("SELECT id, parent_id, is_deleted FROM notebooks ORDER BY id").all(),
     files: readdirSync(files, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && !entry.name.endsWith(".json"))
       .map((entry) => [entry.name, readFileSync(join(entry.parentPath, entry.name), "utf8")]).sort(),
   });
@@ -195,6 +201,9 @@ describe("agents and originals", () => {
   let own;
   let sheet;
   let trashed;
+  let binned;
+  let poster;
+  let diagram;
   let everything;
   beforeEach(async () => {
     api = await create();
@@ -203,16 +212,21 @@ describe("agents and originals", () => {
     own = await api.add("nb_work", "Own note", "my own words");
     sheet = await api.add("nb_laws", "Rates", table([{ from: "2026-01-01", topic: "a", said: "b" }]));
     trashed = await api.add("nb_laws", "In the trash", "old wording");
+    binned = await api.add("nb_box", "Marked, and in the trash", "older wording");
+    poster = (await api.call("create_poster_memo", { notebookId: "nb_laws", title: "Notice", heading: "Fire doors stay shut" })).memo.id;
+    diagram = (await api.call("create_diagram_memo", { notebookId: "nb_laws", title: "Escape routes", kind: "flowchart", nodes: [{ id: "a", label: "Room", type: "start" }] })).memo.id;
     file = await api.attach(law, "the file");
     await api.attach(trashed, "the old file");
     // One earlier version, to have something to go back to.
     await updateMemoRecord(api.db, WORKSPACE, law, { contentMarkdown: "a draft of the law" , allowDestructiveOverwrite: true }, PERSON, "person");
     await updateMemoRecord(api.db, WORKSPACE, law, { contentMarkdown: LAW, allowDestructiveOverwrite: true }, PERSON, "person");
     api.sqlite.query("INSERT INTO memo_revisions (id, memo_id, revision, title, content_json, content_markdown, content_hash, created_by, tags_json, content_text) VALUES ('rev_old', ?, 1, 'Law', '{}', 'another wording', 'hash', 'person', '[]', 'another wording')").run(law);
-    await deleteMemosRecord(api.env, WORKSPACE, [trashed], false, PERSON);
+    // A marked notebook inside another one, with nothing in it yet.
     await api.markNotebook("nb_laws");
-    await setMemoOriginal(api.db, WORKSPACE, note, true, PERSON);
-    everything = [law, note, sheet, trashed];
+    await api.markNotebook("nb_binder");
+    for (const id of [note, binned]) await setMemoOriginal(api.db, WORKSPACE, id, true, PERSON);
+    await deleteMemosRecord(api.env, WORKSPACE, [trashed, binned], false, PERSON);
+    everything = [law, note, sheet, trashed, binned, poster, diagram];
   });
 
   // Each tool that can write is in one of the two lists, so a new one has to be thought about here.
@@ -227,23 +241,67 @@ describe("agents and originals", () => {
     delete_table_record: () => [{ memoId: sheet, recordId: "rec_1", expectedRevision: api.revisionOf(sheet) }],
     update_table_schema: () => [{ memoId: sheet, expectedRevision: api.revisionOf(sheet), operations: [{ op: "add_field", field: { name: "More", type: "text" } }] }],
     move_notebook: () => [{ notebookId: "nb_fire", parentId: null }, { notebookId: "nb_fire", parentId: "nb_work" }],
+    // Below a marked one, marked itself, above a marked one, and with nothing but an original in the trash.
+    delete_notebook: () => ["nb_empty", "nb_binder", "nb_shelf", "nb_box"].flatMap((notebookId) => [{ notebookId }, { notebookId, dryRun: true }]),
+    update_poster: () => [{ memoId: poster, expectedRevision: api.revisionOf(poster), background: "#16A06E" }],
+    request_poster_render: () => [{ memoId: poster, expectedRevision: api.revisionOf(poster) }, { memoId: poster, expectedRevision: api.revisionOf(poster), templateId: "folio" }],
+    update_diagram: () => [{ memoId: diagram, expectedRevision: api.revisionOf(diagram), operations: [{ op: "update_node", nodeId: "a", changes: { label: "Hall" } }] }],
   };
-  // They add something, change only names, tags or settings, or work on kinds of notes that update_memo covers.
+  // They add something, or change only names, tags or settings.
   const HARMLESS = new Set([
     "create_memo", "create_table_memo", "create_infographic_memo", "create_diagram_memo", "create_poster_memo", "import_memos", "use_note_template",
     "upload_memo_image", "upload_memo_attachment", "create_resource_upload_url", "restore_memos", "mark_original_texts", "set_table_fact_index",
-    "add_tags_to_memos", "remove_tags_from_memos", "rename_tag", "delete_tag", "create_notebook", "rename_notebook", "delete_notebook",
+    "add_tags_to_memos", "remove_tags_from_memos", "rename_tag", "delete_tag", "create_notebook", "rename_notebook",
     "create_note_template", "update_note_template", "delete_note_template",
     "create_ai_instruction", "update_ai_instruction", "delete_ai_instruction", "restore_default_ai_instructions",
     "create_connector", "update_connector", "delete_connector", "test_connector", "create_connector_binding", "update_connector_binding", "delete_connector_binding", "push_memo_to_connector",
-    // These write through updateMemoRecord, like update_memo.
-    "update_poster", "request_poster_render", "update_diagram", "run_connector_binding",
+    // Has a test of its own below.
+    "run_connector_binding",
   ]);
 
   test("every tool that writes has been considered", () => {
     const writing = MCP_TOOLS.filter((tool) => !tool.annotations.readOnlyHint).map((tool) => tool.name);
     expect(writing.filter((name) => !(name in REFUSED) && !HARMLESS.has(name))).toEqual([]);
     expect([...Object.keys(REFUSED), ...HARMLESS].filter((name) => !writing.includes(name))).toEqual([]);
+  });
+
+  // The same for the routes that a token can reach. Those that want a person answer with that before anything else, unless they check their input first.
+  const ROUTES = {
+    refused: [
+      "PATCH /api/v1/memos/:id", "POST /api/v1/memos/:id/save", "DELETE /api/v1/memos/:id", "DELETE /api/v1/memos/trash/empty", "POST /api/v1/memos/batch/delete", "POST /api/v1/memos/batch/move",
+      "POST /api/v1/memos/merge", "POST /api/v1/memos/:id/revisions/:revisionId/restore", "PATCH /api/v1/memos/:id/table/records", "PUT /api/v1/memos/:id/original",
+      "PATCH /api/v1/notebooks/:id", "DELETE /api/v1/notebooks/:id", "POST /api/v1/notebooks/:id/trash", "POST /api/v1/notebooks/:id/restore", "POST /api/v1/memos/:id/restore",
+      "PATCH /api/v1/resources/:id", "DELETE /api/v1/resources/:id", "PUT /api/v1/resources/:id/blob", "PUT /api/v1/resources/:id/blob/writeback", "POST /mcp",
+    ],
+    adds: [
+      "POST /api/v1/memos", "POST /api/v1/memos/with-image", "POST /api/v1/memos/:id/duplicate", "POST /api/v1/memos/:id/edit-sessions", "POST /api/v1/memos/:id/table/page", "POST /api/v1/imports/memos",
+      "POST /api/v1/notebooks", "POST /api/v1/memos/:id/resources", "POST /api/v1/memos/:id/resource-uploads", "PUT /api/v1/resource-uploads/:id/parts/:partNumber",
+      "POST /api/v1/resource-uploads/:id/complete", "DELETE /api/v1/resource-uploads/:id", "POST /api/v1/templates", "PATCH /api/v1/templates/:id", "DELETE /api/v1/templates/:id", "POST /api/v1/templates/:id/use",
+      "PUT /api/public/resource-uploads", "PATCH /api/v1/tags/:tag", "DELETE /api/v1/tags/:tag", "POST /api/v1/memos/:id/table/query", "POST /api/v1/memos/:id/table/changes",
+    ],
+    // These want a person's sign-in or are open to visitors. What they do without a person who decides about the note has tests of its own below.
+    others: [
+      "POST /api/public/forms/:token/resources", "POST /api/public/forms/:token/submissions",
+      "POST /api/v1/connectors", "POST /api/v1/connectors/:id/status", "POST /api/v1/connectors/:id/bindings", "POST /api/v1/connectors/:id/bindings/:bindingId/claim",
+      "POST /api/v1/connectors/:id/bindings/:bindingId/ingest", "POST /api/v1/connectors/:id/bindings/:bindingId/push-results", "POST /api/v1/connectors/:id/bindings/:bindingId/runs/:runId/finish",
+      "POST /api/v1/memos/:memoId/connectors/:connectorId/link", "POST /api/v1/memos/:memoId/connectors/:connectorId/pull-apply", "PUT /api/v1/memos/:id/form",
+      "PATCH /api/v1/memos/:id/share", "POST /api/v1/memos/:id/internal-shares", "POST /api/v1/notebooks/:id/internal-shares", "PATCH /api/v1/notebooks/:id/share", "PATCH /api/v1/notebooks/:id/share/memos/:memoId",
+      "POST /api/v1/restores/json/notebooks", "POST /api/v1/restores/json/memos", "POST /api/v1/restores/json/tables/:restoreId", "POST /api/v1/restores/json/ai-prompts",
+    ],
+  };
+  // Accounts, sign-in, settings and answers of a model. None of them holds a note.
+  const ELSEWHERE = /^\w+ (?:\/oauth\/|\/api\/public\/[\w-]+\/:token\/unlock$|\/api\/v1\/(?:ai|auth|users|instance|api-tokens|admin|me|work-item-approvals|demo)\/|\/api\/v1\/(?:users|api-tokens|work-item-approvals)$)/;
+
+  test("every route that writes has been considered", async () => {
+    const considered = new Set(Object.values(ROUTES).flat());
+    const missing = [];
+    for (const route of listWritingRoutes()) {
+      if (considered.delete(route) || ELSEWHERE.test(route)) continue;
+      const [method, path] = route.split(" ");
+      const { body } = await api.send(method, path.replace(/:\w+/g, "none"), {});
+      if (!/Only an interactive user session|Only the instance owner/.test(body?.error?.message)) missing.push(route);
+    }
+    expect({ missing, gone: [...considered] }).toEqual({ missing: [], gone: [] });
   });
 
   for (const [name, attempts] of Object.entries(REFUSED)) {
@@ -284,7 +342,9 @@ describe("agents and originals", () => {
       ["POST", "/api/v1/memos/batch/move", { memoIds: [law], notebookId: "nb_work" }], ["POST", "/api/v1/memos/merge", { memoIds: [law, own] }],
       ["POST", `/api/v1/memos/${law}/revisions/rev_old/restore`], ["POST", "/api/v1/notebooks/nb_laws/trash"], ["POST", "/api/v1/notebooks/nb_fire/trash"],
       ["PATCH", "/api/v1/notebooks/nb_fire", { parentId: "nb_work" }],
-      ["DELETE", `/api/v1/resources/${file.id}`], ["PUT", `/api/v1/resources/${file.id}/blob`, blob], ["PUT", `/api/v1/resources/${file.id}/blob/writeback`, blob],
+      ["DELETE", "/api/v1/notebooks/nb_empty"], ["DELETE", "/api/v1/notebooks/nb_binder"], ["DELETE", "/api/v1/notebooks/nb_shelf"], ["DELETE", "/api/v1/notebooks/nb_box"],
+      ["POST", "/api/v1/notebooks/nb_empty/trash"], ["POST", "/api/v1/notebooks/nb_binder/trash"], ["POST", "/api/v1/notebooks/nb_shelf/trash"], ["POST", "/api/v1/notebooks/nb_box/trash"],
+      ["PATCH", `/api/v1/resources/${file.id}`, { filename: "another.txt" }], ["DELETE", `/api/v1/resources/${file.id}`], ["PUT", `/api/v1/resources/${file.id}/blob`, blob], ["PUT", `/api/v1/resources/${file.id}/blob/writeback`, blob],
     ];
     for (const [method, path, body] of attempts) {
       const answer = await api.send(method, path, body);
@@ -328,10 +388,19 @@ describe("agents and originals", () => {
     expect(await api.call("move_memos", { memoIds: [law], notebookId: "nb_laws" })).toMatchObject({ moved: 1 });
     expect(await api.call("move_memos", { memoIds: [note], notebookId: "nb_laws" })).toMatchObject({ moved: 1 });
     expect(await api.call("restore_memos", { memoIds: [trashed] })).toMatchObject({ restored: 1 });
+    for (const [name, args] of [
+      ["upload_memo_attachment", { memoId: law, filename: "annex.txt", mimeType: "text/plain", dataBase64: btoa("an annex") }], ["upload_memo_image", { memoId: law, filename: "plan.png", mimeType: "image/png", dataBase64: PIXEL }],
+      ["remove_tags_from_memos", { memoIds: [note], tags: ["函"] }], ["rename_tag", { from: "消防", to: "防火" }], ["delete_tag", { tag: "防火" }],
+    ]) expect({ name, answer: await api.call(name, args) }).not.toHaveProperty("answer.error");
+    const { notebook } = await api.call("create_notebook", { name: "Mine" });
+    expect(await api.call("delete_notebook", { notebookId: notebook.id })).toMatchObject({ deleted: true, notebookCount: 1 });
     const after = api.bytes(everything);
     const texts = (state) => state.contents.map(({ revision: _revision, ...content }) => content);
     expect(texts(after)).toEqual(texts(before));
-    expect(after.files).toEqual(before.files);
+    // Two files more, and the ones from before as they were.
+    expect(after.files).toHaveLength(before.files.length + 2);
+    expect(after.files).toEqual(expect.arrayContaining(before.files));
+    expect(after.resources).toContainEqual(before.resources.find(({ id }) => id === file.id));
   });
 
   test("a person can change them, and take the mark off", async () => {
@@ -342,7 +411,9 @@ describe("agents and originals", () => {
     await api.markNotebook("nb_laws", false);
     expect(await api.call("move_memos", { memoIds: [law], notebookId: "nb_work" })).toMatchObject({ moved: 1 });
     expect(await mergeMemosRecord(api.db, WORKSPACE, { memoIds: [law, note] }, PERSON, "person")).toHaveProperty("id");
-    expect(await emptyTrashMemosRecord(api.env, WORKSPACE, PERSON)).toBe(3);
+    expect((await api.send("DELETE", "/api/v1/notebooks/nb_box", undefined, "person")).status).toBe(200);
+    expect((await api.send("PATCH", `/api/v1/resources/${file.id}`, { filename: "renamed.txt" }, "person")).body.resource.filename).toBe("renamed.txt");
+    expect(await emptyTrashMemosRecord(api.env, WORKSPACE, PERSON)).toBe(4);
   });
 
   test("the switches of the site reach the instance", async () => {
@@ -352,11 +423,11 @@ describe("agents and originals", () => {
       return fetchEdgeEverApp(new Request(input, { ...init, headers }), { ...api.env, EDGE_EVER_AUTH_PASSWORD: "configured", EDGE_EVER_RUNTIME: "self-hosted-bun" }, { waitUntil: () => undefined, passThroughOnException: () => undefined });
     } });
     const marked = async () => (await client.listNotebooks()).notebooks.filter((notebook) => notebook.markedOriginal).map((notebook) => notebook.id);
-    expect(await marked()).toEqual(["nb_laws"]);
+    expect(await marked()).toEqual(["nb_laws", "nb_binder"]);
     expect(await client.getMemoOriginal(law)).toEqual({ marked: false, original: true });
     await client.updateNotebook("nb_laws", { markedOriginal: false });
     await client.updateNotebook("nb_work", { markedOriginal: true });
-    expect(await marked()).toEqual(["nb_work"]);
+    expect(await marked()).toEqual(["nb_work", "nb_binder"]);
     expect(await client.getMemoOriginal(law)).toEqual({ marked: false, original: false });
     expect(await client.setMemoOriginal(law, true)).toEqual({ marked: true, original: true });
     expect(await client.setMemoOriginal(law, false)).toEqual({ marked: false, original: false });
@@ -367,7 +438,7 @@ describe("agents and originals", () => {
       expect(await api.send(method, path, body)).toMatchObject({ status: 403, body: { error: { code: "original_text" } } });
     }
     expect(api.sqlite.query("SELECT (SELECT COUNT(*) FROM original_notebooks) AS books, (SELECT COUNT(*) FROM original_memos) AS notes, (SELECT name FROM notebooks WHERE id = 'nb_laws') AS name").get())
-      .toEqual({ books: 1, notes: 1, name: "Laws" });
+      .toEqual({ books: 2, notes: 2, name: "Laws" });
   });
 
   test("an agent cannot lock a table that has a fact index, and a person can", async () => {
@@ -395,7 +466,7 @@ describe("agents and originals", () => {
     for (const [name, args] of [
       ["update_memo", () => ({ memoId: law, contentMarkdown: "a summary" })], ["update_memo", () => ({ memoId: law, notebookId: "nb_work" })],
       ["move_memos", () => ({ memoIds: [law], notebookId: "nb_work" })], ["trash_memos", () => ({ memoIds: [law] })], ["merge_memos", () => ({ memoIds: [law, own] })],
-      ["restore_memo_revision", () => ({ memoId: law, revisionId: "rev_old" })], ["move_notebook", () => ({ notebookId: "nb_fire", parentId: "nb_work" })],
+      ["restore_memo_revision", () => ({ memoId: law, revisionId: "rev_old" })], ["delete_notebook", () => ({ notebookId: "nb_empty" })], ["move_notebook", () => ({ notebookId: "nb_fire", parentId: "nb_work" })],
       ["update_table_record", () => ({ memoId: sheet, recordId: "rec_1", expectedRevision: api.revisionOf(sheet), cells: { said: "changed" } })],
       ["update_table_schema", () => ({ memoId: sheet, expectedRevision: api.revisionOf(sheet), operations: [{ op: "add_field", field: { name: "More", type: "text" } }] })],
     ]) {
@@ -404,6 +475,20 @@ describe("agents and originals", () => {
       expect(api.bytes(everything)).toEqual(before);
       api.sqlite.exec("DELETE FROM original_notebooks");
     }
+    for (const [method, path, body] of [["DELETE", "/api/v1/notebooks/nb_empty"], ["POST", "/api/v1/notebooks/nb_empty/trash"], ["PATCH", `/api/v1/resources/${file.id}`, { filename: "another.txt" }]]) {
+      api.interrupt(() => { api.sqlite.exec("INSERT INTO original_notebooks (notebook_id) VALUES ('nb_laws')"); });
+      expect({ method, path, status: (await api.send(method, path, body)).status }).toEqual({ method, path, status: 403 });
+      expect(api.bytes(everything)).toEqual(before);
+      api.sqlite.exec("DELETE FROM original_notebooks");
+    }
+  });
+
+  test("a context that cannot be written to says as well that an agent calls", async () => {
+    const auth = { kind: "user", actorType: "user", actorId: "usr_1", username: "person", displayName: null, scopes: [], workspaceId: WORKSPACE, role: "owner" };
+    const before = api.bytes(everything);
+    const call = callMcpTool({ env: api.env, get: (key) => (key === "auth" ? auth : undefined) }, auth, "update_memo", { memoId: law, contentMarkdown: "a summary" });
+    await expect(call).rejects.toMatchObject({ code: "original_text" });
+    expect(api.bytes(everything)).toEqual(before);
   });
 
   test("the trash is no way out of a marked notebook", async () => {
@@ -459,5 +544,71 @@ describe("agents and originals", () => {
       expect(next.backup).toBeGreaterThan(last.backup);
       last = next;
     }
+  });
+});
+
+describe("work that runs by itself", () => {
+  let api;
+  beforeEach(async () => { api = await create(); });
+  const person = (method, path, body) => api.send(method, path, body, "person");
+  test("a render that an agent queued before the mark is not saved into the original", async () => {
+    const render = async (marked) => {
+      const { memo } = await api.call("create_poster_memo", { notebookId: "nb_work", title: "Notice", heading: "Fire doors stay shut" });
+      const before = parsePosterDocument((await person("GET", `/api/v1/memos/${memo.id}`)).body.memo.contentMarkdown);
+      const queued = await api.call("request_poster_render", { memoId: memo.id, expectedRevision: api.revisionOf(memo.id), templateId: "folio" });
+      const { job } = (await person("POST", "/api/v1/poster-render/claim")).body;
+      expect(job).toMatchObject({ id: queued.id, memoId: memo.id });
+      const form = new FormData();
+      form.set("file", new File([Buffer.from(PIXEL, "base64")], "poster-preview.png", { type: "image/png" }));
+      const { resource } = (await person("POST", `/api/v1/memos/${memo.id}/resources`, form)).body;
+      if (marked) await setMemoOriginal(api.db, WORKSPACE, memo.id, true, PERSON);
+      const text = api.bytes([memo.id]);
+      const answer = await person("POST", `/api/v1/poster-render/${job.id}/complete`, { claimToken: job.claimToken, document: { ...before, templateId: "folio", previewResourceId: resource.id } });
+      return { answer, unchanged: Bun.deepEquals(api.bytes([memo.id]), text), job };
+    };
+    const saved = await render(false);
+    expect({ status: saved.answer.status, unchanged: saved.unchanged }).toEqual({ status: 200, unchanged: false });
+    const { answer, unchanged, job } = await render(true);
+    expect({ status: answer.status, code: answer.body.error.code, unchanged }).toEqual({ status: 403, code: "original_text", unchanged: true });
+    // The page then says that it failed, and the agent learns of it.
+    expect((await person("POST", `/api/v1/poster-render/${job.id}/complete`, { claimToken: job.claimToken, errorCode: "render_failed" })).status).toBe(200);
+    expect(await api.call("get_poster_render_job", { jobId: job.id })).toMatchObject({ status: "failed" });
+  });
+
+  test("a sync with another service holds back, and a person takes the change over", async () => {
+    const { connector } = (await person("POST", "/api/v1/connectors", { providerId: "email-imap", name: "Mail", config: { host: "imap.example.com", port: 993, tls: true, username: "a@example.com" }, secrets: { password: "secret" } })).body;
+    const { binding } = (await person("POST", `/api/v1/connectors/${connector.id}/bindings`, { name: "Folder", notebookId: "nb_work", config: { mailbox: "Letters" } })).body;
+    const letter = (id, version) => ({ externalId: id, title: `Letter ${id}`, markdown: `wording ${version} of ${id}`, revision: String(version) });
+    const sync = async (version, triggerType) => (await person("POST", `/api/v1/connectors/${connector.id}/bindings/${binding.id}/ingest`, { triggerType, documents: ["a", "b"].map((id) => letter(id, version)) })).body;
+    const [original, other] = (await sync(1, "scheduled")).createdMemoIds;
+    await setMemoOriginal(api.db, WORKSPACE, original, true, PERSON);
+    const before = api.bytes([original]);
+    for (const [version, triggerType] of [[2, "scheduled"], [3, "manual"]]) {
+      // The other note of the same run is still brought up to date.
+      expect(await sync(version, triggerType)).toMatchObject({ updatedMemoIds: [other], conflictedMemoIds: [original], run: { status: "succeeded" } });
+      expect(api.bytes([original])).toEqual(before);
+    }
+    expect((await person("GET", `/api/v1/memos/${original}/connector-links`)).body.links)
+      .toMatchObject([{ syncState: "conflict", lastError: expect.stringContaining("original text") }]);
+    const taken = await person("POST", `/api/v1/memos/${original}/connectors/${connector.id}/pull-apply`, { document: letter("a", 3) });
+    expect(taken).toMatchObject({ status: 200, body: { updated: true } });
+    expect(api.bytes([original]).contents[0].content_markdown).toBe("wording 3 of a");
+  });
+
+  test("a public form is closed while its table is an original", async () => {
+    const answers = await api.add("nb_work", "Answers", table([{ from: "2026-01-05", topic: "a", said: "b" }]));
+    const { form } = (await person("PUT", `/api/v1/memos/${answers}/form`, { enabled: true, passwordProtected: false, title: "Answers", description: "", submitLabel: "Send", fields: [{ fieldId: "topic", required: true }] })).body;
+    const submit = () => api.send("POST", `/api/public/forms/${form.token}/submissions`, { cells: { topic: "from a visitor" } });
+    expect((await submit()).status).toBe(201);
+    const before = api.bytes([answers]);
+    expect(before.rows).toHaveLength(2);
+    // Marked right before the row is written.
+    api.interrupt(() => { api.sqlite.query("INSERT INTO original_memos (memo_id) VALUES (?)").run(answers); });
+    expect(await submit()).toMatchObject({ status: 403, body: { error: { code: "original_text" } } });
+    expect((await submit()).status).toBe(404);
+    expect((await api.send("GET", `/api/public/forms/${form.token}`)).status).toBe(404);
+    expect(api.bytes([answers])).toEqual(before);
+    await setMemoOriginal(api.db, WORKSPACE, answers, false, PERSON);
+    expect((await submit()).status).toBe(201);
   });
 });

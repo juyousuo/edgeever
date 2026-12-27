@@ -22,6 +22,7 @@ import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { isDemoModeEnabled } from "./demo-mode";
 import { createId, isoNow } from "./entity-utils";
 import { apiError, notFound } from "./http-errors";
+import { isOriginalSql } from "./original-texts";
 import { getAuditActor, getWorkspaceId, requireUser } from "./request-auth";
 import {
   createAttachmentResource,
@@ -71,6 +72,7 @@ const loadForm = (c: AppContext, token: string) => c.env.storage.db.prepare(
      AND EXISTS (
        SELECT 1 FROM memos m
        WHERE m.id = table_forms.memo_id AND m.workspace_id = table_forms.workspace_id AND m.is_deleted = 0
+         AND NOT ${isOriginalSql("m")}
      )`,
 ).bind(token).first<TableFormRow>();
 

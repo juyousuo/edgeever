@@ -1108,6 +1108,9 @@ const ensureDemoSeed = async (
 };
 
 export { acquireMaintenanceLease };
+/** Every route that can change something, so that a test can ask whether each of them has been considered. */
+export const listWritingRoutes = () => [...new Set(app.routes.filter(({ method, path }) => method !== "GET" && method !== "ALL" && !path.includes("*"))
+  .map(({ method, path }) => `${method} ${path}`))];
 
 const resetDemoData = async (
   env: Bindings,

@@ -103,6 +103,7 @@ export type AuthContext = {
 export type AuditActor = {
   actorType: "user" | "agent";
   actorId: string | null;
+  /** No person decides about this write: an agent's tool call, or work that runs by itself. */
   viaTool?: true;
 };
 

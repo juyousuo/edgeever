@@ -4,7 +4,7 @@ import { AppError } from "./app-error";
 import { auditStatement } from "./audit";
 import { createId, isoNow, slugify } from "./entity-utils";
 import { softDeleteMemoStatements } from "./memo-trash-statements";
-import { guarded, keepOriginalNotebookInPlace, keepOriginalsBelow, markOriginal } from "./original-texts";
+import { guarded, keepOriginalNotebookInPlace, keepOriginalsBelow, markOriginal, refuseOriginalsBelow } from "./original-texts";
 import { memoNotebookAccessSql, notebookAccessBinds, notebookIdsBind, notebookInListSql, type NotebookAccess } from "./token-notebook-access";
 import type { DatabaseAdapter } from "./storage-contract";
 import { isInboxNotebook, workspaceInboxId } from "./workspace-provisioning";
@@ -416,7 +416,10 @@ export const deleteNotebookTree = async (
 
   const targetIds = notebookIds;
 
-  if (options.dryRun) return result(notebookIds);
+  if (options.dryRun) {
+    await refuseOriginalsBelow(db, workspaceId, actor, id);
+    return result(notebookIds);
+  }
 
   const now = isoNow();
   const inboxId = workspaceInboxId(workspaceId);
@@ -456,7 +459,7 @@ export const deleteNotebookTree = async (
       INSERT INTO audit_events (id, actor_type, actor_id, action, entity_type, entity_id, metadata_json, created_at)
       SELECT ?, ?, ?, 'notebook.delete', 'notebook', ?, ?, ? WHERE changes() = ?
     `).bind(createId("audit"), actor.actorType, actor.actorId, id, JSON.stringify({ notebookIds: targetIds }), now, targetIds.length);
-    const [, audited] = await db.batch([update, auditDelete]);
+    const audited = (await guarded(db.batch([...keepOriginalsBelow(db, workspaceId, actor, id), update, auditDelete]))).at(-1);
     // Adapter UPDATE metadata may include sync-trigger writes. The conditional
     // audit uses SQLite changes(), which counts only the notebook rows.
     if (!(Number(audited?.meta.changes) > 0)) {
@@ -476,7 +479,7 @@ export const deleteNotebookTree = async (
   statements.push(auditStatement(db, actor.actorType, actor.actorId, "notebook.delete", "notebook", id, {
     notebookIds: targetIds,
   }));
-  await db.batch(statements);
+  await guarded(db.batch([...keepOriginalsBelow(db, workspaceId, actor, id), ...statements]));
   return result(targetIds);
 };
 

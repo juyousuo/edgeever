@@ -125,7 +125,7 @@ import {
 } from "./tag-service";
 import { getFactOverviews } from "./table-fact-overview";
 import { findOriginalPassages } from "./original-passages";
-import { readOriginalState, setMemoOriginal } from "./original-texts";
+import { readOriginalState, refuseOriginals, setMemoOriginal } from "./original-texts";
 import { queryTableFacts, setTableFactIndex } from "./table-fact-service";
   import type { DatabaseAdapter } from "./storage-contract";
   import { getWorkspaceStats } from "./workspace-stats-service";
@@ -505,13 +505,19 @@ export const callMcpTool = async (
     }
     case "find_original_passages": {
       assertScope(auth, "read:memos");
-      const place = (name: "page" | "paragraph" | "second") => args[name] === undefined ? null : Number(args[name]);
+      const place = (name: "page" | "paragraph" | "second", from: number) => {
+        const value = args[name];
+        if (value === undefined) return null;
+        // A place that cannot exist would pass for "nothing stands there".
+        if (typeof value !== "number" || !Number.isInteger(value) || value < from) throw new AppError("invalid_params", `${name} must be an integer from ${from}`, 400);
+        return value;
+      };
       return await findOriginalPassages(c.env.storage.db, auth.workspaceId, {
         notebookAccess,
         query: getOptionalString(args.query),
         memoId: getOptionalString(args.memoId),
         notebookId: getOptionalString(args.notebookId),
-        page: place("page"), paragraph: place("paragraph"), second: place("second"),
+        page: place("page", 0), paragraph: place("paragraph", 1), second: place("second", 0),
         limit: clampNumber(Number(args.limit ?? 10), 1, 50),
         cursor: getOptionalString(args.cursor),
       });
@@ -735,6 +741,8 @@ export const callMcpTool = async (
       const renderMemo = await getMemoDetail(c.env.storage.db, auth.workspaceId, getRequiredString(args.memoId, "memoId"));
       if (!renderMemo) throw new AppError("not_found", "Memo not found", 404);
       assertMemoAccess(renderMemo, "write", "request a poster render");
+      // The finished render is saved into the note.
+      await refuseOriginals(c.env.storage.db, auth.workspaceId, getAuditActor(c), [renderMemo.id]);
       const input = {
         workspace: auth.workspaceId,
         memoId: renderMemo.id,

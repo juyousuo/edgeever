@@ -32,10 +32,12 @@ const inOriginalSql = (notebook: string) => `EXISTS (
 export const isOriginalSql = (memo: string) =>
   `(EXISTS (SELECT 1 FROM original_memos o WHERE o.memo_id = ${memo}.id) OR ${inOriginalSql(`${memo}.notebook_id`)})`;
 
-const refusal = (what = "This is kept as an original text. Agents can read, quote and add originals, but not change, move out, merge or delete them. A person can, on the site. A long text that takes several steps can be written in another notebook and moved here when it is complete.") =>
+const refusal = (what = "This is kept as an original text. Agents can read, quote and add originals, but not change, move out, merge or delete them, or delete their notebooks. A person can, on the site. A long text that takes several steps can be written in another notebook and moved here when it is complete.") =>
   new AppError("original_text", what, 403);
 
 type Actor = Pick<AuditActor, "actorType" | "viaTool">;
+/** Whoever writes for a queued render, a sync or a public form: no person decides about this note at that moment. */
+export const unattended = <T extends Actor>(actor: T): T => ({ ...actor, viaTool: true });
 /** With a token, or through the tools with a person's sign-in, as the desktop app's agents and the assistant do. */
 const isAgent = (actor: Actor) => actor.actorType === "agent" || actor.viaTool === true;
 type Touched = { sql: string; binds: (string | null)[] };
@@ -48,7 +50,7 @@ type Touched = { sql: string; binds: (string | null)[] };
 const guard = (db: DatabaseAdapter, actor: Actor, { sql, binds }: Touched): PreparedStatementAdapter[] =>
   isAgent(actor) ? [db.prepare(`INSERT INTO original_text_guard (kept) SELECT 0 WHERE EXISTS (${sql})`).bind(...binds)] : [];
 
-/** Asked before stored files are deleted, because those do not come back with a rollback. */
+/** Asked before something that a rollback does not take back, such as deleting a stored file or queueing work, and for a preview. */
 const refuse = async (db: DatabaseAdapter, actor: Actor, { sql, binds }: Touched) => {
   if (isAgent(actor) && await db.prepare(sql).bind(...binds).first()) throw refusal();
 };
@@ -91,12 +93,16 @@ const TREE = `WITH RECURSIVE tree(id) AS (
     SELECT n.id FROM tree t CROSS JOIN notebooks n INDEXED BY idx_notebooks_parent ON n.parent_id = t.id
   )`;
 
-/** Before a notebook goes to the trash with everything in it. */
-export const keepOriginalsBelow = (db: DatabaseAdapter, workspaceId: string, actor: Actor, notebookId: string) =>
-  guard(db, actor, {
-    sql: `${TREE} SELECT 1 FROM tree t CROSS JOIN memos m ON m.workspace_id = ? AND m.notebook_id = t.id AND m.is_deleted = 0 WHERE ${isOriginalSql("m")}`,
-    binds: [notebookId, workspaceId, workspaceId],
-  });
+/** A notebook with everything below it: marked ones, ones that stand below a marked one, and marked notes, also in the trash. */
+const below = (workspaceId: string, notebookId: string): Touched => ({
+  sql: `${TREE} SELECT 1 FROM tree t WHERE ${inOriginalSql("t.id")} OR EXISTS (
+    SELECT 1 FROM memos m CROSS JOIN original_memos o ON o.memo_id = m.id WHERE m.workspace_id = ? AND m.notebook_id = t.id)`,
+  binds: [notebookId, workspaceId, workspaceId],
+});
+
+/** Before a notebook is deleted, empty or with everything in it. */
+export const keepOriginalsBelow = (db: DatabaseAdapter, workspaceId: string, actor: Actor, notebookId: string) => guard(db, actor, below(workspaceId, notebookId));
+export const refuseOriginalsBelow = (db: DatabaseAdapter, workspaceId: string, actor: Actor, notebookId: string) => refuse(db, actor, below(workspaceId, notebookId));
 
 /** Says in words why a guarded transaction failed. */
 export const explainOriginal = (error: unknown) => matchesDatabaseError(error, /\boriginal_text_kept\b/)

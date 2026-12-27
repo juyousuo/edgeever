@@ -145,5 +145,10 @@ describe("finding passages", () => {
     for (const args of [{}, { page: 1, query: "a" }, { paragraph: 2, notebookId: "nb_a", query: "a" }, { query: "a", cursor: "nonsense" }]) {
       await expect(find(args)).rejects.toMatchObject({ code: "invalid_params" });
     }
+    // A place that cannot exist is an error, and not an empty answer.
+    for (const place of [{ page: -1 }, { page: 1.5 }, { page: "2" }, { page: null }, { paragraph: 0 }, { paragraph: "two" }, { second: -5 }, { second: Number.NaN }]) {
+      await expect(find({ memoId: long, ...place })).rejects.toMatchObject({ code: "invalid_params" });
+    }
+    expect((await find({ memoId: long, paragraph: 3 })).passages).toHaveLength(1);
   });
 });

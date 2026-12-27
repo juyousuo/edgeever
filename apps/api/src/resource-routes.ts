@@ -8,7 +8,7 @@ import { parseByteRange, rangeNotSatisfiable } from "./byte-range";
 import { isoNow } from "./entity-utils";
 import { apiError, badRequest, notFound } from "./http-errors";
 import { resolveObjectStorage } from "./object-storage";
-import { refuseOriginals } from "./original-texts";
+import { guarded, keepOriginals, refuseOriginals } from "./original-texts";
 import { getSharedWithMeResourceRow } from "./internal-share-service";
 import { getPendingResourceBlobRow } from "./pending-resource-service";
 import {
@@ -553,16 +553,21 @@ export const registerResourceRoutes = (
 
       const now = isoNow();
       const actor = getAuditActor(context);
-      await context.env.storage.db.batch([
-        context.env.storage.db.prepare(
-          `UPDATE resources SET filename = ?, updated_at = ? WHERE id = ?`,
-        ).bind(filename, now, resourceId),
-        auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.rename", "resource", resourceId, {
-          memoId: resource.memo_id,
-          previousFilename: resource.filename,
-          filename,
-        }),
-      ]);
+      try {
+        await guarded(context.env.storage.db.batch([
+          ...keepOriginals(context.env.storage.db, workspaceId, actor, [resource.memo_id]),
+          context.env.storage.db.prepare(
+            `UPDATE resources SET filename = ?, updated_at = ? WHERE id = ?`,
+          ).bind(filename, now, resourceId),
+          auditStatement(context.env.storage.db, actor.actorType, actor.actorId, "resource.rename", "resource", resourceId, {
+            memoId: resource.memo_id,
+            previousFilename: resource.filename,
+            filename,
+          }),
+        ]));
+      } catch (error) {
+        return appErrorResponse(context, error);
+      }
 
       const updated = await dependencies.getResourceRow(
         context.env.storage.db,

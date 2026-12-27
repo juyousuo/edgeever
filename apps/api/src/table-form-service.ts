@@ -17,6 +17,7 @@ import {
 } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { applySharedMemoRecords, getMemoDetail, getSharedMemoWriteState, getTableMemoSource, updateMemoRecord } from "./memo-service";
+import { unattended } from "./original-texts";
 import type { DatabaseAdapter } from "./storage-contract";
 
 export const TABLE_FORM_ATTACHMENT_BYTES = 20 * 1024 * 1024;
@@ -159,7 +160,7 @@ export const appendTableFormSubmission = async (
       record.cells = { ...record.cells, ...values };
       try {
         await applySharedMemoRecords(db, form.workspace_id, shared, header, { puts: [record], deletes: [] },
-          { actorType: "user", actorId: form.created_by }, "table-form");
+          unattended({ actorType: "user", actorId: form.created_by }), "table-form");
         return { usedResourceIds: Object.values(values).flatMap((value) => Array.isArray(value) ? value.map((file) => file.resourceId) : []) };
       } catch (error) {
         if (error instanceof AppError && error.code === "revision_conflict") continue;
@@ -189,7 +190,7 @@ export const appendTableFormSubmission = async (
         contentJson: markdownToDoc(tableFallbackMarkdown(next)),
         tags: current.tags,
       },
-      { actorType: "user", actorId: form.created_by },
+      unattended({ actorType: "user", actorId: form.created_by }),
       "table-form",
       false,
     );
