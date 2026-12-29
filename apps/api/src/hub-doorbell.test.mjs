@@ -184,3 +184,77 @@ describe("hub doorbell diagnostics", () => {
     } finally { logs.restore(); }
   });
 });
+
+describe("personal hub per-agent routing (draft)", () => {
+  const pfields = [
+    {name: "指派目標 Agent", id: "f0", type: "select"},
+    {name: "狀態", id: "f1", type: "select"},
+    {name: "通知狀態", id: "f2", type: "select"},
+    {name: "單號／關聯卡號", id: "f3", type: "text"},
+    {name: "任務標題", id: "f4", type: "text"},
+  ];
+  const secret = "route-fixture-not-real-secret-000000";
+  const registry = JSON.stringify([
+    {id: "hermes", agent: "JYS-Hermes", assignees: ["JYS-Hermes"], url: "https://personal-hermes.example.test/doorbell", secret_binding: "EDGE_EVER_HUB_DOORBELL_SECRET_HERMES", enabled: true},
+    {id: "codex", agent: "Codex", assignees: ["Codex", "Codex-Dot(Dotee)"], url: "https://personal-codex.example.test/doorbell", secret_binding: "EDGE_EVER_HUB_DOORBELL_SECRET_CODEX", enabled: true},
+    {id: "claude", agent: "Claude-Duet", assignees: ["Claude-Duet"], url: "https://personal-claude.example.test/doorbell", secret_binding: "EDGE_EVER_HUB_DOORBELL_SECRET_CLAUDE", enabled: false},
+  ]);
+  const setup = (extra = {}) => {
+    const f = fixture();
+    Object.assign(f.env, {EDGE_EVER_HUB_DOORBELL_REGISTRY: registry,
+      EDGE_EVER_HUB_DOORBELL_SECRET_HERMES: secret, EDGE_EVER_HUB_DOORBELL_SECRET_CODEX: secret,
+      EDGE_EVER_HUB_DOORBELL_SECRET_CLAUDE: secret}, extra);
+    return f;
+  };
+  const mk = (assignee, status, ref, title = "一般任務") => ({...commit, fields: pfields,
+    puts: [{id: "r1", cells: {f0: assignee, f1: status, f2: "無須通知", f3: ref, f4: title}}]});
+  const run = async (f, c) => {
+    const active = attachHubDoorbell(f.env, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+    signalHubTableCommit(active.storage.db, c);
+    await Promise.all(f.tasks);
+    return f.calls;
+  };
+
+  test("assigned non-Grok ticket rings only that agent's route with personal payload", async () => {
+    const calls = await run(setup(), mk("JYS-Hermes", "待接單", "JUY-99"));
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("https://personal-hermes.example.test/doorbell");
+    const body = JSON.parse(calls[0].init.body);
+    expect(Object.keys(body).sort()).toEqual(["event_id", "kind", "record_ref", "table_revision", "target_agent", "timestamp"]);
+    expect(body.kind).toBe("personal_ticket");
+    expect(body.record_ref).toBe("JUY-99");
+    expect(body.target_agent).toBe("JYS-Hermes");
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+      {name: "HMAC", hash: "SHA-256"}, false, ["verify"]);
+    const sig = Uint8Array.from(calls[0].init.headers["X-EdgeEver-Signature"].slice(7).match(/../g), h => parseInt(h, 16));
+    expect(await crypto.subtle.verify("HMAC", key, sig, new TextEncoder().encode(calls[0].init.body))).toBe(true);
+  });
+  test("Codex-Dot(Dotee) maps to the Codex route", async () => {
+    const calls = await run(setup(), mk("Codex-Dot(Dotee)", "待接單", "JUY-98"));
+    expect(calls.map(c => c.url)).toEqual(["https://personal-codex.example.test/doorbell"]);
+  });
+  test("Grok ticket keeps the original four-field doorbell and is not routed", async () => {
+    const calls = await run(setup(), mk("Grok-Bot", "待接單", "JUY-97"));
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe("https://example.test/doorbell");
+    expect(Object.keys(JSON.parse(calls[0].init.body)).sort()).toEqual(["event_id", "table_revision", "target_agent", "timestamp"]);
+  });
+  test("without registry, non-Grok tickets stay silent (original behaviour)", async () => {
+    const calls = await run(fixture(), mk("JYS-Hermes", "待接單", "JUY-96"));
+    expect(calls.length).toBe(0);
+  });
+  test("test-marked, non-待接單, disabled route and unrouted assignees are silent", async () => {
+    for (const c of [mk("JYS-Hermes", "待接單", "TEST-JUY37"), mk("JYS-Hermes", "待接單", "JUY-95", "[測試] 門鈴"),
+      mk("JYS-Hermes", "進行中", "JUY-94"), mk("Claude-Duet", "待接單", "JUY-93"), mk("Muse", "待接單", "JUY-92")]) {
+      expect((await run(setup(), c)).length).toBe(0);
+    }
+  });
+  test("RING_TESTS lets a test-marked ticket ring its route", async () => {
+    const calls = await run(setup({EDGE_EVER_HUB_DOORBELL_RING_TESTS: "true"}), mk("JYS-Hermes", "待接單", "TEST-JUY37"));
+    expect(calls.map(c => c.url)).toEqual(["https://personal-hermes.example.test/doorbell"]);
+  });
+  test("invalid registry does not break the Grok doorbell", async () => {
+    const calls = await run(setup({EDGE_EVER_HUB_DOORBELL_REGISTRY: "{bad"}), mk("Grok-Bot", "待接單", "JUY-91"));
+    expect(calls.length).toBe(1);
+  });
+});

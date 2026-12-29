@@ -35,6 +35,9 @@ export type Bindings = {
   EDGE_EVER_HUB_DOORBELL_WORKSPACE_ID?: string;
   EDGE_EVER_HUB_DOORBELL_URL?: string;
   EDGE_EVER_HUB_DOORBELL_SECRET?: string;
+  /** Optional per-agent personal-hub routes (JSON). Unset keeps the Grok-only pilot. */
+  EDGE_EVER_HUB_DOORBELL_REGISTRY?: string;
+  EDGE_EVER_HUB_DOORBELL_RING_TESTS?: string;
   EDGE_EVER_CONTAINER_IMAGE?: string;
   EDGE_EVER_DEPLOYMENT_TRIGGER?: string;
   EDGE_EVER_DEPLOYMENT_METHOD?: string;
