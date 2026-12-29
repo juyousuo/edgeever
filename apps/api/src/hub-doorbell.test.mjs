@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { attachHubDoorbell, changedTableRows, signalHubTableCommit } from "./hub-doorbell";
 const fields = ["指派目標 Agent", "狀態", "通知狀態"].map((name, i) => ({name, id: "f" + i, type: "select"}));
 const row = {id: "record-private", cells: {f0:"Grok-Bot", f1:"待接單", f2:"無須通知", private:"synthetic private text"}};
@@ -71,4 +71,79 @@ describe("personal hub opt-in only", () => {
     expect(signal.aborted).toBe(true);
     expect(performance.now()-start).toBeLessThan(3000);
   }, 5000);
+});
+
+const captureLogs = () => {
+  const lines = [];
+  const warn = spyOn(console, "warn").mockImplementation((...args) => { lines.push(args); });
+  const info = spyOn(console, "info").mockImplementation((...args) => { lines.push(args); });
+  return {
+    text: () => JSON.stringify(lines),
+    restore() { warn.mockRestore(); info.mockRestore(); },
+  };
+};
+
+describe("hub doorbell diagnostics", () => {
+  test("logs attach skip reasons without secret values", () => {
+    const f = fixture();
+    const logs = captureLogs();
+    try {
+      attachHubDoorbell({...f.env, EDGE_EVER_HUB_DOORBELL_ENABLED:"false"}, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+      attachHubDoorbell(f.env, "https://team.example.test", f.wait);
+      attachHubDoorbell({...f.env, EDGE_EVER_HUB_DOORBELL_SECRET:"short-secret"}, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+      attachHubDoorbell({...f.env, EDGE_EVER_HUB_DOORBELL_URL:"https://example.test/other"}, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+      const text = logs.text();
+      expect(text).toContain("[hub-doorbell]");
+      expect(text).toContain("disabled");
+      expect(text).toContain("origin_mismatch");
+      expect(text).toContain("team.example.test");
+      expect(text).toContain("personal.example.test");
+      expect(text).toContain("secret_too_short");
+      expect(text).toContain("\"secretLength\":12");
+      expect(text).toContain("url_rejected");
+      expect(text).not.toContain(f.env.EDGE_EVER_HUB_DOORBELL_SECRET);
+      expect(text).not.toContain("short-secret");
+    } finally { logs.restore(); }
+  });
+  test("logs hook gates, fetch status, and never the signature or record text", async () => {
+    const f = fixture();
+    const logs = captureLogs();
+    try {
+      const active = attachHubDoorbell(f.env, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+      signalHubTableCommit(active.storage.db, {...commit, memoId:"other"});
+      signalHubTableCommit(active.storage.db, {...commit, puts:[{...row, cells:{...row.cells, f0:"Muse"}}]});
+      signalHubTableCommit(active.storage.db, commit);
+      await Promise.all(f.tasks);
+      const text = logs.text();
+      expect(text).toContain("attached");
+      expect(text).toContain("hook invoked after save");
+      expect(text).toContain("hook ran");
+      expect(text).toContain("memo_or_workspace_mismatch");
+      expect(text).toContain("no_matching_row");
+      expect(text).toContain("send scheduled");
+      expect(text).toContain("fetch result");
+      expect(text).toContain("\"status\":202");
+      expect(text).not.toContain(f.env.EDGE_EVER_HUB_DOORBELL_SECRET);
+      expect(text).not.toContain("sha256=");
+      expect(text).not.toContain("synthetic private text");
+      expect(text).not.toContain("record-private");
+    } finally { logs.restore(); }
+  });
+  test("logs send failure and waitUntil rejection without changing the save path", async () => {
+    const f = fixture();
+    const logs = captureLogs();
+    try {
+      const active = attachHubDoorbell({
+        ...f.env,
+        publicNetworkFetch: async () => { throw new Error("network down"); },
+      }, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, () => { throw new Error("waitUntil boom"); });
+      signalHubTableCommit(active.storage.db, commit);
+      await Promise.all(f.tasks);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const text = logs.text();
+      expect(text).toContain("waitUntil threw");
+      expect(text).toContain("send failed");
+      expect(text).not.toContain(f.env.EDGE_EVER_HUB_DOORBELL_SECRET);
+    } finally { logs.restore(); }
+  });
 });

@@ -1198,7 +1198,7 @@ describe("web repository resources", () => {
       await localDb.resources.put({ ...resourceFixture("local_resource_pending", { byteSize: 50, kind: "image" }), scope: SCOPE });
       const warm = await repository.listResources();
       expect(warm.summary).toEqual({ totalCount: 1201, totalBytes: 24050, imageCount: 901, attachmentCount: 300 });
-      await tick(10);
+      for (let waited = 0; refreshed.length === 0 && waited < 1000; waited += 10) await tick(10);
       expect(refreshed).toHaveLength(1);
       expect(refreshed[0].summary).toEqual({ totalCount: 1201, totalBytes: 24050, imageCount: 901, attachmentCount: 300 });
     } finally {

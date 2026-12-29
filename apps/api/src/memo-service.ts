@@ -618,6 +618,12 @@ export const applySharedMemoRecords = async (
     }
     throw error;
   }
+  if (db.hubTableCommitted) {
+    console.info("[hub-doorbell] shared-table save", {
+      wanted: db.wantsHubTableCommit?.(workspaceId, current.id) === true,
+      revision: nextRevision, puts: changes.puts.length,
+    });
+  }
   if (db.wantsHubTableCommit?.(workspaceId, current.id)) signalHubTableCommit(db, {
     workspaceId, memoId: current.id, revision: nextRevision, fields: header.fields, puts: changes.puts,
   });
@@ -1866,6 +1872,13 @@ export const updateMemoRecord = retryAtTableCutover(async (
     throw error;
   }
 
+  if (db.hubTableCommitted) {
+    console.info("[hub-doorbell] memo save", {
+      wanted: db.wantsHubTableCommit?.(workspaceId, id) === true,
+      hasTable: Boolean(nextTable), hasDocumentUpdate, restore: Boolean(commit?.restoreRevision),
+      revision: nextRevision,
+    });
+  }
   if (db.wantsHubTableCommit?.(workspaceId, id) && nextTable && hasDocumentUpdate && !commit?.restoreRevision) {
     try {
       signalHubTableCommit(db, { workspaceId, memoId: id, revision: nextRevision,
