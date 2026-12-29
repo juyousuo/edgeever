@@ -195,8 +195,15 @@ async function sendDoorbell(
         console.warn(LOG, "send aborted before fetch");
         return;
       }
-      const response = await fetchPublic(endpoint, { method: "POST", body, redirect: "error",
+      // compatibility_date 2026-06-26 rejects redirect:"error" before the request is sent.
+      // manual never follows; Workers return the 3xx, browsers may return opaqueredirect.
+      const response = await fetchPublic(endpoint, { method: "POST", body, redirect: "manual",
         signal: abort.signal, headers: { "Content-Type": "application/json", "X-EdgeEver-Signature": "sha256=" + signature } });
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        console.warn(LOG, "send failed", "redirect", { status: response.status });
+        await response.body?.cancel();
+        return;
+      }
       console.info(LOG, "fetch result", { status: response.status });
       await response.body?.cancel();
     })();

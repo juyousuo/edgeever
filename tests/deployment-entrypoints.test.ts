@@ -112,6 +112,8 @@ describe("Cloudflare deployment entrypoints", () => {
 
     const wranglerConfig = readRepositoryFile("wrangler.toml");
     expect(wranglerConfig).toContain('main = ".wrangler/edgeever-worker/index.js"');
+    expect(wranglerConfig).toContain("keep_vars = true");
+    expect(wranglerConfig).not.toContain("EDGE_EVER_HUB_DOORBELL");
     expect(wranglerConfig).toContain("no_bundle = true");
     expect(wranglerConfig).toContain("find_additional_modules = true");
     expect(wranglerConfig).toContain('globs = ["modules/*.js"]');

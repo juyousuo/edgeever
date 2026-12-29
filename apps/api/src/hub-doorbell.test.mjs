@@ -39,7 +39,7 @@ describe("personal hub opt-in only", () => {
     expect(f.calls.length).toBe(1);
     const {url,init}=f.calls[0];
     expect(url).toBe(f.env.EDGE_EVER_HUB_DOORBELL_URL);
-    expect(init.redirect).toBe("error");
+    expect(init.redirect).toBe("manual");
     const body = JSON.parse(init.body);
     expect(Object.keys(body).sort()).toEqual(["event_id","table_revision","target_agent","timestamp"]);
     expect(body.table_revision).toBe(12);
@@ -128,6 +128,43 @@ describe("hub doorbell diagnostics", () => {
       expect(text).not.toContain("synthetic private text");
       expect(text).not.toContain("record-private");
     } finally { logs.restore(); }
+  });
+  test("does not follow redirects and logs 3xx or opaque redirects as send failures", async () => {
+    const cases = [
+      { status: 302, type: "default", location: "https://evil.example.test/steal" },
+      { status: 301, type: "default" },
+      { status: 0, type: "opaqueredirect" },
+    ];
+    for (const redirect of cases) {
+      const f = fixture();
+      const logs = captureLogs();
+      try {
+        const active = attachHubDoorbell({
+          ...f.env,
+          publicNetworkFetch: async (url, init) => {
+            f.calls.push({ url, init });
+            return {
+              status: redirect.status,
+              type: redirect.type,
+              headers: redirect.location ? new Headers({ Location: redirect.location }) : new Headers(),
+              body: { cancel: async () => {} },
+            };
+          },
+        }, f.env.EDGE_EVER_HUB_DOORBELL_ORIGIN, f.wait);
+        signalHubTableCommit(active.storage.db, commit);
+        await Promise.all(f.tasks);
+        expect(f.calls.length).toBe(1);
+        expect(f.calls[0].init.redirect).toBe("manual");
+        const text = logs.text();
+        expect(text).toContain("send failed");
+        expect(text).toContain("redirect");
+        expect(text).toContain(`"status":${redirect.status}`);
+        expect(text).not.toContain("fetch result");
+        expect(text).not.toContain(f.env.EDGE_EVER_HUB_DOORBELL_SECRET);
+        expect(text).not.toContain("sha256=");
+        if (redirect.location) expect(text).not.toContain(redirect.location);
+      } finally { logs.restore(); }
+    }
   });
   test("logs send failure and waitUntil rejection without changing the save path", async () => {
     const f = fixture();
