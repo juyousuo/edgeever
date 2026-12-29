@@ -28,6 +28,13 @@ export type Bindings = {
   connectPosterRenderEvents?: (request: Request, workspace: string) => Response | Promise<Response>;
   EDGE_EVER_AUTH_USERNAME?: string;
   EDGE_EVER_RUNTIME?: string;
+  /** Disabled unless the complete personal-site pilot configuration is provided. */
+  EDGE_EVER_HUB_DOORBELL_ENABLED?: string;
+  EDGE_EVER_HUB_DOORBELL_ORIGIN?: string;
+  EDGE_EVER_HUB_DOORBELL_MEMO_ID?: string;
+  EDGE_EVER_HUB_DOORBELL_WORKSPACE_ID?: string;
+  EDGE_EVER_HUB_DOORBELL_URL?: string;
+  EDGE_EVER_HUB_DOORBELL_SECRET?: string;
   EDGE_EVER_CONTAINER_IMAGE?: string;
   EDGE_EVER_DEPLOYMENT_TRIGGER?: string;
   EDGE_EVER_DEPLOYMENT_METHOD?: string;

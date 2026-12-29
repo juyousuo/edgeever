@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { attachHubDoorbell } from "./hub-doorbell";
 import { globSync, readFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { claimPosterRender } from "./poster-render-service";
@@ -748,6 +749,47 @@ describe("MCP template and AI instruction management", () => {
     expect(final.records.map((record) => record.id)).toEqual(["rec_sample"]);
     const stored = sqlite.query("SELECT content_markdown FROM memo_contents WHERE memo_id = ?").get(memoId);
     expect(parseTableDocument(stored.content_markdown)?.records.map((record) => record.id)).toEqual(["rec_sample"]);
+  });
+
+
+  test("pilot doorbell fires only after committed MCP record mutations, not a stale write", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_doorbell', 'ws_mcp', 'Fixture')").run();
+    const call = (tool,args) => callMcpTool(context, auth, tool,args);
+    const created = await call("create_table_memo", {notebookId:"nb_doorbell",title:"Fixture",
+      fields:[{name:"指派目標 Agent",type:"select",options:["Grok-Bot","Muse"]},
+        {name:"狀態",type:"select",options:["待接單","進行中"]},
+        {name:"通知狀態",type:"select",options:["無須通知","待通知 Ben"]}]});
+    const memoId = created.memo.id;
+    const initial = await call("get_table_records",{memoId});
+    const [target,status,notify] = initial.fields.map(field=>field.id);
+    const calls=[], tasks=[];
+    context.env = attachHubDoorbell({...context.env,
+      EDGE_EVER_HUB_DOORBELL_ENABLED:"true", EDGE_EVER_HUB_DOORBELL_ORIGIN:"https://personal.example.test",
+      EDGE_EVER_HUB_DOORBELL_MEMO_ID:memoId, EDGE_EVER_HUB_DOORBELL_WORKSPACE_ID:"ws_mcp",
+      EDGE_EVER_HUB_DOORBELL_URL:"https://receiver.example.test/doorbell",
+      EDGE_EVER_HUB_DOORBELL_SECRET:"fixture-not-a-live-secret-000000",
+      publicNetworkFetch:async (_url,init)=>{
+        const data=JSON.parse(init.body);
+        const committed=sqlite.query("SELECT revision FROM memo_contents WHERE memo_id = ?").get(memoId);
+        calls.push({data, committed:committed.revision});return new Response(null,{status:202});
+      }}, "https://personal.example.test", job=>tasks.push(job));
+    const added=await call("add_table_record",{memoId,expectedRevision:initial.revision,
+      cells:{[target]:"Grok-Bot",[status]:"待接單",[notify]:"無須通知"}});
+    await Promise.all(tasks);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].data.table_revision).toBe(added.revision);
+    expect(calls[0].committed).toBe(added.revision);
+    await expect(call("update_table_record",{memoId,recordId:added.recordId,expectedRevision:initial.revision,
+      cells:{[status]:"進行中"}})).rejects.toMatchObject({code:"revision_conflict"});
+    const changed=await call("update_table_record",{memoId,recordId:added.recordId,expectedRevision:added.revision,
+      cells:{[status]:"進行中"}});
+    await Promise.all(tasks);
+    expect(calls).toHaveLength(1);
+    await call("update_table_record",{memoId,recordId:added.recordId,expectedRevision:changed.revision,
+      cells:{[notify]:"待通知 Ben"}});
+    await Promise.all(tasks);
+    expect(calls).toHaveLength(2);
   });
 
   test("rejects stale revisions, invalid cells, non-tables, and missing scope for table tools", async () => {
