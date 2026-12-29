@@ -14,6 +14,152 @@ type WaitUntil = (job: Promise<void>) => void;
 
 const LOG = "[hub-doorbell]";
 
+// --- Personal hub per-agent routing (draft, JUY-37) -------------------------
+// Opt-in via EDGE_EVER_HUB_DOORBELL_REGISTRY. When unset, behaviour is exactly
+// the original Grok-only pilot. Destinations come only from the registry.
+type PersonalRoute = {
+  id: string;
+  agent: string;
+  assignees: string[];
+  url: string;
+  secretBinding: string;
+  enabled: boolean;
+};
+
+const PERSONAL_SECRET_BINDING = /^EDGE_EVER_HUB_DOORBELL_SECRET_[A-Z0-9_]+$/;
+const PERSONAL_TEST_MARK = /TEST|測試/i;
+const PERSONAL_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+const envText = (env: Bindings, name: string): string | undefined => {
+  const value = (env as Bindings & Record<string, unknown>)[name];
+  return typeof value === "string" ? value : undefined;
+};
+
+const parsePersonalRegistry = (raw: string | undefined): PersonalRoute[] | undefined => {
+  if (!raw?.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const routes: PersonalRoute[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") return undefined;
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== "string" || !row.id.trim()
+        || typeof row.agent !== "string" || !row.agent.trim()
+        || !Array.isArray(row.assignees) || !row.assignees.length
+        || row.assignees.some(a => typeof a !== "string" || !a.trim())
+        || typeof row.url !== "string" || typeof row.secret_binding !== "string"
+        || typeof row.enabled !== "boolean") return undefined;
+      routes.push({
+        id: row.id.trim(), agent: row.agent.trim(),
+        assignees: (row.assignees as string[]).map(a => a.trim()),
+        url: row.url, secretBinding: row.secret_binding, enabled: row.enabled,
+      });
+    }
+    return routes;
+  } catch {
+    return undefined;
+  }
+};
+
+const personalEndpoint = (value: string): URL | undefined => {
+  try {
+    const endpoint = new URL(value);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash
+      || endpoint.search || endpoint.pathname !== "/doorbell" || endpoint.port) return undefined;
+    return endpoint;
+  } catch {
+    return undefined;
+  }
+};
+
+const uniqueNamed = (fields: TableDocument["fields"], name: string): string | undefined => {
+  const matches = fields.filter(field => field.name === name);
+  return matches.length === 1 ? matches[0].id : undefined;
+};
+
+const schedule = (
+  fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, waitUntil: WaitUntil,
+  endpoint: string, secret: Uint8Array<ArrayBuffer>, body: string,
+): void => {
+  const job = sendDoorbell(fetchPublic, endpoint, secret, body);
+  void job.then(() => undefined, error => {
+    console.warn(LOG, "waitUntil rejection", errorName(error));
+  });
+  try {
+    waitUntil(job);
+  } catch (error) {
+    console.warn(LOG, "waitUntil threw", errorName(error));
+  }
+};
+
+const routePersonalAgents = (
+  env: Bindings, fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, waitUntil: WaitUntil,
+  commit: HubTableCommit, target: string, status: string,
+): void => {
+  const routes = parsePersonalRegistry(env.EDGE_EVER_HUB_DOORBELL_REGISTRY);
+  if (!routes) {
+    logSkip("personal_registry_invalid");
+    return;
+  }
+  const refField = uniqueNamed(commit.fields, "單號／關聯卡號");
+  const titleField = uniqueNamed(commit.fields, "任務標題");
+  if (!refField || !titleField) {
+    logSkip("personal_fields_missing", { ref: Boolean(refField), title: Boolean(titleField) });
+    return;
+  }
+  const ringTests = env.EDGE_EVER_HUB_DOORBELL_RING_TESTS === "true";
+  const sent = new Set<string>();
+  for (const row of commit.puts) {
+    if (row.cells[status] !== "待接單") continue;
+    const assignee = typeof row.cells[target] === "string" ? (row.cells[target] as string).trim() : "";
+    if (!assignee || assignee === "Grok-Bot") continue; // Grok keeps the original 4-field doorbell.
+    const ref = typeof row.cells[refField] === "string" ? (row.cells[refField] as string).trim() : "";
+    const title = typeof row.cells[titleField] === "string" ? (row.cells[titleField] as string) : "";
+    if (!PERSONAL_REF_RE.test(ref)) {
+      logSkip("personal_record_ref_invalid");
+      continue;
+    }
+    if (!ringTests && (PERSONAL_TEST_MARK.test(ref) || PERSONAL_TEST_MARK.test(title))) {
+      logSkip("personal_test_row");
+      continue;
+    }
+    const matches = routes.filter(route => route.enabled && route.assignees.includes(assignee));
+    if (matches.length !== 1) {
+      logSkip(matches.length ? "personal_ambiguous_route" : "personal_no_route");
+      continue;
+    }
+    const route = matches[0];
+    const dedupeKey = route.id + "\u0000" + ref;
+    if (sent.has(dedupeKey)) continue;
+    if (!PERSONAL_SECRET_BINDING.test(route.secretBinding)) {
+      logSkip("personal_secret_binding_rejected", { routeId: route.id });
+      continue;
+    }
+    const secretText = envText(env, route.secretBinding);
+    if (!secretText || new TextEncoder().encode(secretText).length < 32) {
+      logSkip("personal_secret_unset_or_short", { routeId: route.id });
+      continue;
+    }
+    const endpoint = personalEndpoint(route.url);
+    if (!endpoint) {
+      logSkip("personal_url_rejected", { routeId: route.id });
+      continue;
+    }
+    sent.add(dedupeKey);
+    const body = JSON.stringify({
+      event_id: crypto.randomUUID(),
+      timestamp: Math.floor(Date.now() / 1000),
+      table_revision: commit.revision,
+      kind: "personal_ticket",
+      record_ref: ref,
+      target_agent: route.agent,
+    });
+    schedule(fetchPublic, waitUntil, endpoint.href, new TextEncoder().encode(secretText), body);
+    console.info(LOG, "personal send scheduled", { revision: commit.revision, routeId: route.id });
+  }
+};
+
 const doorbellConfigured = (env: Bindings): boolean => Boolean(
   env.EDGE_EVER_HUB_DOORBELL_ENABLED
   || env.EDGE_EVER_HUB_DOORBELL_ORIGIN
@@ -130,6 +276,13 @@ export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: Wait
             notify: Boolean(notify),
           });
           return;
+        }
+        if (env.EDGE_EVER_HUB_DOORBELL_REGISTRY) {
+          try {
+            routePersonalAgents(env, fetchPublic, waitUntil, commit, target, status);
+          } catch (error) {
+            console.warn(LOG, "personal routing error", errorName(error));
+          }
         }
         const matched = commit.puts.some(row => row.cells[target] === "Grok-Bot"
           && (row.cells[status] === "待接單" || row.cells[notify] === "待通知 Ben"));
