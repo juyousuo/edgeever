@@ -503,7 +503,31 @@ describe("Cloudflare deployment entrypoints", () => {
     expect(workflow).toContain("Prefer this workflow over GitHub **Sync fork**");
   });
 
-  test("forks skip every workflow job except upstream updates", () => {
+  // Ben explicitly approved this one inert, same-repo PR verification job.
+  // Match the whole manifest, not just a comment, name, or permissive prefix.
+  // Changing permissions/triggers/job/steps requires a new explicit decision.
+  const approvedHubPilotWorkflow = "name: Hub webhook pilot verification\n\non:\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: hub-webhook-pilot-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n\njobs:\n  pilot:\n    # A fork-only, same-repository, single workline check. No production secrets,\n    # deployment permissions, workflow_dispatch, push or release triggers.\n    if: github.repository == 'juyousuo/edgeever' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/hub-webhook-wake-pilot-20261229'\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n      - uses: actions/checkout@v5\n        with:\n          persist-credentials: false\n      - uses: oven-sh/setup-bun@v2\n        with:\n          bun-version-file: package.json\n      - name: Install pinned dependencies\n        id: dependencies\n        run: bun install --frozen-lockfile\n      - run: bun run lint\n      - run: bun run typecheck\n      - run: bun run typecheck:mobile\n      - run: bun run build:web\n      - name: Doorbell contract and MCP commit integration\n        run: bun test apps/api/src/hub-doorbell.test.mjs apps/api/src/mcp-management-tools.test.mjs\n      # Isolate test globals and allow a slower test host to complete assertions.\n      # All existing bulk paths and integration cases remain; explicit per-test\n      # performance limits and assertions are unchanged.\n      # This long-running file is executed in its own process, then excluded\n      # by exact path from the bulk invocation (not removed from coverage).\n      - name: Full memo similarity regression (dedicated process)\n        run: bun test --isolate --timeout=15000 apps/api/src/memo-similarity.test.mjs\n      - name: Non-E2E bulk regression in isolated files\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        run: bun run test:bulk --isolate --timeout=15000 --path-ignore-patterns=apps/api/src/memo-similarity.test.mjs\n      - name: Non-E2E integration regression\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        run: bun run test:integration";
+  const isApprovedHubPilotWorkflow = (workflow: string) => workflow.trimEnd() === approvedHubPilotWorkflow;
+
+  test("the fork pilot exception rejects any trigger, scope, or executable-step drift", () => {
+    const workflow = readRepositoryFile(".github/workflows/hub-webhook-pilot.yml");
+    expect(isApprovedHubPilotWorkflow(workflow)).toBe(true);
+    for (const drift of [
+      workflow.replace("contents: read", "contents: write"),
+      workflow.replace("pull_request:", "pull_request_target:"),
+      workflow.replace("branches: [main]", "branches: [main, release]"),
+      workflow.replace("feat/hub-webhook-wake-pilot-20261229", "any-branch"),
+      workflow.replace("persist-credentials: false", "persist-credentials: true"),
+      workflow.replace("bun run test:integration", "bun run deploy:ci"),
+      workflow.replace("bun run lint", "echo skipped"),
+      workflow.replace("bun test --isolate --timeout=15000 apps/api/src/memo-similarity.test.mjs", "echo omitted"),
+      workflow.replace("--path-ignore-patterns=apps/api/src/memo-similarity.test.mjs", "--path-ignore-patterns=apps/api/src/**"),
+      workflow.replace("run: bun run test:integration", "continue-on-error: true\n        run: bun run test:integration"),
+      workflow + "  outside-scope:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun run deploy\n",
+    ]) expect(isApprovedHubPilotWorkflow(drift)).toBe(false);
+  });
+
+  test("forks skip every unrelated workflow job except upstream updates and the exact approved pilot", () => {
     const workflowsDirectory = resolve(repositoryRoot, ".github/workflows");
     const workflowFiles = readdirSync(workflowsDirectory)
       .filter((file) => /\.ya?ml$/.test(file))
@@ -511,6 +535,10 @@ describe("Cloudflare deployment entrypoints", () => {
 
     for (const file of workflowFiles) {
       const workflow = readRepositoryFile(`.github/workflows/${file}`);
+      if (file === "hub-webhook-pilot.yml") {
+        expect(isApprovedHubPilotWorkflow(workflow)).toBe(true);
+        continue;
+      }
       const jobs = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
       const jobStarts = [...jobs.matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)];
 

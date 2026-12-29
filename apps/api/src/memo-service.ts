@@ -1,3 +1,4 @@
+import { changedTableRows, signalHubTableCommit } from "./hub-doorbell";
 import {
   hasPosterDocumentMarker,
   parsePosterDocument,
@@ -617,6 +618,9 @@ export const applySharedMemoRecords = async (
     }
     throw error;
   }
+  if (db.wantsHubTableCommit?.(workspaceId, current.id)) signalHubTableCommit(db, {
+    workspaceId, memoId: current.id, revision: nextRevision, fields: header.fields, puts: changes.puts,
+  });
   return receipt;
 };
 
@@ -1862,6 +1866,12 @@ export const updateMemoRecord = retryAtTableCutover(async (
     throw error;
   }
 
+  if (db.wantsHubTableCommit?.(workspaceId, id) && nextTable && hasDocumentUpdate && !commit?.restoreRevision) {
+    try {
+      signalHubTableCommit(db, { workspaceId, memoId: id, revision: nextRevision,
+        fields: nextTable.fields, puts: changedTableRows(currentTable, nextTable) });
+    } catch { /* never affect a committed save */ }
+  }
   if (sharedRevision !== null) {
     return { memo: mapMemoDetail({
       ...current,

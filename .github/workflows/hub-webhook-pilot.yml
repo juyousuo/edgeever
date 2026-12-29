@@ -1,0 +1,50 @@
+name: Hub webhook pilot verification
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-webhook-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    # A fork-only, same-repository, single workline check. No production secrets,
+    # deployment permissions, workflow_dispatch, push or release triggers.
+    if: github.repository == 'juyousuo/edgeever' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/hub-webhook-wake-pilot-20261229'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: Install pinned dependencies
+        id: dependencies
+        run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run typecheck:mobile
+      - run: bun run build:web
+      - name: Doorbell contract and MCP commit integration
+        run: bun test apps/api/src/hub-doorbell.test.mjs apps/api/src/mcp-management-tools.test.mjs
+      # Isolate test globals and allow a slower test host to complete assertions.
+      # All existing bulk paths and integration cases remain; explicit per-test
+      # performance limits and assertions are unchanged.
+      # This long-running file is executed in its own process, then excluded
+      # by exact path from the bulk invocation (not removed from coverage).
+      - name: Full memo similarity regression (dedicated process)
+        run: bun test --isolate --timeout=15000 apps/api/src/memo-similarity.test.mjs
+      - name: Non-E2E bulk regression in isolated files
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bun run test:bulk --isolate --timeout=15000 --path-ignore-patterns=apps/api/src/memo-similarity.test.mjs
+      - name: Non-E2E integration regression
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bun run test:integration
