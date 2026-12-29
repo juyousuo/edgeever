@@ -1,0 +1,37 @@
+name: Hub webhook pilot verification
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hub-webhook-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    # A fork-only, same-repository, single workline check. No production secrets,
+    # deployment permissions, workflow_dispatch, push or release triggers.
+    if: github.repository == 'juyousuo/edgeever' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/hub-webhook-wake-pilot-20261229'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run typecheck:mobile
+      - run: bun run build:web
+      - name: Doorbell contract and MCP commit integration
+        run: bun test apps/api/src/hub-doorbell.test.mjs apps/api/src/mcp-management-tools.test.mjs
+      - name: Non-E2E regression
+        run: bun run test
