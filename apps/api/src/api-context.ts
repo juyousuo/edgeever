@@ -28,6 +28,13 @@ export type Bindings = {
   connectPosterRenderEvents?: (request: Request, workspace: string) => Response | Promise<Response>;
   EDGE_EVER_AUTH_USERNAME?: string;
   EDGE_EVER_RUNTIME?: string;
+  /** Disabled unless EDGE_EVER_TEAM_DOORBELL_ENABLED is exactly "true". */
+  EDGE_EVER_TEAM_DOORBELL_ENABLED?: string;
+  EDGE_EVER_TEAM_DOORBELL_ORIGIN?: string;
+  EDGE_EVER_TEAM_DOORBELL_REGISTRY?: string;
+  EDGE_EVER_TEAM_DOORBELL_TICKET_MEMO_ID?: string;
+  EDGE_EVER_TEAM_DOORBELL_MESSAGE_MEMO_ID?: string;
+  EDGE_EVER_TEAM_DOORBELL_RING_TESTS?: string;
   EDGE_EVER_CONTAINER_IMAGE?: string;
   EDGE_EVER_DEPLOYMENT_TRIGGER?: string;
   EDGE_EVER_DEPLOYMENT_METHOD?: string;

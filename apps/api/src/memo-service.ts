@@ -1,3 +1,4 @@
+import { changedTableRows, readExistingTableRecordIds, signalHubTableCommit } from "./hub-doorbell";
 import {
   hasPosterDocumentMarker,
   parsePosterDocument,
@@ -571,6 +572,9 @@ export const applySharedMemoRecords = async (
 ): Promise<TableRowReceipt> => {
   const now = isoNow();
   const nextRevision = current.revision + 1;
+  const previousRecordIds = db.wantsHubTableCommit?.(workspaceId, current.id)
+    ? await readExistingTableRecordIds(db, workspaceId, current.id, changes.puts.map(row => row.id))
+    : [];
   const contentHash = await sha256(JSON.stringify([current.content_hash, nextRevision, changes]));
   const receipt = { revision: nextRevision, contentHash, updatedAt: now, tableRevision: current.shared_table_revision + 1 };
   const stored = compactSharedMemo(header);
@@ -611,6 +615,16 @@ export const applySharedMemoRecords = async (
     }
     throw error;
   }
+  if (db.hubTableCommitted) {
+    console.info("[hub-doorbell] shared-table save", {
+      wanted: db.wantsHubTableCommit?.(workspaceId, current.id) === true,
+      revision: nextRevision, puts: changes.puts.length,
+    });
+  }
+  if (db.wantsHubTableCommit?.(workspaceId, current.id)) signalHubTableCommit(db, {
+    workspaceId, memoId: current.id, revision: nextRevision, fields: header.fields, puts: changes.puts,
+    previousRecordIds,
+  });
   return receipt;
 };
 
@@ -1857,6 +1871,19 @@ export const updateMemoRecord = retryAtTableCutover(async (
     throw error;
   }
 
+  if (db.hubTableCommitted) {
+    console.info("[hub-doorbell] memo save", {
+      wanted: db.wantsHubTableCommit?.(workspaceId, id) === true,
+      revision: nextRevision,
+    });
+  }
+  if (db.wantsHubTableCommit?.(workspaceId, id) && nextTable && hasDocumentUpdate && !commit?.restoreRevision) {
+    try {
+      signalHubTableCommit(db, { workspaceId, memoId: id, revision: nextRevision,
+        fields: nextTable.fields, puts: changedTableRows(currentTable, nextTable),
+        previousRecordIds: currentTable ? currentTable.records.map(row => row.id) : [] });
+    } catch { /* never affect a committed save */ }
+  }
   if (sharedRevision !== null) {
     return { memo: mapMemoDetail({
       ...current,

@@ -1,0 +1,358 @@
+import type { TableDocument, TableRecord } from "@edgeever/shared";
+import type { Bindings } from "./api-context";
+import type { DatabaseAdapter } from "./storage-contract";
+
+export type HubTableCommit = {
+  workspaceId: string;
+  memoId: string;
+  revision: number;
+  fields: TableDocument["fields"];
+  puts: TableRecord[];
+  previousRecordIds: readonly string[] | null;
+};
+
+type WaitUntil = (job: Promise<void>) => void;
+type DoorbellKind = "ticket" | "message";
+type RegistryEntry = {
+  id: string;
+  person: string;
+  agent: string;
+  url: string;
+  secretBinding: string;
+  enabled: boolean;
+  intake: boolean;
+};
+
+const LOG = "[hub-doorbell]";
+const DEFAULT_TICKET_MEMO_ID = "memo_b3933eed15b24ad684518ea45a636aca";
+const DEFAULT_MESSAGE_MEMO_ID = "memo_6a3e1b3f39564a0e946d670ef20adc53";
+const SECRET_BINDING = /^EDGE_EVER_TEAM_DOORBELL_SECRET_[A-Z0-9_]+$/;
+const SEND_TIMEOUT_MS = 2000;
+
+const originHost = (value: string | undefined): string => {
+  if (!value) return "";
+  try { return new URL(value).host; } catch { return ""; }
+};
+
+const errorName = (error: unknown): string => error instanceof Error ? error.name : "unknown";
+
+const logSkip = (reason: string, detail?: Record<string, string | number | boolean>): void => {
+  if (detail) console.warn(LOG, "skipped:", reason, detail);
+  else console.warn(LOG, "skipped:", reason);
+};
+
+const envString = (env: Bindings, name: string): string | undefined => {
+  const value = (env as Bindings & Record<string, unknown>)[name];
+  return typeof value === "string" ? value : undefined;
+};
+
+const doorbellConfigured = (env: Bindings): boolean => Boolean(
+  env.EDGE_EVER_TEAM_DOORBELL_ENABLED
+  || env.EDGE_EVER_TEAM_DOORBELL_ORIGIN
+  || env.EDGE_EVER_TEAM_DOORBELL_REGISTRY
+  || env.EDGE_EVER_TEAM_DOORBELL_TICKET_MEMO_ID
+  || env.EDGE_EVER_TEAM_DOORBELL_MESSAGE_MEMO_ID
+  || env.EDGE_EVER_TEAM_DOORBELL_RING_TESTS,
+);
+
+const ticketMemoId = (env: Bindings): string =>
+  env.EDGE_EVER_TEAM_DOORBELL_TICKET_MEMO_ID?.trim() || DEFAULT_TICKET_MEMO_ID;
+
+const messageMemoId = (env: Bindings): string =>
+  env.EDGE_EVER_TEAM_DOORBELL_MESSAGE_MEMO_ID?.trim() || DEFAULT_MESSAGE_MEMO_ID;
+
+const httpsEndpoint = (value: string): URL | undefined => {
+  try {
+    const endpoint = new URL(value);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password) return undefined;
+    return endpoint;
+  } catch {
+    return undefined;
+  }
+};
+
+const parseRegistry = (raw: string | undefined): RegistryEntry[] | undefined => {
+  if (!raw?.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const entries: RegistryEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") return undefined;
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== "string" || !row.id.trim()
+        || typeof row.person !== "string" || !row.person.trim()
+        || typeof row.agent !== "string" || !row.agent.trim()
+        || typeof row.url !== "string"
+        || typeof row.secret_binding !== "string"
+        || typeof row.enabled !== "boolean"
+        || typeof row.intake !== "boolean") {
+        return undefined;
+      }
+      entries.push({
+        id: row.id.trim(),
+        person: row.person.trim(),
+        agent: row.agent.trim(),
+        url: row.url,
+        secretBinding: row.secret_binding,
+        enabled: row.enabled,
+        intake: row.intake,
+      });
+    }
+    return entries;
+  } catch {
+    return undefined;
+  }
+};
+
+const uniqueField = (fields: TableDocument["fields"], name: string): string | undefined => {
+  const matches = fields.filter(field => field.name === name);
+  return matches.length === 1 ? matches[0].id : undefined;
+};
+
+const cellText = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+
+const checkboxChecked = (value: unknown): boolean => value === true || value === "true";
+
+const personName = (value: unknown): string | undefined => {
+  const name = cellText(value);
+  return name ? name : undefined;
+};
+
+export const readExistingTableRecordIds = async (
+  db: DatabaseAdapter, workspaceId: string, memoId: string, recordIds: readonly string[],
+): Promise<string[] | null> => {
+  try {
+    if (!recordIds.length) return [];
+    const rows = await db.prepare(
+      `SELECT record_id FROM ee_table_records
+       WHERE workspace_id = ? AND table_id = ? AND record_id IN (SELECT value FROM json_each(?))`,
+    ).bind(workspaceId, memoId, JSON.stringify(recordIds)).all<{ record_id: string }>();
+    return rows.results.map(row => row.record_id);
+  } catch (error) {
+    console.warn(LOG, "previous record lookup failed", errorName(error));
+    return null;
+  }
+};
+
+// Team doorbell is opt-in and origin-locked. Destinations come only from the
+// registry, never from table titles or message text.
+export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUntil): Bindings => {
+  const configured = doorbellConfigured(env);
+  const registry = parseRegistry(env.EDGE_EVER_TEAM_DOORBELL_REGISTRY);
+  if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true" || env.EDGE_EVER_DEMO_MODE?.trim().toLowerCase() === "true"
+    || !env.EDGE_EVER_TEAM_DOORBELL_ORIGIN || origin !== env.EDGE_EVER_TEAM_DOORBELL_ORIGIN
+    || !registry || !env.publicNetworkFetch) {
+    if (configured) {
+      if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true") {
+        logSkip("disabled", { enabled: env.EDGE_EVER_TEAM_DOORBELL_ENABLED ?? "" });
+      } else if (env.EDGE_EVER_DEMO_MODE?.trim().toLowerCase() === "true") {
+        logSkip("demo_mode");
+      } else if (!env.EDGE_EVER_TEAM_DOORBELL_ORIGIN) {
+        logSkip("origin_unset");
+      } else if (origin !== env.EDGE_EVER_TEAM_DOORBELL_ORIGIN) {
+        logSkip("origin_mismatch", {
+          actualOrigin: origin,
+          expectedOrigin: env.EDGE_EVER_TEAM_DOORBELL_ORIGIN,
+          actualHost: originHost(origin),
+          expectedHost: originHost(env.EDGE_EVER_TEAM_DOORBELL_ORIGIN),
+        });
+      } else if (!registry) {
+        logSkip("registry_invalid");
+      } else if (!env.publicNetworkFetch) {
+        logSkip("no_fetch");
+      }
+    }
+    return env;
+  }
+  const fetchPublic = env.publicNetworkFetch;
+  const tickets = ticketMemoId(env);
+  const messages = messageMemoId(env);
+  const ringTests = env.EDGE_EVER_TEAM_DOORBELL_RING_TESTS === "true";
+  const original = env.storage.db;
+  console.info(LOG, "attached", { originHost: originHost(origin), registrySize: registry.length });
+  const db: DatabaseAdapter = {
+    prepare: original.prepare.bind(original),
+    batch: original.batch.bind(original),
+    wantsHubTableCommit: (_workspace, memo) => memo === tickets || memo === messages,
+    hubTableCommitted(commit) {
+      try {
+        const kind: DoorbellKind | undefined = commit.memoId === tickets ? "ticket"
+          : commit.memoId === messages ? "message" : undefined;
+        console.info(LOG, "hook ran", {
+          revision: commit.revision,
+          puts: commit.puts.length,
+          kind: kind ?? "",
+        });
+        if (!kind || !Number.isSafeInteger(commit.revision) || commit.revision < 0) {
+          logSkip(!kind ? "memo_mismatch" : "revision_invalid", { revision: commit.revision });
+          return;
+        }
+        const jobs = collectSendJobs(env, registry, commit, kind, ringTests);
+        for (const job of jobs) {
+          const send = sendDoorbell(fetchPublic, job.endpoint, job.secret, job.body, job.entryId);
+          void send.then(() => undefined, error => {
+            console.warn(LOG, "waitUntil rejection", errorName(error));
+          });
+          try {
+            waitUntil(send);
+          } catch (error) {
+            console.warn(LOG, "waitUntil threw", errorName(error));
+          }
+        }
+        if (jobs.length) console.info(LOG, "send scheduled", { revision: commit.revision, sends: jobs.length, kind });
+      } catch (error) {
+        console.warn(LOG, "commit handler error", errorName(error));
+      }
+    },
+  };
+  return { ...env, storage: { ...env.storage, db } };
+};
+
+type SendJob = { endpoint: string; secret: Uint8Array<ArrayBuffer>; body: string; entryId: string };
+
+function collectSendJobs(
+  env: Bindings, registry: RegistryEntry[], commit: HubTableCommit, kind: DoorbellKind, ringTests: boolean,
+): SendJob[] {
+  const targetName = kind === "ticket" ? "接手人" : "收件人";
+  const requesterName = kind === "ticket" ? "建單人" : "寄件人";
+  const testName = kind === "ticket" ? "測試單" : "測試訊息";
+  const refName = kind === "ticket" ? "單號" : "訊息編號";
+  const statusName = "狀態";
+  const targetField = uniqueField(commit.fields, targetName);
+  const requesterField = uniqueField(commit.fields, requesterName);
+  const testField = uniqueField(commit.fields, testName);
+  const refField = uniqueField(commit.fields, refName);
+  const statusField = uniqueField(commit.fields, statusName);
+  if (!targetField || !requesterField || !testField || !refField || !statusField) {
+    logSkip("fields_missing", {
+      target: Boolean(targetField),
+      requester: Boolean(requesterField),
+      test: Boolean(testField),
+      recordRef: Boolean(refField),
+      status: Boolean(statusField),
+    });
+    return [];
+  }
+  if (kind === "message" && commit.previousRecordIds === null) {
+    logSkip("previous_records_unknown");
+    return [];
+  }
+  const previous = new Set(commit.previousRecordIds ?? []);
+  const expectedStatus = kind === "ticket" ? "已指派" : "未讀";
+  const expectedPrefix = kind === "ticket" ? "TH-" : "MSG-";
+  const jobs: SendJob[] = [];
+  for (const row of commit.puts) {
+    if (kind === "message" && previous.has(row.id)) continue;
+    if (!ringTests && checkboxChecked(row.cells[testField])) {
+      logSkip("test_row", { kind });
+      continue;
+    }
+    const targetPerson = personName(row.cells[targetField]);
+    const requestingPerson = personName(row.cells[requesterField]) ?? "";
+    const recordRef = cellText(row.cells[refField]);
+    if (!targetPerson || row.cells[statusField] !== expectedStatus || !recordRef.startsWith(expectedPrefix)) {
+      continue;
+    }
+    const matches = registry.filter(entry => entry.enabled && entry.intake && entry.person === targetPerson);
+    if (!matches.length) {
+      logSkip("no_intake_target", { kind });
+      continue;
+    }
+    for (const entry of matches) {
+      if (!SECRET_BINDING.test(entry.secretBinding)) {
+        logSkip("secret_binding_rejected", { entryId: entry.id });
+        continue;
+      }
+      const secretText = envString(env, entry.secretBinding);
+      if (!secretText) {
+        logSkip("secret_unset", { entryId: entry.id, secretLength: 0 });
+        continue;
+      }
+      const secret = new TextEncoder().encode(secretText);
+      if (secret.length < 32) {
+        logSkip("secret_too_short", { entryId: entry.id, secretLength: secret.length });
+        continue;
+      }
+      const endpoint = httpsEndpoint(entry.url);
+      if (!endpoint) {
+        logSkip("url_rejected", { entryId: entry.id });
+        continue;
+      }
+      const body = JSON.stringify({
+        event_id: crypto.randomUUID(),
+        timestamp: Math.floor(Date.now() / 1000),
+        table_revision: commit.revision,
+        kind,
+        record_ref: recordRef,
+        target_person: targetPerson,
+        requesting_person: requestingPerson,
+        target_agent: entry.agent,
+      });
+      jobs.push({ endpoint: endpoint.href, secret, body, entryId: entry.id });
+    }
+  }
+  if (!jobs.length) logSkip("no_matching_row", { puts: commit.puts.length, kind });
+  return jobs;
+}
+
+export const changedTableRows = (before: TableDocument | null, after: TableDocument): TableRecord[] => {
+  const old = new Map(before?.records.map(row => [row.id, row.cells]));
+  return after.records.filter(row => {
+    const prior = old.get(row.id);
+    if (!prior) return true;
+    const keys = new Set([...Object.keys(prior), ...Object.keys(row.cells)]);
+    return [...keys].some(key => JSON.stringify(prior[key]) !== JSON.stringify(row.cells[key]));
+  });
+};
+
+async function sendDoorbell(
+  fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, endpoint: string, secret: Uint8Array<ArrayBuffer>,
+  body: string, entryId: string,
+): Promise<void> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    const work = (async () => {
+      const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
+      const signature = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
+      if (abort.signal.aborted) {
+        console.warn(LOG, "send aborted before fetch", { entryId });
+        return;
+      }
+      // compatibility_date 2026-06-26 rejects redirect:"error" before the request is sent.
+      // manual never follows; Workers return the 3xx, browsers may return opaqueredirect.
+      const response = await fetchPublic(endpoint, { method: "POST", body, redirect: "manual",
+        signal: abort.signal, headers: { "Content-Type": "application/json", "X-EdgeEver-Signature": "sha256=" + signature } });
+      if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+        console.warn(LOG, "send failed", "redirect", { status: response.status, entryId });
+        await response.body?.cancel();
+        return;
+      }
+      console.info(LOG, "fetch result", { status: response.status, entryId });
+      await response.body?.cancel();
+    })();
+    await Promise.race([work, new Promise<void>(resolve => {
+      timer = setTimeout(() => { timedOut = true; abort.abort(); resolve(); }, SEND_TIMEOUT_MS);
+    })]);
+    if (timedOut) console.warn(LOG, "send timed out", { entryId });
+  } catch (error) {
+    console.warn(LOG, "send failed", errorName(error), { entryId });
+  }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+export const signalHubTableCommit = (db: DatabaseAdapter, commit: HubTableCommit): void => {
+  try {
+    if (!db.hubTableCommitted) {
+      console.info(LOG, "hook missing after save", { revision: commit.revision, puts: commit.puts.length });
+      return;
+    }
+    console.info(LOG, "hook invoked after save", { revision: commit.revision, puts: commit.puts.length });
+    db.hubTableCommitted(commit);
+  } catch (error) {
+    console.warn(LOG, "hook threw after save", errorName(error));
+  }
+};

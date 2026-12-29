@@ -25,6 +25,9 @@ export type PreparedStatementAdapter = {
 };
 
 export type DatabaseAdapter = {
+  /** Request-scoped optional post-commit notification. Must not affect storage. */
+  wantsHubTableCommit?: (workspace: string, memo: string) => boolean;
+  hubTableCommitted?: (commit: import("./hub-doorbell").HubTableCommit) => void;
   prepare: (query: string) => PreparedStatementAdapter;
   batch: <T = unknown>(statements: PreparedStatementAdapter[]) => Promise<DatabaseQueryResult<T>[]>;
 };
