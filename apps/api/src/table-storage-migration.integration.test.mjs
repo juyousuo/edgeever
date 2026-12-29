@@ -1,5 +1,6 @@
 import { fixtureDatabase, meterD1 } from "./test-fixtures/metered-d1.mjs";
-import { expect, test } from "bun:test";
+import { disposeMiniflare } from "./test-fixtures/miniflare-dispose.mjs";
+import { afterAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Hono } from "hono";
 import { createEdgeEverClient } from "../../../packages/client/src/index.ts";
@@ -45,6 +46,16 @@ import { registerBackupRoutes } from "./backup-routes";
 import { restoreJsonMemos, restoreJsonNotebooks } from "./backup-service";
 import { SharedTableMigration } from "./table-storage-migration";
 import { hydrateSharedMemoRows } from "./table-memo-storage";
+
+const liveMiniflare = new Set();
+const trackMiniflare = (worker) => {
+  liveMiniflare.add(worker);
+  return worker;
+};
+afterAll(async () => {
+  for (const worker of liveMiniflare) await disposeMiniflare(worker);
+  liveMiniflare.clear();
+});
 
 const actor = { actorType: "user", actorId: "usr_owner" };
 const workspace = "ws_default";
@@ -552,12 +563,12 @@ test("D1 applies the schema and resumes guarded batches with saved-view indexes"
   const wrangler = requireWrangler.resolve("edgeever-wrangler-cli");
   const { unstable_splitSqlQuery } = await import(wrangler);
   const { Miniflare } = createRequire(wrangler)("miniflare");
-  const miniflare = new Miniflare({
+  const miniflare = trackMiniflare(new Miniflare({
     modules: true,
     script: "export default {};",
     compatibilityDate: "2026-07-14",
     d1Databases: { DB: "edgeever-table-storage-test" },
-  });
+  }));
   try {
     const db = await miniflare.getD1Database("DB");
     const files = globSync("migrations/*.sql").sort();
@@ -637,7 +648,8 @@ test("D1 applies the schema and resumes guarded batches with saved-view indexes"
       ).records,
     ).toEqual(edited.records);
   } finally {
-    await miniflare.dispose();
+    await disposeMiniflare(miniflare);
+    liveMiniflare.delete(miniflare);
   }
 }, 30_000);
 
@@ -1631,10 +1643,10 @@ test("active D1 backfill scans sparse legacy memos once and stops after publishi
   const table = structuredClone(tables[0]);
   table.records[0].cells.name = "before\0after";
   const markdown = serializeTableDocument(table);
-  const worker = new Miniflare({
+  const worker = trackMiniflare(new Miniflare({
     modules: true, script: bundle.outputFiles[0].text, compatibilityDate: "2026-07-14", d1Databases: ["SMALL", "LARGE"],
     bindings: {MARKDOWN: markdown, BEFORE: files.filter(f => f < "migrations/0107").map(sql), AFTER: files.filter(f => f >= "migrations/0107").map(sql)},
-  });
+  }));
   const reads = [];
   try {
     for (const size of ["small", "large"]) {
@@ -1651,7 +1663,10 @@ test("active D1 backfill scans sparse legacy memos once and stops after publishi
     expect(reads[1] - reads[0]).toBeGreaterThanOrEqual(300);
     expect(reads[1] - reads[0]).toBeLessThan(300 * 4);
     console.log("D1 backfill reads (100 and 400 ordinary memos)", reads);
-  } finally { await worker.dispose(); }
+  } finally {
+    await disposeMiniflare(worker);
+    liveMiniflare.delete(worker);
+  }
 }, 30_000);
 
 async function meteredD1Fixture(d1Databases) {
@@ -1659,10 +1674,10 @@ async function meteredD1Fixture(d1Databases) {
   const wrangler = createRequire(new URL("../../../packages/wrangler/package.json", import.meta.url)).resolve("edgeever-wrangler-cli");
   const { unstable_splitSqlQuery } = await import(wrangler);
   const { Miniflare } = createRequire(wrangler)("miniflare");
-  const worker = new Miniflare({
+  const worker = trackMiniflare(new Miniflare({
     modules: true, scriptPath: join(import.meta.dir, "test-fixtures/metered-d1.mjs"),
     compatibilityDate: "2026-07-14", host: "127.0.0.1", d1Databases,
-  });
+  }));
   const migrations = globSync("migrations/*.sql").sort().map(file => unstable_splitSqlQuery(readFileSync(file, "utf8")));
   return {
     async open(binding) {
@@ -1670,7 +1685,10 @@ async function meteredD1Fixture(d1Databases) {
       for (const statements of migrations) await raw.batch(statements.map(sql => raw.prepare(sql)));
       return meterD1(raw);
     },
-    dispose: () => worker.dispose(),
+    dispose: async () => {
+      await disposeMiniflare(worker);
+      liveMiniflare.delete(worker);
+    },
   };
 }
 
