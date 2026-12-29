@@ -111,6 +111,7 @@ import { registerPluginDistributionRoutes } from "./plugin-distribution-routes";
 import { registerPosterRenderRoutes } from "./poster-render-routes";
 import { registerSyncRoutes } from "./sync-routes";
 import { registerSharedTableRoutes } from "./shared-table-routes";
+import { attachHubDoorbell } from "./hub-doorbell";
 import { registerMemoRoutes } from "./memo-routes";
 import { registerScheduledTaskRoutes } from "./scheduled-task-routes";
 import { registerConnectorRoutes } from "./connector-routes";
@@ -604,7 +605,7 @@ export const fetchEdgeEverApp = async (
   }
 
   const handler = new URL(request.url).pathname === POSTER_RENDER_EVENTS_PATH ? posterRenderEventsApp : app;
-  return handler.fetch(request, runtimeEnv, ctx);
+  return handler.fetch(request, attachHubDoorbell(runtimeEnv, new URL(request.url).origin, job => ctx.waitUntil(job)), ctx);
 };
 
 const worker = {

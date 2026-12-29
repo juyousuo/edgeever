@@ -7,6 +7,7 @@ import { PosterRenderEvents } from "./cloudflare-poster-render-events";
 import { POSTER_RENDER_AVAILABLE } from "@edgeever/shared/poster-render-events";
 import { Hono } from "hono";
 import { callMcpTool } from "./index.ts";
+import { attachHubDoorbell } from "./hub-doorbell";
 import { createPosterDocument, serializePosterDocument, parsePosterDocument, addTableField, parseDiagramDocument, parseInfographicDocument, parseTableDocument, serializeTableDocument, createDefaultTableDocument } from "@edgeever/shared";
 
 class SqliteD1PreparedStatement {
@@ -748,6 +749,55 @@ describe("MCP template and AI instruction management", () => {
     expect(final.records.map((record) => record.id)).toEqual(["rec_sample"]);
     const stored = sqlite.query("SELECT content_markdown FROM memo_contents WHERE memo_id = ?").get(memoId);
     expect(parseTableDocument(stored.content_markdown)?.records.map((record) => record.id)).toEqual(["rec_sample"]);
+  });
+
+  test("team doorbell fires after a committed MCP save and a send failure does not fail the save", async () => {
+    const { sqlite, auth, context } = createFixture();
+    sqlite.query("INSERT INTO notebooks (id, workspace_id, name) VALUES ('nb_doorbell', 'ws_mcp', 'Fixture')").run();
+    const call = (tool, args) => callMcpTool(context, auth, tool, args);
+    const created = await call("create_table_memo", { notebookId: "nb_doorbell", title: "Fixture tickets",
+      fields: [
+        { name: "單號", type: "text" }, { name: "標題", type: "text" },
+        { name: "狀態", type: "select", options: ["已指派", "已領單"] },
+        { name: "接手人", type: "text" }, { name: "建單人", type: "text" },
+        { name: "測試單", type: "checkbox" },
+      ] });
+    const memoId = created.memo.id;
+    const initial = await call("get_table_records", { memoId });
+    const ids = Object.fromEntries(initial.fields.map(field => [field.name, field.id]));
+    const calls = [], tasks = [];
+    context.env = attachHubDoorbell({
+      ...context.env,
+      EDGE_EVER_TEAM_DOORBELL_ENABLED: "true",
+      EDGE_EVER_TEAM_DOORBELL_ORIGIN: "https://suncaa-team.benagent.workers.dev",
+      EDGE_EVER_TEAM_DOORBELL_TICKET_MEMO_ID: memoId,
+      EDGE_EVER_TEAM_DOORBELL_REGISTRY: JSON.stringify([{
+        id: "ben-grok", person: "Ben", agent: "Grok",
+        url: "https://receiver.example.test/doorbell",
+        secret_binding: "EDGE_EVER_TEAM_DOORBELL_SECRET_BEN_GROK",
+        enabled: true, intake: true,
+      }]),
+      EDGE_EVER_TEAM_DOORBELL_SECRET_BEN_GROK: "fixture-not-a-live-secret-000000",
+      publicNetworkFetch: async (_url, init) => {
+        const data = JSON.parse(init.body);
+        const committed = sqlite.query("SELECT revision FROM memo_contents WHERE memo_id = ?").get(memoId);
+        calls.push({ data, committed: committed.revision });
+        throw new Error("receiver down");
+      },
+    }, "https://suncaa-team.benagent.workers.dev", job => tasks.push(job));
+    const added = await call("add_table_record", { memoId, expectedRevision: initial.revision, cells: {
+      [ids["單號"]]: "TH-20261229-99", [ids["標題"]]: "private title", [ids["狀態"]]: "已指派",
+      [ids["接手人"]]: "Ben", [ids["建單人"]]: "Libby", [ids["測試單"]]: false,
+    } });
+    expect(added.record.cells[ids["單號"]]).toBe("TH-20261229-99");
+    await Promise.all(tasks);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].data.record_ref).toBe("TH-20261229-99");
+    expect(calls[0].data.kind).toBe("ticket");
+    expect(calls[0].committed).toBe(added.revision);
+    expect(JSON.stringify(calls[0].data)).not.toContain("private title");
+    const stored = sqlite.query("SELECT revision FROM memo_contents WHERE memo_id = ?").get(memoId);
+    expect(stored.revision).toBe(added.revision);
   });
 
   test("rejects stale revisions, invalid cells, non-tables, and missing scope for table tools", async () => {
