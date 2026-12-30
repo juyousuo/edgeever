@@ -291,12 +291,13 @@ const personalFixture = (extra = {}) => {
   });
   return f;
 };
-const personalCommit = (puts) => ({
+const personalCommit = (puts, extra = {}) => ({
   workspaceId: "fixture-workspace", memoId: PERSONAL_MEMO, revision: 26, fields: personalFields, puts, previousRecordIds: [],
+  ...extra,
 });
 const run = async (f, commit, origin = ORIGIN) => {
   const attached = attachHubDoorbell(f.env, origin, f.wait);
-  if (attached.storage.db.wantsHubTableCommit?.("fixture-workspace", commit.memoId)) signalHubTableCommit(attached.storage.db, commit);
+  if (attached.storage.db.wantsHubTableCommit?.(commit.workspaceId, commit.memoId)) signalHubTableCommit(attached.storage.db, commit);
   await Promise.all(f.tasks);
   return attached;
 };
@@ -383,5 +384,79 @@ describe("team-site personal hub doorbell (JUY-38)", () => {
     } finally {
       logs.restore();
     }
+  });
+});
+
+const LIBBY_MEMO = "memo_c9b355df1ac24785acce96e05d0ca087";
+const LIBBY_WORKSPACE = "ws_fedcf3e1c07e4fa0ac51f567d303c3b2";
+const P_SECRET_LIBBY_CLAUDE = "team-personal-fixture-secret-libby-claude-0004";
+const P_SECRET_LIBBY_CODEX = "team-personal-fixture-secret-libby-codex-00005";
+const multiMemoRegistry = [
+  ...personalRegistry,
+  { id: "libby-claude", memo_id: LIBBY_MEMO, workspace_id: LIBBY_WORKSPACE, agent: "Claude", assignees: ["Claude"], url: "https://libby-claude.example.test/doorbell", secret_binding: "EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_LIBBY_CLAUDE", enabled: true },
+  { id: "libby-codex", memo_id: LIBBY_MEMO, workspace_id: LIBBY_WORKSPACE, agent: "Codex", assignees: ["Codex"], url: "https://libby-codex.example.test/doorbell", secret_binding: "EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_LIBBY_CODEX", enabled: true },
+];
+const multiMemoFixture = (extra = {}) => personalFixture({
+  EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY: JSON.stringify(multiMemoRegistry),
+  EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_LIBBY_CLAUDE: P_SECRET_LIBBY_CLAUDE,
+  EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_LIBBY_CODEX: P_SECRET_LIBBY_CODEX,
+  ...extra,
+});
+
+describe("team-site personal hub doorbell multi-memo", () => {
+  test("legacy single-memo config without memo_id still rings Marshall only", async () => {
+    const f = personalFixture();
+    const attached = await run(f, personalCommit([pRow("MH-13", "x", "待接單", "Claude")]));
+    expect(attached.storage.db.wantsHubTableCommit?.("fixture-workspace", PERSONAL_MEMO)).toBe(true);
+    expect(attached.storage.db.wantsHubTableCommit?.("another-workspace", PERSONAL_MEMO)).toBe(true);
+    expect(f.calls.map(call => call.url)).toEqual(["https://marshall-claude.example.test/doorbell"]);
+    expect(await verifySignature(P_SECRET_CLAUDE, f.calls[0].init)).toBe(true);
+  });
+
+  test("two memos with the same agent name route to the memo that was written", async () => {
+    const marshall = multiMemoFixture();
+    await run(marshall, personalCommit([pRow("MH-14", "x", "待接單", "Claude")]));
+    expect(marshall.calls.map(call => call.url)).toEqual(["https://marshall-claude.example.test/doorbell"]);
+    expect(await verifySignature(P_SECRET_CLAUDE, marshall.calls[0].init)).toBe(true);
+    expect(await verifySignature(P_SECRET_LIBBY_CLAUDE, marshall.calls[0].init)).toBe(false);
+
+    const libby = multiMemoFixture();
+    await run(libby, personalCommit([pRow("LH-1", "y", "待接單", "Claude")], {
+      workspaceId: LIBBY_WORKSPACE, memoId: LIBBY_MEMO,
+    }));
+    expect(libby.calls.map(call => call.url)).toEqual(["https://libby-claude.example.test/doorbell"]);
+    expect(await verifySignature(P_SECRET_LIBBY_CLAUDE, libby.calls[0].init)).toBe(true);
+    expect(JSON.parse(libby.calls[0].init.body).kind).toBe("personal_ticket");
+    expect(JSON.parse(libby.calls[0].init.body).target_agent).toBe("Claude");
+  });
+
+  test("unknown memo is ignored", async () => {
+    const f = multiMemoFixture();
+    const attached = await run(f, personalCommit([pRow("MH-15", "x", "待接單", "Claude")], {
+      memoId: "memo_unknown_personal_hub",
+    }));
+    expect(attached.storage.db.wantsHubTableCommit?.("fixture-workspace", "memo_unknown_personal_hub")).toBe(false);
+    expect(f.calls.length).toBe(0);
+    await run(f, ticketCommit);
+    expect(f.calls.map(call => call.url).sort()).toEqual([
+      "https://ben-codex.example.test/doorbell",
+      "https://ben-grok.example.test/doorbell",
+    ]);
+  });
+
+  test("entry with memo_id for a different workspace does not ring", async () => {
+    const f = multiMemoFixture();
+    const attached = attachHubDoorbell(f.env, ORIGIN, f.wait);
+    expect(attached.storage.db.wantsHubTableCommit?.(LIBBY_WORKSPACE, LIBBY_MEMO)).toBe(true);
+    expect(attached.storage.db.wantsHubTableCommit?.("fixture-workspace", LIBBY_MEMO)).toBe(false);
+    await run(f, personalCommit([pRow("LH-2", "y", "待接單", "Codex")], {
+      workspaceId: "fixture-workspace", memoId: LIBBY_MEMO,
+    }));
+    expect(f.calls.length).toBe(0);
+    const g = multiMemoFixture();
+    await run(g, personalCommit([pRow("LH-3", "z", "待接單", "Codex")], {
+      workspaceId: LIBBY_WORKSPACE, memoId: LIBBY_MEMO,
+    }));
+    expect(g.calls.map(call => call.url)).toEqual(["https://libby-codex.example.test/doorbell"]);
   });
 });
