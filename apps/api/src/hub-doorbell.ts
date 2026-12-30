@@ -357,12 +357,14 @@ export const signalHubTableCommit = (db: DatabaseAdapter, commit: HubTableCommit
   }
 };
 
-// --- Personal hub doorbell on the team site (JUY-38, Marshall) ---------------
+// --- Personal hub doorbell on the team site (JUY-38) -------------------------
 // Opt-in via EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID + _REGISTRY. When either is
-// unset the team doorbell behaves exactly as before. The personal hub table lives
-// in the same EdgeEver account as the team hub (Marshall), so the team site can
-// ring it. Destinations come only from the registry.
-// Registry: JSON array of {id, agent, assignees[], url, secret_binding, enabled}.
+// unset the team doorbell behaves exactly as before. Personal hub tables live in
+// workspaces on this same Worker, so the team site can ring them. Destinations
+// come only from the registry.
+// Registry: JSON array of {id, agent, assignees[], url, secret_binding, enabled}
+// plus optional memo_id and workspace_id. Entries without memo_id use MEMO_ID.
+// Matching is limited to entries for the memo (and workspace, if set) that was written.
 // Payload: event_id, timestamp, table_revision, kind="personal_ticket", record_ref, target_agent.
 type TeamPersonalRoute = {
   id: string;
@@ -371,6 +373,8 @@ type TeamPersonalRoute = {
   url: string;
   secretBinding: string;
   enabled: boolean;
+  memoId?: string;
+  workspaceId?: string;
 };
 
 const TEAM_PERSONAL_SECRET_BINDING = /^EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_[A-Z0-9_]+$/;
@@ -392,10 +396,16 @@ const parseTeamPersonalRegistry = (raw: string | undefined): TeamPersonalRoute[]
         || row.assignees.some(a => typeof a !== "string" || !a.trim())
         || typeof row.url !== "string" || typeof row.secret_binding !== "string"
         || typeof row.enabled !== "boolean") return undefined;
+      if (row.memo_id !== undefined && (typeof row.memo_id !== "string" || !row.memo_id.trim())) return undefined;
+      if (row.workspace_id !== undefined && (typeof row.workspace_id !== "string" || !row.workspace_id.trim())) {
+        return undefined;
+      }
       routes.push({
         id: row.id.trim(), agent: row.agent.trim(),
         assignees: (row.assignees as string[]).map(a => a.trim()),
         url: row.url, secretBinding: row.secret_binding, enabled: row.enabled,
+        ...(typeof row.memo_id === "string" ? { memoId: row.memo_id.trim() } : {}),
+        ...(typeof row.workspace_id === "string" ? { workspaceId: row.workspace_id.trim() } : {}),
       });
     }
     return routes;
@@ -403,6 +413,18 @@ const parseTeamPersonalRegistry = (raw: string | undefined): TeamPersonalRoute[]
     return undefined;
   }
 };
+
+const teamPersonalRouteMemoId = (route: TeamPersonalRoute, defaultMemoId: string): string =>
+  route.memoId || defaultMemoId;
+
+const teamPersonalRouteMatches = (
+  route: TeamPersonalRoute, defaultMemoId: string, workspaceId: string, memoId: string,
+): boolean => teamPersonalRouteMemoId(route, defaultMemoId) === memoId
+  && (!route.workspaceId || route.workspaceId === workspaceId);
+
+const teamPersonalWatchesMemo = (
+  routes: TeamPersonalRoute[], defaultMemoId: string, memoId: string,
+): boolean => memoId === defaultMemoId || routes.some(route => route.memoId === memoId);
 
 const teamPersonalEndpoint = (value: string): URL | undefined => {
   try {
@@ -508,27 +530,37 @@ export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: Wait
     logSkip(!memoId ? "team_personal_memo_unset" : "team_personal_registry_invalid");
     return teamEnv;
   }
-  if (memoId === ticketMemoId(env) || memoId === messageMemoId(env)) {
-    logSkip("team_personal_memo_conflicts_with_team_table");
-    return teamEnv;
+  const watchedMemos = new Set<string>([memoId, ...routes.flatMap(route => route.memoId ? [route.memoId] : [])]);
+  for (const watched of watchedMemos) {
+    if (watched === ticketMemoId(env) || watched === messageMemoId(env)) {
+      logSkip("team_personal_memo_conflicts_with_team_table");
+      return teamEnv;
+    }
   }
   const fetchPublic = env.publicNetworkFetch;
   const inner = teamEnv.storage.db;
-  console.info(LOG, "team personal attached", { routes: routes.length });
+  console.info(LOG, "team personal attached", { routes: routes.length, memos: watchedMemos.size });
   const db: DatabaseAdapter = {
     ...inner,
     prepare: inner.prepare.bind(inner),
     batch: inner.batch.bind(inner),
-    wantsHubTableCommit: (workspace, memo) => memo === memoId
+    wantsHubTableCommit: (workspace, memo) => routes.some(route =>
+      teamPersonalRouteMatches(route, memoId, workspace, memo))
       || inner.wantsHubTableCommit?.(workspace, memo) === true,
     hubTableCommitted(commit) {
-      if (commit.memoId === memoId) {
+      if (teamPersonalWatchesMemo(routes, memoId, commit.memoId)) {
         try {
           if (!Number.isSafeInteger(commit.revision) || commit.revision < 0) {
             logSkip("team_personal_revision_invalid", { revision: commit.revision });
             return;
           }
-          routeTeamPersonalAgents(env, fetchPublic, waitUntil, commit, routes);
+          const matching = routes.filter(route =>
+            teamPersonalRouteMatches(route, memoId, commit.workspaceId, commit.memoId));
+          if (!matching.length) {
+            logSkip("team_personal_workspace_mismatch");
+            return;
+          }
+          routeTeamPersonalAgents(env, fetchPublic, waitUntil, commit, matching);
         } catch (error) {
           console.warn(LOG, "team personal commit handler error", errorName(error));
         }
