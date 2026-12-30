@@ -88,6 +88,7 @@
     "preview:web": "vite preview --config apps/web/vite.config.ts --host 127.0.0.1 --port 4173",
     "preview:site": "bun --cwd apps/site preview",
     "lint": "oxlint --deny-warnings apps packages",
+    "check:jys": "bun scripts/jys-checks.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:mobile": "bun run --cwd apps/mobile typecheck",
     "typecheck:ios-editor": "bun run --cwd apps/ios/EditorSource typecheck",
