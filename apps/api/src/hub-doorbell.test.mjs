@@ -259,3 +259,129 @@ describe("team hub doorbell opt-in", () => {
     expect(changedTableRows(before, after).map(row => row.id)).toEqual(["two"]);
   });
 });
+
+// JUY-38: personal hub doorbell on the team site (Marshall).
+const PERSONAL_MEMO = "memo_10a6518177d74b2dab891e6022beaf57";
+const P_SECRET_CLAUDE = "team-personal-fixture-secret-marshall-claude-01";
+const P_SECRET_CODEX = "team-personal-fixture-secret-marshall-codex-002";
+const personalFields = [
+  { name: "單號／關聯卡號", id: "p0", type: "text" },
+  { name: "任務標題", id: "p1", type: "text" },
+  { name: "狀態", id: "p2", type: "select" },
+  { name: "指派目標 Agent", id: "p3", type: "select" },
+  { name: "指定執行環境", id: "p4", type: "select" },
+];
+const pRow = (ref, title, status, agent, id = "p-" + ref) => ({
+  id, cells: { p0: ref, p1: title, p2: status, p3: agent, p4: "PC（USER81）" },
+});
+const personalRegistry = [
+  { id: "marshall-claude", agent: "Claude", assignees: ["Claude"], url: "https://marshall-claude.example.test/doorbell", secret_binding: "EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_CLAUDE", enabled: true },
+  { id: "marshall-codex", agent: "Codex", assignees: ["Codex"], url: "https://marshall-codex.example.test/doorbell", secret_binding: "EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_CODEX", enabled: true },
+  { id: "marshall-agy", agent: "AGY", assignees: ["AGY"], url: "https://marshall-agy.example.test/doorbell", secret_binding: "EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_AGY", enabled: true },
+];
+const personalFixture = (extra = {}) => {
+  const f = fixture();
+  Object.assign(f.env, {
+    EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID: PERSONAL_MEMO,
+    EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY: JSON.stringify(personalRegistry),
+    EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_CLAUDE: P_SECRET_CLAUDE,
+    EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_CODEX: P_SECRET_CODEX,
+    EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_MARSHALL_AGY: "team-personal-fixture-secret-marshall-agy-00003",
+    ...extra,
+  });
+  return f;
+};
+const personalCommit = (puts) => ({
+  workspaceId: "fixture-workspace", memoId: PERSONAL_MEMO, revision: 26, fields: personalFields, puts, previousRecordIds: [],
+});
+const run = async (f, commit, origin = ORIGIN) => {
+  const attached = attachHubDoorbell(f.env, origin, f.wait);
+  if (attached.storage.db.wantsHubTableCommit?.("fixture-workspace", commit.memoId)) signalHubTableCommit(attached.storage.db, commit);
+  await Promise.all(f.tasks);
+  return attached;
+};
+
+describe("team-site personal hub doorbell (JUY-38)", () => {
+  test("unset personal config leaves team behaviour unchanged", async () => {
+    const f = fixture();
+    const attached = await run(f, personalCommit([pRow("MH-1", "x", "待接單", "Claude")]));
+    expect(attached.storage.db.wantsHubTableCommit?.("fixture-workspace", PERSONAL_MEMO) ?? false).toBe(false);
+    await run(f, ticketCommit);
+    expect(f.calls.length).toBe(2);
+  });
+
+  test("rings only the assigned agent's route with its own secret", async () => {
+    const f = personalFixture();
+    await run(f, personalCommit([pRow("MH-20261230-01", "建築法規", "待接單", "Codex")]));
+    expect(f.calls.length).toBe(1);
+    expect(f.calls[0].url).toBe("https://marshall-codex.example.test/doorbell");
+    expect(await verifySignature(P_SECRET_CODEX, f.calls[0].init)).toBe(true);
+    expect(await verifySignature(P_SECRET_CLAUDE, f.calls[0].init)).toBe(false);
+    const body = JSON.parse(f.calls[0].init.body);
+    expect(Object.keys(body).sort()).toEqual(["event_id", "kind", "record_ref", "table_revision", "target_agent", "timestamp"]);
+    expect(body.kind).toBe("personal_ticket");
+    expect(body.record_ref).toBe("MH-20261230-01");
+    expect(body.target_agent).toBe("Codex");
+  });
+
+  test("skips non-pending rows, unrouted assignees (Muse, 不限) and test marks", async () => {
+    const f = personalFixture();
+    await run(f, personalCommit([
+      pRow("MH-2", "a", "進行中", "Claude"),
+      pRow("MH-3", "b", "待接單", "Muse"),
+      pRow("MH-4", "c", "待接單", "不限(誰先空誰接)"),
+      pRow("TEST-MH-5", "d", "待接單", "Claude"),
+      pRow("MH-6", "[測試] e", "待接單", "Claude"),
+    ]));
+    expect(f.calls.length).toBe(0);
+    const g = personalFixture({ EDGE_EVER_TEAM_PERSONAL_DOORBELL_RING_TESTS: "true" });
+    await run(g, personalCommit([pRow("TEST-MH-5", "d", "待接單", "AGY")]));
+    expect(g.calls.length).toBe(1);
+    expect(g.calls[0].url).toBe("https://marshall-agy.example.test/doorbell");
+  });
+
+  test("team tickets and messages still ring exactly as before", async () => {
+    const f = personalFixture();
+    await run(f, ticketCommit);
+    expect(f.calls.map(c => c.url).sort()).toEqual(["https://ben-codex.example.test/doorbell", "https://ben-grok.example.test/doorbell"]);
+    await run(f, messageCommit);
+    expect(f.calls.length).toBe(4);
+  });
+
+  test("fails closed on invalid registry, origin mismatch, disabled flag, or memo conflict", async () => {
+    for (const extra of [
+      { EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY: "{bad" },
+      { EDGE_EVER_TEAM_DOORBELL_ENABLED: "false" },
+      { EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID: TICKET_MEMO },
+    ]) {
+      const f = personalFixture(extra);
+      await run(f, personalCommit([pRow("MH-7", "x", "待接單", "Claude")]));
+      expect(f.calls.length).toBe(0);
+    }
+    const f = personalFixture();
+    await run(f, personalCommit([pRow("MH-8", "x", "待接單", "Claude")]), "https://other.example.test");
+    expect(f.calls.length).toBe(0);
+  });
+
+  test("ambiguous routes and bad secret binding or url are skipped", async () => {
+    const dup = [...personalRegistry, { ...personalRegistry[0], id: "marshall-claude-2" }];
+    const f = personalFixture({ EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY: JSON.stringify(dup) });
+    await run(f, personalCommit([pRow("MH-9", "x", "待接單", "Claude")]));
+    expect(f.calls.length).toBe(0);
+    const bad = [{ ...personalRegistry[1], secret_binding: "EDGE_EVER_AUTH_PASSWORD" }, { ...personalRegistry[0], url: "https://marshall-claude.example.test/other" }];
+    const g = personalFixture({ EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY: JSON.stringify(bad) });
+    await run(g, personalCommit([pRow("MH-10", "x", "待接單", "Codex"), pRow("MH-11", "y", "待接單", "Claude")]));
+    expect(g.calls.length).toBe(0);
+  });
+
+  test("logs never include secrets", async () => {
+    const logs = captureLogs();
+    try {
+      const f = personalFixture();
+      await run(f, personalCommit([pRow("MH-12", "x", "待接單", "Claude")]));
+      expect(logs.text()).not.toContain(P_SECRET_CLAUDE);
+    } finally {
+      logs.restore();
+    }
+  });
+});

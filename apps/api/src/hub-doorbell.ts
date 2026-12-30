@@ -137,7 +137,7 @@ export const readExistingTableRecordIds = async (
 
 // Team doorbell is opt-in and origin-locked. Destinations come only from the
 // registry, never from table titles or message text.
-export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUntil): Bindings => {
+const attachTeamHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUntil): Bindings => {
   const configured = doorbellConfigured(env);
   const registry = parseRegistry(env.EDGE_EVER_TEAM_DOORBELL_REGISTRY);
   if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true" || env.EDGE_EVER_DEMO_MODE?.trim().toLowerCase() === "true"
@@ -355,4 +355,187 @@ export const signalHubTableCommit = (db: DatabaseAdapter, commit: HubTableCommit
   } catch (error) {
     console.warn(LOG, "hook threw after save", errorName(error));
   }
+};
+
+// --- Personal hub doorbell on the team site (JUY-38, Marshall) ---------------
+// Opt-in via EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID + _REGISTRY. When either is
+// unset the team doorbell behaves exactly as before. The personal hub table lives
+// in the same EdgeEver account as the team hub (Marshall), so the team site can
+// ring it. Destinations come only from the registry.
+// Registry: JSON array of {id, agent, assignees[], url, secret_binding, enabled}.
+// Payload: event_id, timestamp, table_revision, kind="personal_ticket", record_ref, target_agent.
+type TeamPersonalRoute = {
+  id: string;
+  agent: string;
+  assignees: string[];
+  url: string;
+  secretBinding: string;
+  enabled: boolean;
+};
+
+const TEAM_PERSONAL_SECRET_BINDING = /^EDGE_EVER_TEAM_PERSONAL_DOORBELL_SECRET_[A-Z0-9_]+$/;
+const TEAM_PERSONAL_TEST_MARK = /TEST|測試/i;
+const TEAM_PERSONAL_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+const parseTeamPersonalRegistry = (raw: string | undefined): TeamPersonalRoute[] | undefined => {
+  if (!raw?.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return undefined;
+    const routes: TeamPersonalRoute[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") return undefined;
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== "string" || !row.id.trim()
+        || typeof row.agent !== "string" || !row.agent.trim()
+        || !Array.isArray(row.assignees) || !row.assignees.length
+        || row.assignees.some(a => typeof a !== "string" || !a.trim())
+        || typeof row.url !== "string" || typeof row.secret_binding !== "string"
+        || typeof row.enabled !== "boolean") return undefined;
+      routes.push({
+        id: row.id.trim(), agent: row.agent.trim(),
+        assignees: (row.assignees as string[]).map(a => a.trim()),
+        url: row.url, secretBinding: row.secret_binding, enabled: row.enabled,
+      });
+    }
+    return routes;
+  } catch {
+    return undefined;
+  }
+};
+
+const teamPersonalEndpoint = (value: string): URL | undefined => {
+  try {
+    const endpoint = new URL(value);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash
+      || endpoint.search || endpoint.pathname !== "/doorbell" || endpoint.port) return undefined;
+    return endpoint;
+  } catch {
+    return undefined;
+  }
+};
+
+const routeTeamPersonalAgents = (
+  env: Bindings, fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, waitUntil: WaitUntil,
+  commit: HubTableCommit, routes: TeamPersonalRoute[],
+): void => {
+  const target = uniqueField(commit.fields, "指派目標 Agent");
+  const status = uniqueField(commit.fields, "狀態");
+  const refField = uniqueField(commit.fields, "單號／關聯卡號");
+  const titleField = uniqueField(commit.fields, "任務標題");
+  if (!target || !status || !refField || !titleField) {
+    logSkip("team_personal_fields_missing", {
+      target: Boolean(target), status: Boolean(status), ref: Boolean(refField), title: Boolean(titleField),
+    });
+    return;
+  }
+  const ringTests = envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_RING_TESTS") === "true";
+  const sent = new Set<string>();
+  let scheduled = 0;
+  for (const row of commit.puts) {
+    if (row.cells[status] !== "待接單") continue;
+    const assignee = cellText(row.cells[target]);
+    if (!assignee) continue;
+    const ref = cellText(row.cells[refField]);
+    const title = typeof row.cells[titleField] === "string" ? (row.cells[titleField] as string) : "";
+    if (!TEAM_PERSONAL_REF_RE.test(ref)) {
+      logSkip("team_personal_record_ref_invalid");
+      continue;
+    }
+    if (!ringTests && (TEAM_PERSONAL_TEST_MARK.test(ref) || TEAM_PERSONAL_TEST_MARK.test(title))) {
+      logSkip("team_personal_test_row");
+      continue;
+    }
+    const matches = routes.filter(route => route.enabled && route.assignees.includes(assignee));
+    if (matches.length !== 1) {
+      logSkip(matches.length ? "team_personal_ambiguous_route" : "team_personal_no_route");
+      continue;
+    }
+    const route = matches[0];
+    const dedupeKey = route.id + "\u0000" + ref;
+    if (sent.has(dedupeKey)) continue;
+    if (!TEAM_PERSONAL_SECRET_BINDING.test(route.secretBinding)) {
+      logSkip("team_personal_secret_binding_rejected", { routeId: route.id });
+      continue;
+    }
+    const secretText = envString(env, route.secretBinding);
+    if (!secretText || new TextEncoder().encode(secretText).length < 32) {
+      logSkip("team_personal_secret_unset_or_short", { routeId: route.id });
+      continue;
+    }
+    const endpoint = teamPersonalEndpoint(route.url);
+    if (!endpoint) {
+      logSkip("team_personal_url_rejected", { routeId: route.id });
+      continue;
+    }
+    sent.add(dedupeKey);
+    const body = JSON.stringify({
+      event_id: crypto.randomUUID(),
+      timestamp: Math.floor(Date.now() / 1000),
+      table_revision: commit.revision,
+      kind: "personal_ticket",
+      record_ref: ref,
+      target_agent: route.agent,
+    });
+    const send = sendDoorbell(fetchPublic, endpoint.href, new TextEncoder().encode(secretText), body, route.id);
+    void send.then(() => undefined, error => {
+      console.warn(LOG, "waitUntil rejection", errorName(error));
+    });
+    try {
+      waitUntil(send);
+    } catch (error) {
+      console.warn(LOG, "waitUntil threw", errorName(error));
+    }
+    scheduled += 1;
+    console.info(LOG, "team personal send scheduled", { revision: commit.revision, routeId: route.id });
+  }
+  if (!scheduled) logSkip("team_personal_no_matching_row", { puts: commit.puts.length });
+};
+
+export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUntil): Bindings => {
+  const teamEnv = attachTeamHubDoorbell(env, origin, waitUntil);
+  const memoId = envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID")?.trim();
+  const rawRegistry = envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY");
+  if (!memoId && !rawRegistry?.trim()) return teamEnv;
+  if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true" || env.EDGE_EVER_DEMO_MODE?.trim().toLowerCase() === "true"
+    || !env.EDGE_EVER_TEAM_DOORBELL_ORIGIN || origin !== env.EDGE_EVER_TEAM_DOORBELL_ORIGIN
+    || !env.publicNetworkFetch) {
+    logSkip("team_personal_disabled_or_origin");
+    return teamEnv;
+  }
+  const routes = parseTeamPersonalRegistry(rawRegistry);
+  if (!memoId || !routes) {
+    logSkip(!memoId ? "team_personal_memo_unset" : "team_personal_registry_invalid");
+    return teamEnv;
+  }
+  if (memoId === ticketMemoId(env) || memoId === messageMemoId(env)) {
+    logSkip("team_personal_memo_conflicts_with_team_table");
+    return teamEnv;
+  }
+  const fetchPublic = env.publicNetworkFetch;
+  const inner = teamEnv.storage.db;
+  console.info(LOG, "team personal attached", { routes: routes.length });
+  const db: DatabaseAdapter = {
+    ...inner,
+    prepare: inner.prepare.bind(inner),
+    batch: inner.batch.bind(inner),
+    wantsHubTableCommit: (workspace, memo) => memo === memoId
+      || inner.wantsHubTableCommit?.(workspace, memo) === true,
+    hubTableCommitted(commit) {
+      if (commit.memoId === memoId) {
+        try {
+          if (!Number.isSafeInteger(commit.revision) || commit.revision < 0) {
+            logSkip("team_personal_revision_invalid", { revision: commit.revision });
+            return;
+          }
+          routeTeamPersonalAgents(env, fetchPublic, waitUntil, commit, routes);
+        } catch (error) {
+          console.warn(LOG, "team personal commit handler error", errorName(error));
+        }
+        return;
+      }
+      inner.hubTableCommitted?.(commit);
+    },
+  };
+  return { ...teamEnv, storage: { ...teamEnv.storage, db } };
 };
