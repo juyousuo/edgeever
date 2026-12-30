@@ -18,7 +18,7 @@
 - `0116_mcp_oauth.sql` 與 `0116_table_row_pages.sql`
 - `0118_work_item_approvals.sql` 與 `0118_resource_download_tokens.sql`
 
-另外 `0119`–`0124` 的 Fork 檔名與上游同號檔不同。這些檔已在 Fork 部署使用，重新編號是獨立的高風險工作，不在本協作重構範圍內。檢查腳本若把它們列為暫時例外，必須寫明原因。
+另外 `0119`–`0124` 的 Fork 檔名與上游同號檔不同。這些檔已在 Fork 部署使用，重新編號是獨立的高風險工作，不在本協作重構範圍內。暫時例外與原因寫在 `scripts/jys-checks-exceptions.json`。
 
 ## 修復
 

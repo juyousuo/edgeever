@@ -9,6 +9,7 @@
 依變更範圍選擇，不要用「稍後再測」代替證據：
 
 - 文件或 Fork 規則：確認連結可讀，且未寫入內部識別碼。
+- Fork 閘門：`bun scripts/jys-checks.mjs`。
 - `scripts/`：`bun test scripts/<name>.test.mjs`
 - `apps/api`、`apps/web`、`packages/shared`：跑對應目錄既有測試。
 - 型別或建置相關：`bun run typecheck`；Web 變更再跑 `bun run build:web`。
