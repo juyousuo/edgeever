@@ -6,6 +6,8 @@ import {
 } from "./diagram-architecture-style";
 import { flowchartMermaidClassDefs, flowchartMermaidClassName } from "./diagram-flowchart-style";
 
+export const MIND_MAP_IMAGE_DISPLAY_MAX = 480;
+
 export const DIAGRAM_SCHEMA_VERSION = 1 as const;
 export const ARCHITECTURE_DIAGRAM_SCHEMA_VERSION = 2 as const;
 
@@ -115,10 +117,14 @@ export type DiagramNode = {
   height: number;
   shape: DiagramNodeShape;
   parentId?: string;
+  groupId?: string;
+  color?: string;
   resourceIcon?: ArchitectureResourceIcon;
   imageResourceId?: string;
   imageWidth?: number;
   imageHeight?: number;
+  /** Optional longest display edge in canvas units; natural dimensions stay unchanged. */
+  imageDisplaySize?: number;
 };
 
 export type DiagramEdge = {
@@ -174,8 +180,14 @@ const isArchitectureResourceIcon = (value: unknown): value is ArchitectureResour
   typeof value === "string" && ARCHITECTURE_RESOURCE_ICONS.includes(value as ArchitectureResourceIcon);
 
 const DIAGRAM_IMAGE_RESOURCE_ID = /^[\w-]{1,200}$/;
+const DIAGRAM_NODE_COLOR_HEX = /^#[0-9a-fA-F]{6}$/;
+export const isValidDiagramNodeColor = (value: unknown): value is string =>
+  typeof value === "string" && DIAGRAM_NODE_COLOR_HEX.test(value);
 const isPositiveDimension = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 16_384;
+
+export const isValidMindMapImageDisplaySize = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MIND_MAP_IMAGE_DISPLAY_MAX;
 
 const parseNode = (value: unknown): DiagramNode | null => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -198,11 +210,17 @@ const parseNode = (value: unknown): DiagramNode | null => {
     height: node.height,
     shape: node.shape as DiagramNodeShape,
     ...(typeof node.parentId === "string" && node.parentId ? { parentId: node.parentId } : {}),
+    ...(typeof node.groupId === "string" && node.groupId && node.groupId.length <= 100 ? { groupId: node.groupId } : {}),
+    ...(isValidDiagramNodeColor(node.color) ? { color: node.color.toUpperCase() } : {}),
     ...(isArchitectureResourceIcon(node.resourceIcon) ? { resourceIcon: node.resourceIcon } : {}),
     ...(imageResourceId ? {
       imageResourceId,
       ...(isPositiveDimension(node.imageWidth) && isPositiveDimension(node.imageHeight)
-        ? { imageWidth: Math.round(node.imageWidth), imageHeight: Math.round(node.imageHeight) }
+        ? {
+          imageWidth: Math.round(node.imageWidth),
+          imageHeight: Math.round(node.imageHeight),
+          ...(isValidMindMapImageDisplaySize(node.imageDisplaySize) ? { imageDisplaySize: node.imageDisplaySize } : {}),
+        }
         : {}),
     } : {}),
   };

@@ -90,6 +90,7 @@ const {
   clearCachedDesktopSession,
   getConfiguredDesktopApiBaseUrl,
   getCachedDesktopSession,
+  getInitialDesktopWorkspaceSession,
   getWorkspaceSession,
   getOrCreateClientDeviceId,
   saveDesktopApiBaseUrl,
@@ -318,13 +319,20 @@ describe("desktop instance setup", () => {
     expect(storage.get(DESKTOP_API_BASE_URL_STORAGE_KEY)).toBe("https://notes.example.com");
   });
 
-  test("maps the App Review demo alias to the public instance", async () => {
+  test("treats demo as a normal hostname without the retired App Review alias", async () => {
     calls.length = 0;
     const saving = saveDesktopApiBaseUrl("demo");
     await Promise.resolve();
-    expect(calls).toEqual([["bridge:start", "https://demo.edgeever.org"]]);
+    expect(calls).toEqual([["bridge:start", "https://demo"]]);
     completeSave();
-    await expect(saving).resolves.toBe("https://demo.edgeever.org");
+    await expect(saving).resolves.toBe("https://demo");
+    expect(calls).toEqual([
+      ["bridge:start", "https://demo"],
+      ["bridge:complete", "https://demo"],
+      ["storage", "https://demo"],
+    ]);
+    expect(storage.get(DESKTOP_API_BASE_URL_STORAGE_KEY)).toBe("https://demo");
+    expect(getConfiguredDesktopApiBaseUrl()).toBe("https://demo");
   });
 
   test("prefixes https when the instance host has no protocol", async () => {
@@ -903,5 +911,86 @@ describe("desktop workspace during a server outage", () => {
       expect(secureSessionToken).toBe("");
       expect(events).toEqual([]);
     }
+  });
+
+  test("returns cached desktop session immediately for startup while skipping unconfigured, MFA-rebind, rejected, and web sessions", async () => {
+    await establishSession();
+    expect(getInitialDesktopWorkspaceSession()).toMatchObject({ authenticated: true, user: session.user });
+
+    // MFA rebind must stay gated until completed.
+    await cacheDesktopSession({ ...session, mfaRebindRequired: true });
+    expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+
+    // Unauthenticated or malformed cache must not bypass login.
+    await cacheDesktopSession({ authRequired: true, authenticated: false, demoMode: false, user: null });
+    expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+    storage.set("edgeever.desktop.session", JSON.stringify({ authenticated: true }));
+    expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+
+    // Missing instance URL must not open a cached workspace.
+    await establishSession();
+    storage.delete(DESKTOP_API_BASE_URL_STORAGE_KEY);
+    expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+    storage.set(DESKTOP_API_BASE_URL_STORAGE_KEY, "https://notes.example.com");
+
+    // Web runtime never uses desktop cached session as initialData.
+    window.edgeeverDesktop.isAvailable = false;
+    try {
+      expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+    } finally {
+      window.edgeeverDesktop.isAvailable = true;
+    }
+
+    // Explicit 401 marks session rejected and prevents cached startup reuse.
+    globalThis.fetch = async () => Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+    expect((await getWorkspaceSession()).authenticated).toBe(false);
+    expect(getInitialDesktopWorkspaceSession()).toBeUndefined();
+
+    // App.tsx passes initialData and initialDataUpdatedAt: 0 so background validation always runs.
+    const { readFileSync } = await import("node:fs");
+    const appSource = readFileSync(new URL("../app/App.tsx", import.meta.url), "utf8");
+    expect(appSource).toContain("initialData: getInitialDesktopWorkspaceSession");
+    expect(appSource).toContain("initialDataUpdatedAt: 0");
+  });
+
+  test("dispatches cloud-entitlement-changed when an API response returns a new X-EdgeEver-Cloud-Entitlement header", async () => {
+    await establishSession();
+    events.length = 0;
+
+    let entitlementHeader = "pro|1|2027-01-27T00:00:00.000Z|536870912|0|0|0";
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.endsWith("/api/v1/auth/session")) {
+        return new Response(JSON.stringify(session), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-EdgeEver-Cloud-Entitlement": entitlementHeader,
+          },
+        });
+      }
+      return new Response(JSON.stringify({ notebooks: [] }), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-EdgeEver-Cloud-Entitlement": entitlementHeader,
+        },
+      });
+    };
+
+    await getWorkspaceSession();
+    expect(events).toEqual([]);
+
+    await api.listNotebooks();
+    expect(events).toEqual([]);
+
+    // Another device completes subscription payment -> next regular API response carries new entitlement
+    entitlementHeader = "pro|0||10737418240|0|1|1";
+    await api.listNotebooks();
+    expect(events).toEqual(["edgeever:cloud-entitlement-changed"]);
+
+    // Repeating with the upgraded header does not re-dispatch
+    await api.listNotebooks();
+    expect(events).toEqual(["edgeever:cloud-entitlement-changed"]);
   });
 });

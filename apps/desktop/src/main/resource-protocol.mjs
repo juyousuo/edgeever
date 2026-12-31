@@ -8,10 +8,13 @@ import { restrictDirectory, restrictFile } from "./file-permissions.mjs";
 import { downloadContentDispositionFromRequest, isSafeResourceId, parseByteRangeHeader, resourceIdFromRequest, resourceResponseHeaders } from "./resource-url.mjs";
 import { readStagedResourceMetadata } from "./staged-resource-alias.mjs";
 
-const fileResponse = async (path, contentType, request) => {
+const fileResponse = async (path, contentType, request, extraHeaders = null) => {
   const { size } = await stat(path);
   const range = parseByteRangeHeader(request.headers.get("range"), size);
   const headers = resourceResponseHeaders(contentType, downloadContentDispositionFromRequest(request.url));
+  if (extraHeaders?.sourceModifiedAt) {
+    headers.set("X-EdgeEver-Source-Modified-At", extraHeaders.sourceModifiedAt);
+  }
   headers.set("Accept-Ranges", "bytes");
   if (range.kind === "invalid") {
     headers.set("Content-Range", `bytes */${size}`);
@@ -43,7 +46,9 @@ export const createStagedResourceProtocolHandler = (options) => async (request, 
   try {
     const metadata = await readStagedResourceMetadata(directory, stagedId);
     try {
-      return await fileResponse(join(directory, `${stagedId}.bin`), metadata.type, request);
+      return await fileResponse(join(directory, `${stagedId}.bin`), metadata.type, request, {
+        sourceModifiedAt: metadata.sourceModifiedAt ?? null,
+      });
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
       // Sync records the alias before removing staged bytes. Refresh metadata
@@ -101,6 +106,8 @@ export const createResourceCacheWrites = () => {
 export const createResourceProtocolHandler = options => {
   const verifiedFiles = new Map();
   const cacheWrites = options.cacheWrites ?? createResourceCacheWrites();
+  const reportError = options.onError;
+  const reportSuccess = options.onSuccess;
   const serve = async (request, assertCurrent, resourceId, bytesPath, cacheRead) => {
     const downloadDisposition = downloadContentDispositionFromRequest(request.url);
     const directory = dirname(bytesPath);
@@ -158,14 +165,17 @@ export const createResourceProtocolHandler = options => {
         verifiedFiles.set(bytesPath, fingerprint);
       }
       assertCurrent();
-      return fileResponse(bytesPath, metadata.contentType, request);
+      reportSuccess?.(resourceId);
+      return fileResponse(bytesPath, metadata.contentType, request, {
+        sourceModifiedAt: metadata.sourceModifiedAt ?? integrity.sourceModifiedAt ?? null,
+      });
     };
     if (request.cache !== "reload") {
       try { return await cachedResponse(); } catch (error) {
         assertCurrent();
         if (error.code !== "ENOENT") {
           damagedCache = true;
-          void options.onError?.(resourceId, error);
+          void reportError?.(resourceId, error);
         }
         // Fall through to the instance while online, then persist the response.
       }
@@ -198,11 +208,12 @@ export const createResourceProtocolHandler = options => {
       if (response.status === 206) {
         const responseHeaders = resourceResponseHeaders(response.headers.get("content-type"), downloadDisposition);
         responseHeaders.set("Accept-Ranges", response.headers.get("accept-ranges") || "bytes");
-        for (const name of ["content-length", "content-range", "etag", "last-modified"]) {
+        for (const name of ["content-length", "content-range", "etag", "last-modified", "x-edgeever-source-modified-at"]) {
           const value = response.headers.get(name);
           if (value) responseHeaders.set(name, value);
         }
         if (downloadDisposition) responseHeaders.set("Content-Disposition", downloadDisposition);
+        reportSuccess?.(resourceId);
         return new Response(response.body, { status: 206, headers: responseHeaders });
       }
       if (!response.body) return new Response("Resource response body is empty", { status: 502 });
@@ -241,17 +252,24 @@ export const createResourceProtocolHandler = options => {
                 }
                 await output.close();
                 if (cancelled) return;
+                const sourceModifiedAt = response.headers.get("x-edgeever-source-modified-at") || null;
                 const published = await cacheRead.publish(async () => {
                   if (cancelled) return;
                   assertCurrent();
                   await rename(temporaryPath, bytesPath);
-                  await writeFile(metadataPath, JSON.stringify({ contentType: response.headers.get("content-type") || "application/octet-stream", byteSize, sha256: hash.digest("hex") }), { mode: 0o600 });
+                  await writeFile(metadataPath, JSON.stringify({
+                    contentType: response.headers.get("content-type") || "application/octet-stream",
+                    byteSize,
+                    sha256: hash.digest("hex"),
+                    ...(sourceModifiedAt ? { sourceModifiedAt } : {}),
+                  }), { mode: 0o600 });
                   await restrictFile(bytesPath);
                   await restrictFile(metadataPath);
                   return true;
                 });
                 await cleanup(published);
                 if (cancelled) return;
+                reportSuccess?.(resourceId);
                 controller.close();
                 return;
               }
@@ -266,7 +284,7 @@ export const createResourceProtocolHandler = options => {
             } catch (error) {
               await reader.cancel(error).catch(() => {});
               await cleanup();
-              void options.onError?.(resourceId, error);
+              void reportError?.(resourceId, error);
               if (!cancelled) controller.error(error);
             }
           })();
@@ -292,7 +310,7 @@ export const createResourceProtocolHandler = options => {
       if (request.cache === "reload") {
         try { return await cachedResponse(); } catch { /* No offline copy. */ }
       }
-      void options.onError?.(resourceId, error);
+      void reportError?.(resourceId, error);
       return new Response("Resource unavailable", { status: 504 });
     }
   };
@@ -302,7 +320,8 @@ export const createResourceProtocolHandler = options => {
     if (!resourceId) return new Response("Invalid resource", { status: 400 });
     const bytesPath = join(options.getDirectory(), `${resourceId}.bin`);
     const read = cacheWrites.observe(bytesPath);
-    try { return await serve(request, assertCurrent, resourceId, bytesPath, read); }
-    finally { if (!read.streaming) read.release(); }
+    try {
+      return await serve(request, assertCurrent, resourceId, bytesPath, read);
+    } finally { if (!read.streaming) read.release(); }
   };
 };

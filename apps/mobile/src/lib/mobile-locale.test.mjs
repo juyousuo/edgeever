@@ -144,4 +144,69 @@ describe("mobile locale translation", () => {
     expect(toMobileSyncErrorSourceText("Network request failed")).toBe("Network request failed");
     expect(toMobileSyncErrorSourceText(null)).toBeNull();
   });
+
+  test("translates notebook directory drawer copy across locales", () => {
+    expect(translateMobileText("笔记本目录", "en-US")).toBe("Notebooks");
+    expect(translateMobileText("返回上一级", "en-US")).toBe("Back");
+    expect(translateMobileText("查看「Work」笔记", "en-US")).toBe("View notes in Work");
+    expect(translateMobileText("查看「Work」笔记", "ja")).toBe("「Work」のノートを表示");
+    expect(translateMobileText("查看「Work」笔记", "zh-TW")).toBe("檢視「Work」筆記");
+    expect(translateMobileText("查看「Work」笔记", "pl")).toBe("Zobacz notatki w „Work”");
+  });
+
+  test("translates clipboard clip copy across locales", () => {
+    const keys = [
+      "从剪贴板剪藏",
+      "识别剪贴板中的链接或文本并创建笔记",
+      "剪贴板为空",
+      "请先复制网页链接或文本后再试。",
+      "无法读取剪贴板",
+      "请检查系统剪贴板权限后再试。",
+      "检测到剪贴板链接",
+      "剪藏",
+      "忽略",
+      "切回应用时识别剪贴板链接",
+      "开启后，切换回 EdgeEver 时会读取剪贴板中的网页链接并提示剪藏；关闭可避免系统弹出读取剪贴板提示。",
+      "是否在切回应用时识别剪贴板链接",
+    ];
+    for (const locale of ["en-US", "ja", "pl", "zh-TW", "ru", "es", "de", "fr"]) {
+      const untranslated = keys.filter((key) => translateMobileText(key, locale) === key);
+      expect({ locale, untranslated }).toEqual({ locale, untranslated: [] });
+    }
+  });
+
+  test("translates redesigned general settings copy across locales", () => {
+    const keys = [
+      "外观与语言",
+      "浏览与编辑",
+      "媒体与存储",
+      "外观",
+      "浅色",
+      "深色",
+      "清理",
+      "查看父笔记本时，一并列出子笔记本中的笔记。",
+      "阅读时轻点正文即可落光标编辑；关闭时需双击或点编辑按钮。",
+      "切回应用时检测网页链接并提示剪藏；关闭可减少系统读取提示。",
+      "上传前将大图转为 WebP，保留长截图清晰度并跳过小图与动图。",
+    ];
+    const sameInTraditionalChinese = new Set(["清理", "深色"]);
+    const sameInJapanese = new Set(["外观"]);
+    for (const locale of ["en-US", "ja", "pl", "zh-TW", "ru", "es", "de", "fr"]) {
+      const untranslated = keys.filter((key) => translateMobileText(key, locale) === key
+        && !(locale === "zh-TW" && sameInTraditionalChinese.has(key))
+        && !(locale === "ja" && sameInJapanese.has(key)));
+      expect({ locale, untranslated }).toEqual({ locale, untranslated: [] });
+    }
+  });
+
+  test("translates batch move feedback and error copy", () => {
+    for (const locale of ["en-US", "ja", "pl", "zh-TW"]) {
+      expect(translateMobileText("移动失败，请重试", locale)).not.toBe("移动失败，请重试");
+      expect(translateMobileText("已将 3 条笔记移动到「旅行」", locale)).not.toBe("已将 3 条笔记移动到「旅行」");
+      expect(translateMobileText("已撤销移动", locale)).not.toBe("已撤销移动");
+      expect(translateMobileText("撤销失败", locale)).not.toBe("撤销失败");
+      expect(translateMobileText("合并笔记", locale)).not.toBe("合并笔记");
+      expect(translateMobileText("合并失败", locale)).not.toBe("合并失败");
+    }
+  });
 });

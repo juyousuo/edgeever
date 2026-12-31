@@ -415,7 +415,7 @@ jobs:
           title="EdgeEver automatic update requires attention"
           existing="$(gh issue list --state open --search "${title} in:title" --json number --jq '.[0].number // empty')"
           if [ -z "${existing}" ]; then
-            gh issue create \
-              --title "${title}" \
-              --body "The daily update from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) could not be aligned or verified. The current production deployment was left unchanged. Open the failed **Update deployed EdgeEver** workflow run for details (see the job summary for channel/target/reason), then retry it manually after resolving the problem."
+            gh api "repos/${GITHUB_REPOSITORY}/issues" \
+              -f title="${title}" \
+              -f body="The daily update from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) could not be aligned or verified. The current production deployment was left unchanged. Open the failed **Update deployed EdgeEver** workflow run for details (see the job summary for channel/target/reason), then retry it manually after resolving the problem."
           fi

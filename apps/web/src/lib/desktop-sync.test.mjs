@@ -202,7 +202,7 @@ test("desktop explicit discard clears a conflict whose cloud note is gone", asyn
   try {
     expect(await discardDesktopConflicts()).toBe(1);
     expect(calls.map((call) => call.method)).toEqual(["sync.outbox.list", "sync.outbox.discard"]);
-    expect(calls[1].params).toEqual({ id: 7, version: 2 });
+    expect(calls[1].params).toEqual({ id: 7, version: 2, expectedMemoId: "memo-gone", expectedMemoMissing: false, expectedRowPage: null });
   } finally {
     api.getMemo = originalGetMemo;
     if (previousWindow === undefined) delete globalThis.window;
@@ -219,6 +219,7 @@ describe("desktop staged resource sync", () => {
       const release = await pauseDesktopSyncForImport();
       const result = await syncDesktopData();
       expect(result.attempted).toBe(0);
+      expect(result.paused).toBe(true);
       expect(events).not.toContain("edgeever:sync-queue-changed");
       release();
       release();
@@ -1298,8 +1299,8 @@ describe("desktop sync issue actions", () => {
       api: { getMemo: async () => ({ memo: cloud }) },
     }, async (state) => {
       expect(await discardDesktopConflicts()).toBe(2);
-      expect(state.applied).toEqual([{ entityType: "memo", operation: "upsert", entityId: "memo-1", memo: cloud, notebook: null }]);
-      expect(state.acks).toEqual([{ id: 1, version: 2, remoteMemo: cloud }]);
+      expect(state.applied).toEqual([]);
+      expect(state.acks).toEqual([{ id: 1, version: 2, adoptCloud: true, expectedRowPage: null, remoteMemo: cloud }]);
       expect(state.calls.filter((call) => call.method === "sync.outbox.discard").map((call) => call.params)).toEqual([{ id: 2 }]);
     });
   });
@@ -1326,7 +1327,7 @@ describe("desktop sync issue actions", () => {
       api: { getMemo: async () => ({ memo: cloud }) },
     }, async (state) => {
       expect(await discardDesktopMemoConflict("memo-1")).toEqual(cloud);
-      expect(state.acks).toEqual([{ id: 1, version: 2, remoteMemo: cloud }]);
+      expect(state.acks).toEqual([{ id: 1, version: 2, adoptCloud: true, expectedRowPage: null, remoteMemo: cloud }]);
       expect(state.calls.filter((call) => call.method === "sync.outbox.discard").map((call) => call.params)).toEqual([{ id: 2 }]);
       expect(state.events).toEqual(["edgeever:sync-queue-changed"]);
     });
@@ -1458,6 +1459,75 @@ describe("desktop staged resource cleanup safeguards", () => {
       ]);
       expect(progressEvents.map((e) => e.phase)).toEqual(["uploading", "uploading", "completing", "confirmed"]);
       expect(state.aliasesRecorded).toEqual([["stage-big", "/api/v1/resources/res_prev/blob"]]);
+    });
+  });
+
+  test("reclaims expired unreferenced orphan staged uploads while preserving recent or failed-outbox ones", async () => {
+    const expiredOrphanId = `stage_${Date.now() - 120_000}_orphan`;
+    const recentDraftId = `stage_${Date.now()}_recent`;
+    const errorReferencedId = `stage_${Date.now() - 120_000}_error`;
+    await runWithDesktopSidecar({
+      staged: [
+        { id: expiredOrphanId, memoId: "memo-1", name: "deleted.png", type: "image/png", size: 3 },
+        { id: recentDraftId, memoId: "memo-1", name: "fresh.png", type: "image/png", size: 3 },
+        { id: errorReferencedId, memoId: "memo-2", name: "errored.png", type: "image/png", size: 3 },
+      ],
+      queue: [
+        {
+          id: 1,
+          version: 1,
+          kind: "memo.update",
+          entityId: "memo-2",
+          status: "error",
+          retryable: false,
+          payload: { memoId: "memo-2", contentMarkdown: `![err](edgeever-staged://${errorReferencedId})` },
+        },
+      ],
+      localMemos: {
+        "memo-1": { id: "memo-1", contentMarkdown: "image removed", contentJson: { type: "doc", content: [] } },
+      },
+      api: { ...quietPull },
+    }, async (state) => {
+      const result = await syncDesktopData();
+      expect(result.failed).toBe(0);
+      expect(state.removedStaged).toEqual([expiredOrphanId]);
+    });
+  });
+
+  test("fails an orphan memo_local_ update missing its create task so remote pulls are not deadlocked", async () => {
+    let pulls = 0;
+    await runWithDesktopSidecar({
+      queue: [
+        {
+          id: 7,
+          version: 1,
+          kind: "memo.update",
+          entityId: "memo_local_orphan",
+          payload: { memoId: "memo_local_orphan", title: "Orphan", contentMarkdown: "lost create" },
+        },
+      ],
+      api: {
+        syncChanges: async () => {
+          pulls += 1;
+          return { changes: [], cursor: 5, hasMore: false };
+        },
+      },
+    }, async (state) => {
+      const result = await syncDesktopData();
+      expect(result.failed).toBe(1);
+      expect(state.failures).toEqual([
+        {
+          id: 7,
+          version: 1,
+          error: "Missing note creation task",
+          errorCode: "memo_not_found",
+          conflict: false,
+          retryable: false,
+          nextAttemptAt: null,
+        },
+      ]);
+      expect(pulls).toBe(1);
+      expect(state.events).toContain("edgeever:sync-queue-changed");
     });
   });
 });

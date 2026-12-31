@@ -87,10 +87,6 @@ When reading, creating, or updating a prose memo with `get_memo`, `create_memo`,
 
 Keyword searches with `search_memos` also return a `snippet` of up to 200 characters when the query or its terms can be located in the body. The original `excerpt` is retained. Results without a located body match, including title-only or tag-only matches, use the existing summary. Read the memo when the answer depends on context outside the snippet.
 
-To ask a structured table what applies now, or what applied on a given day, without paging through it, set up [table facts](table-facts.md). It can also keep a page of everything that applies now ready to read.
-
-To keep laws, contracts and official letters as they are, and to quote them with page and paragraph, mark them as [original texts](original-texts.md). Agents can then read and add to them, but not change them.
-
 ## 3. Attach local files
 
 `upload_memo_image` and `upload_memo_attachment` take the file as base64 inside the tool call, which is impractical for anything but very small files. When the agent can run shell commands, upload the file first, then create or update the memo with it:
@@ -141,15 +137,30 @@ An empty answer means "no near-duplicate" only when it has no `checkIncomplete`.
 
 The check looks at the notes saved so far and takes no lock, so two agents that save the same text at the same moment can both succeed.
 
-## 6. Manage and run external connectors
+## 6. Manage structured tables (formulas, automations, views, and activity)
 
-MCP tokens with **full workspace access** (not restricted to a notebook whitelist) can configure and operate external connectors (Notion, Feishu Docs, Email IMAP, and future ecosystem providers):
+MCP exposes semantic table tools with parity to the Web workspace (all mutations require optimistic concurrency via `expectedRevision`):
 
-1. Call `list_connector_providers` first to inspect each provider's declarative `credentialFields`, `bindingFields`, and `pushTargetFields`.
-2. Call `create_connector` / `update_connector` to save config and secrets (secrets are write-only, encrypted at rest, and never returned by MCP), then call `test_connector` to verify connectivity (desktop-only providers such as IMAP run from the desktop app).
+1. **Create and inspect (`create_table_memo` / `get_table_records`)**:
+   - `create_table_memo` accepts all 8 storage field types, optional select `optionColors`, and optional `trackHistory: true` (automatically upgrades the table to v4 with activity tracking).
+   - `get_table_records` returns fields (formula columns include `readOnly: true` and text `formula`; row-memo columns include `page: true`), `schemaVersion`, named `views`, automation `rules`, and evaluated record cells (rows with an active readable row memo include `rowMemoId`). Pass `viewId` to filter and sort by a named view, or `includeHistory: true` (with optional `recordId`, `historyFieldId`, `historyLimit`) to read property change activity.
+2. **Schema, formulas, rules, history, and views (`update_table_schema`)**:
+   - Supports `add_field`, `update_field` (including select `optionColors`), `remove_field`, `set_formula` (create a formula column or convert/edit an unbound non-page column with automatic result-type inference, including `TODAY()`, `DAYS_BETWEEN`, `ABS`, `CONCAT`, comparison/logical operators, and history functions), `remove_formula` (convert back to a regular type and reset cells to empty), `add_timestamp_rule`, `add_rule`, `update_rule`, `remove_rule`, `set_track_history`, `clear_history`, `set_page_field`, `upsert_view`, and `remove_view`.
+   - Any operation that clears existing cells, removes attachments, or clears history can be previewed with `dryRun: true` (`changedCellCount`, `removedAttachmentCount`, `clearedHistoryCount`, `affectedFormulaFields`) and requires `allowDataChanges: true` to execute.
+3. **Single and batch record writes (`add_table_record` / `update_table_record` / `delete_table_record` / `batch_table_records`)**:
+   - `batch_table_records` atomically applies 1–50 `add_record` / `update_record` / `remove_record` operations in a single revision, running rules and recording property history in order.
+4. **Open or create a row memo (`open_table_row_memo`)**:
+   - Idempotently opens or creates the linked row memo for one table record (`memoId` + `recordId`), returning `{ memo, created }` (requires a text column enabled with `update_table_schema` `set_page_field`). Follow up with `get_memo` / `update_memo` on the returned `memo.id` to edit the body; titles stay two-way synced with the table cell.
+
+## 7. Manage and run external connectors
+
+MCP tokens with **full workspace access** (not restricted to a notebook whitelist) can configure and operate any external connector providers registered on the instance:
+
+1. Call `list_connector_providers` first to inspect each registered provider's declarative `credentialFields`, `bindingFields`, and `pushTargetFields`.
+2. Call `create_connector` / `update_connector` to save config and secrets (secrets are write-only, encrypted at rest, and never returned by MCP), then call `test_connector` to verify connectivity (desktop-only providers run from the desktop app).
 3. Call `browse_connector` to inspect remote items, `create_connector_binding` / `update_connector_binding` / `run_connector_binding` to configure destination notebooks, tags, desktop cron schedules, and incremental pulls, and `push_memo_to_connector` to create or update remote documents (remotely modified documents are protected against silent overwrite unless `force: true` is passed).
 
-## 7. Troubleshoot
+## 8. Troubleshoot
 
 | Symptom | Cause and fix |
 |---|---|

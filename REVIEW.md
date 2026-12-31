@@ -27,7 +27,7 @@
 
 5. **缺少驗證證據**  
    觸發：PR 沒有實際指令、修剪輸出或 commit SHA；修 bug 卻沒有「拿掉修正後測試失敗」。  
-   依據：`.github/pull_request_template.md:1`。還原檢查只作為 PR 證據，不要求 CI 自動執行。
+   依據：`.github/pull_request_template.md:29`。還原檢查只作為 PR 證據，不要求 CI 自動執行。
 
 6. **改到官方測試閘門或上游同步衝突**  
    觸發：PR 修改 `.github/workflows/test.yml` 的觸發或 `if:`，或把同步衝突修補混進功能變更。  

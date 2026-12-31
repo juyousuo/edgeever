@@ -87,10 +87,6 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 使用 `search_memos` 进行关键词搜索时，如果能在正文中定位查询词或其中的词项，结果还会包含最多 200 个字符的 `snippet` 命中片段，并保留原有 `excerpt` 摘要。无法定位正文命中的结果（包括仅标题或标签命中）沿用现有摘要。如果答案涉及片段外的上下文，请继续读取笔记全文。
 
-如需直接查询结构化表格中现在或某一天适用的内容，而不必翻阅整张表格，请设置[表格事实索引](table-facts.zh-CN.md)。它也可以备好一页现行内容总览，随时读取。
-
-如需让法规、合同和公文保持原样，并在引用时注明页码和段落，请将其标记为[原文](original-texts.zh-CN.md)。标记后 Agent 可以读取和新增，但不能改动。
-
 ## 3. 上传本地文件
 
 `upload_memo_image` 和 `upload_memo_attachment` 需要在工具调用中以 base64 传入文件，只适合很小的文件。如果 Agent 可以执行命令行，请先上传文件，再用它创建或更新笔记：
@@ -141,15 +137,30 @@ bun /path/to/edgeever/scripts/edgeever-mcp-stdio.mjs --profile personal
 
 检查只看已经保存的笔记，也不加锁，因此两个代理在同一时刻保存相同内容时，可能都会成功。
 
-## 6. 管理与使用外部连接器
+## 6. 操作多维表格（公式、自动化、视图与活动历史）
 
-拥有**完整工作区权限**（非指定笔记本白名单受限）的 MCP Token 可以由 Agent 协助配置和操作外部连接器（Notion、飞书文档、IMAP 邮箱及后续生态连接器）：
+MCP 针对结构化多维表格提供与 Web 界面对等的语义化读写能力（所有写操作均需携带 `expectedRevision` 乐观锁）：
 
-1. 先调用 `list_connector_providers` 获取可用连接器及其 `credentialFields`、`bindingFields`、`pushTargetFields` 字段定义，无需硬编码字段名。
-2. 调用 `create_connector` / `update_connector` 写入配置与密钥（密钥只写不读，服务端加密存储，MCP 永不返回明文），并可用 `test_connector` 校验连通性（仅桌面端可用的连接器如 IMAP 需在桌面端测试与拉取）。
+1. **建表与查看（`create_table_memo` / `get_table_records`）**：
+   - `create_table_memo` 支持声明全部 8 种存储字段、单选列自定义 `optionColors` 及可选 `trackHistory: true`（自动升级 v4 并开启活动记录）。
+   - `get_table_records` 返回字段定义（公式列标注 `readOnly: true` 与文本公式 `formula`，行笔记列标注 `page: true`）、`schemaVersion`、命名 `views`、自动化 `rules` 以及实时计算后的记录值（已有可读行笔记的记录附带 `rowMemoId`）；支持传 `viewId` 按视图筛选排序，或传 `includeHistory: true`（可配 `recordId` / `historyFieldId` / `historyLimit`）按因果序查看属性变更活动。
+2. **结构、公式、规则、历史与视图变更（`update_table_schema`）**：
+   - 支持 `add_field`、`update_field`（含单选 `optionColors`）、`remove_field`、`set_formula`（新建公式列或将已有非行笔记/非绑定列转为公式并自动推导结果类型，支持 `TODAY()`、`DAYS_BETWEEN`、`ABS`、`CONCAT`、比较/逻辑运算与历史函数）、`remove_formula`（移除公式并重置为空值）、`add_timestamp_rule`、`add_rule`、`update_rule`、`remove_rule`、`set_track_history`、`clear_history`、`set_page_field`、`upsert_view`、`remove_view`。
+   - 涉及清空单元格、移除附件或清理历史的操作，可先传 `dryRun: true` 预览 `changedCellCount`、`removedAttachmentCount`、`clearedHistoryCount` 与 `affectedFormulaFields`，确认后传 `allowDataChanges: true` 执行。
+3. **单条与批量记录写入（`add_table_record` / `update_table_record` / `delete_table_record` / `batch_table_records`）**：
+   - `batch_table_records` 可在单次提交内原子执行 1–50 条 `add_record` / `update_record` / `remove_record` 操作，按顺序触发自动化规则并记录属性历史。
+4. **打开/创建行笔记（`open_table_row_memo`）**：
+   - 幂等打开或创建指定表格行（`memoId` + `recordId`）绑定的行笔记，返回 `{ memo, created }`（需先通过 `update_table_schema` 的 `set_page_field` 为某个文本列开启行笔记入口）。拿到 `memo.id` 后可直接用 `get_memo` / `update_memo` 读写正文，标题与表格单元格自动双向同步。
+
+## 7. 管理与使用外部连接器
+
+拥有**完整工作区权限**（非指定笔记本白名单受限）的 MCP Token 可以由 Agent 协助配置和操作当前实例已注册的外部连接器提供方：
+
+1. 先调用 `list_connector_providers` 获取已注册连接器及其 `credentialFields`、`bindingFields`、`pushTargetFields` 字段定义，无需硬编码字段名。
+2. 调用 `create_connector` / `update_connector` 写入配置与密钥（密钥只写不读，服务端加密存储，MCP 永不返回明文），并可用 `test_connector` 校验连通性（仅桌面端可用的连接器需在桌面端测试与拉取）。
 3. 调用 `browse_connector` 浏览远端文档，调用 `create_connector_binding` / `update_connector_binding` / `run_connector_binding` 配置目标笔记本、标签、桌面端定时计划并触发增量拉取；调用 `push_memo_to_connector` 将笔记推送或更新到外部文档（远端存在较新改动时会默认拦截，需显式传 `force: true` 覆盖）。
 
-## 7. 排障
+## 8. 排障
 
 | 现象 | 原因与处理 |
 |---|---|

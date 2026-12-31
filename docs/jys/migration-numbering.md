@@ -13,12 +13,7 @@
 
 ## 目前已知衝突
 
-本 Fork 的 `main` 目前同時存在：
-
-- `0116_mcp_oauth.sql` 與 `0116_table_row_pages.sql`
-- `0118_work_item_approvals.sql` 與 `0118_resource_download_tokens.sql`
-
-另外 `0119`–`0124` 的 Fork 檔名與上游同號檔不同。這些檔已在 Fork 部署使用，重新編號是獨立的高風險工作，不在本協作重構範圍內。暫時例外與原因寫在 `scripts/jys-checks-exceptions.json`。
+同步 v2.84.0 之後，本 Fork 在 `0116`、`0118`–`0124` 各有兩個同號檔（上游檔加上既有 Fork 檔）。`0125`–`0130` 與上游同名，不是衝突。這些已套用檔的重新編號是獨立高風險工作。暫時例外與原因寫在 `scripts/jys-checks-exceptions.json`。
 
 ## 修復
 

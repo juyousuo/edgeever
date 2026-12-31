@@ -512,9 +512,13 @@ describe("Cloudflare deployment entrypoints", () => {
   const isApprovedHubPilotWorkflow = (workflow: string) => workflow.trimEnd() === approvedHubPilotWorkflow;
   // Same-repository diagnostics verification for the doorbell skip-path PR.
   // Whole-manifest match: trigger, permissions, job gate, and steps stay pinned.
-  const approvedHubDoorbellDiagnosticsWorkflow = "name: Hub doorbell diagnostics verification\n\non:\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: hub-doorbell-diagnostics-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n\njobs:\n  diagnostics:\n    # Fork-only verification. Official repository jobs stay gated separately.\n    # No production secrets, deployment permissions, or workflow_dispatch.\n    if: github.repository == 'juyousuo/edgeever' && github.event.pull_request.head.repo.full_name == github.repository\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n      - uses: actions/checkout@v5\n        with:\n          persist-credentials: false\n      - uses: oven-sh/setup-bun@v2\n        with:\n          bun-version-file: package.json\n      - name: Install pinned dependencies\n        id: dependencies\n        run: bun install --frozen-lockfile\n      - run: bun run lint\n      - run: bun run typecheck\n      - run: bun run typecheck:mobile\n      - run: bun run build:web\n      - name: Doorbell contract, diagnostics, and MCP commit integration\n        run: bun test apps/api/src/hub-doorbell.test.mjs apps/api/src/mcp-management-tools.test.mjs\n      - name: Full memo similarity regression (dedicated process)\n        run: bun test --isolate --timeout=15000 apps/api/src/memo-similarity.test.mjs\n      - name: Non-E2E bulk regression in isolated files\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        run: bun run test:bulk --isolate --timeout=15000 --path-ignore-patterns=apps/api/src/memo-similarity.test.mjs\n      - name: Non-E2E integration regression\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        run: bun run test:integration";
+  const approvedHubDoorbellDiagnosticsWorkflow = "name: Hub doorbell diagnostics verification\n\non:\n  pull_request:\n    branches: [main]\n    types: [opened, synchronize, reopened, ready_for_review]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: hub-doorbell-diagnostics-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n\njobs:\n  diagnostics:\n    # Fork-only verification. Official repository jobs stay gated separately.\n    # No production secrets, deployment permissions, or workflow_dispatch.\n    if: github.repository == 'juyousuo/edgeever' && github.event.pull_request.head.repo.full_name == github.repository\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n      - uses: actions/checkout@v5\n        with:\n          persist-credentials: false\n      - uses: oven-sh/setup-bun@v2\n        with:\n          bun-version-file: package.json\n      - name: Install pinned dependencies\n        id: dependencies\n        run: bun install --frozen-lockfile\n      - run: bun run lint\n      - run: bun run typecheck\n      - run: bun run typecheck:mobile\n      - run: bun run build:web\n      - name: Doorbell contract, diagnostics, and MCP commit integration\n        run: bun test apps/api/src/hub-doorbell.test.mjs apps/api/src/mcp-management-tools.test.mjs\n      - name: Full memo similarity regression (dedicated process)\n        run: bun test --isolate --timeout=15000 apps/api/src/memo-similarity.test.mjs\n      - name: Non-E2E bulk regression in isolated files\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        # Upstream test relies on a window stub leaked by plugin-host.test.mjs, so it fails under --isolate; remove once fixed upstream.\n        run: bun scripts/hub-doorbell-diagnostics-bulk.mjs\n      - name: Non-E2E integration regression\n        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}\n        run: bun run test:integration";
   const isApprovedHubDoorbellDiagnosticsWorkflow = (workflow: string) =>
     workflow.trimEnd() === approvedHubDoorbellDiagnosticsWorkflow;
+  // Same-repository fork CI. Whole-manifest match, same pin style as the doorbell job.
+  const approvedJysForkCiWorkflow = "name: JYS fork CI\n\non:\n  pull_request:\n    branches: [main, suncaa-team-prod]\n    types: [opened, synchronize, reopened, ready_for_review]\n  push:\n    branches: [main, suncaa-team-prod]\n\npermissions:\n  contents: read\n\nconcurrency:\n  group: jys-fork-ci-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true\n\njobs:\n  checks:\n    if: github.repository == 'juyousuo/edgeever'\n    runs-on: ubuntu-latest\n    timeout-minutes: 40\n    steps:\n      - uses: actions/checkout@v5\n        with:\n          fetch-depth: 0\n          persist-credentials: false\n      - uses: oven-sh/setup-bun@v2\n        with:\n          bun-version-file: package.json\n      - name: Install pinned dependencies\n        run: bun install --frozen-lockfile\n      - name: Fetch upstream main for migration and color checks\n        run: |\n          git remote add upstream https://github.com/tianma-if/edgeever.git || true\n          git fetch upstream main\n      - name: Resolve changed-file base\n        id: base\n        run: |\n          if [ \"${{ github.event_name }}\" = \"pull_request\" ]; then\n            git fetch origin \"${{ github.base_ref }}\"\n            echo \"ref=origin/${{ github.base_ref }}\" >> \"$GITHUB_OUTPUT\"\n          else\n            before=\"${{ github.event.before }}\"\n            if [ -z \"$before\" ] || [ \"$before\" = \"0000000000000000000000000000000000000000\" ]; then\n              before=\"HEAD~1\"\n            fi\n            echo \"ref=$before\" >> \"$GITHUB_OUTPUT\"\n          fi\n      - name: Run jys-checks and directory-selected tests\n        env:\n          JYS_BASE_REF: ${{ steps.base.outputs.ref }}\n        run: |\n          bun scripts/jys-checks.mjs\n          bun test scripts/jys-checks.test.mjs scripts/jys-select-tests.test.mjs\n          bun scripts/jys-select-tests.mjs | while IFS= read -r command; do\n            case \"$command\" in\n              \"bun scripts/jys-checks.mjs\"|\"bun test scripts/jys-checks.test.mjs\")\n                continue\n                ;;\n            esac\n            echo \"Running: $command\"\n            eval \"$command\"\n          done";
+  const isApprovedJysForkCiWorkflow = (workflow: string) =>
+    workflow.trimEnd() === approvedJysForkCiWorkflow;
 
   test("the fork pilot exception rejects any trigger, scope, or executable-step drift", () => {
     const workflow = readRepositoryFile(".github/workflows/hub-webhook-pilot.yml");
@@ -532,6 +536,18 @@ describe("Cloudflare deployment entrypoints", () => {
       workflow.replace("run: bun run test:integration", "continue-on-error: true\n        run: bun run test:integration"),
       workflow + "  outside-scope:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bun run deploy\n",
     ]) expect(isApprovedHubPilotWorkflow(drift)).toBe(false);
+  });
+
+  test("the fork jys-fork-ci exception rejects any trigger, scope, or executable-step drift", () => {
+    const workflow = readRepositoryFile(".github/workflows/jys-fork-ci.yml");
+    expect(isApprovedJysForkCiWorkflow(workflow)).toBe(true);
+    for (const drift of [
+      workflow.replace("contents: read", "contents: write"),
+      workflow.replace("pull_request:", "pull_request_target:"),
+      workflow.replace("branches: [main, suncaa-team-prod]", "branches: [main, release]"),
+      workflow.replace("persist-credentials: false", "persist-credentials: true"),
+      workflow.replace("bun scripts/jys-checks.mjs", "echo skipped"),
+    ]) expect(isApprovedJysForkCiWorkflow(drift)).toBe(false);
   });
 
   test("the fork doorbell diagnostics exception rejects any trigger, scope, or executable-step drift", () => {
@@ -561,6 +577,10 @@ describe("Cloudflare deployment entrypoints", () => {
       }
       if (file === "hub-doorbell-diagnostics.yml") {
         expect(isApprovedHubDoorbellDiagnosticsWorkflow(workflow)).toBe(true);
+        continue;
+      }
+      if (file === "jys-fork-ci.yml") {
+        expect(isApprovedJysForkCiWorkflow(workflow)).toBe(true);
         continue;
       }
       const jobs = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
