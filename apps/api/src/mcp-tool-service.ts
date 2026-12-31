@@ -1,7 +1,7 @@
 import { checkBeforeCreate, findSimilarMemos, findSimilarTableRecords, importSimilarityCheck, parseOnSimilar, similarityLimits, type ImportSimilarityCheck } from "./memo-similarity-service";
 import { getFactOverviews } from "./table-fact-overview";
 import { findOriginalPassages } from "./original-passages";
-import { readOriginalState, refuseOriginals, setMemoOriginal } from "./original-texts";
+import { readOriginalState, setMemoOriginal } from "./original-texts";
 import { queryTableFacts, setTableFactIndex } from "./table-fact-service";
 import { CONNECTOR_MCP_TOOL_NAMES, callConnectorMcpTool } from "./mcp-connector-tools";
 import { scheduleSearchBackfillFromContext } from "./memo-search-index";

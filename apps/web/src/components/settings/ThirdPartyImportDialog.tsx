@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Notebook } from "@edgeever/shared";
-import { importsIntoNotebook, type ImportFile, type ImportFormat, type ImportSourceFormat, type ImportIssue } from "@edgeever/shared/note-import/types";
+import { importsIntoNotebook, type ImportFile, type ImportSourceFormat, type ImportIssue } from "@edgeever/shared/note-import/types";
 import { canConfirmImportDestination, type NoteImportController } from "@/lib/note-import/controller";
 import { getImportFileAccept } from "@/lib/note-import/file-accept";
 import { EVERNOTE_MIGRATION_BLOG_URL } from "@/lib/routes";
