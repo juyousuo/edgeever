@@ -8,15 +8,19 @@ const allowedFailures = new Set([
 ]);
 const allowedFile = "apps/web/src/lib/plugins/plugin-progress.test.mjs";
 
+const extraArgs = process.argv.slice(2);
+const command = extraArgs[0] === "--" ? extraArgs.slice(1) : extraArgs;
 const child = spawn(
-  "bun",
-  [
-    "run",
-    "test:bulk",
-    "--isolate",
-    "--timeout=15000",
-    "--path-ignore-patterns=apps/api/src/memo-similarity.test.mjs",
-  ],
+  command[0] ?? "bun",
+  command.length > 0
+    ? command.slice(1)
+    : [
+        "run",
+        "test:bulk",
+        "--isolate",
+        "--timeout=15000",
+        "--path-ignore-patterns=apps/api/src/memo-similarity.test.mjs",
+      ],
   { stdio: ["inherit", "pipe", "pipe"] },
 );
 
