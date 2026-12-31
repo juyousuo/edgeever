@@ -44,7 +44,10 @@ const seen = new Set();
 let currentFile = "";
 let inSummary = false;
 for (const rawLine of output.split(/\r?\n/)) {
-  const line = rawLine.replace(/\u001b\[[0-9;]*m/g, "");
+  const line = rawLine
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .replace(/^##\[(?:group|endgroup)\]/, "")
+    .replace(/^::(?:group|endgroup)::/, "");
   if (/^\d+ tests? failed:$/.test(line)) {
     inSummary = true;
     continue;
