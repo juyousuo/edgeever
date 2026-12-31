@@ -14,7 +14,9 @@ describe("jys fork CI test selection", () => {
       "bun test apps/api",
       "bun test scripts",
     ]);
-    expect(selectTests(["apps/web/src/components/PwaIosPrompt.tsx"])).toContain("bun test apps/web");
+    expect(selectTests(["apps/web/src/components/MemoOriginalMenuItem.tsx"])).toContain(
+      "bun scripts/hub-doorbell-diagnostics-bulk.mjs -- bun test --isolate --timeout=15000 apps/web",
+    );
     expect(selectTests(["migrations/0125_example.sql", "wrangler.toml"])).toEqual([
       "bun scripts/jys-checks.mjs",
       "bun test scripts/jys-checks.test.mjs",
