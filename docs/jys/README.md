@@ -12,6 +12,7 @@
 | [migration-numbering.md](migration-numbering.md) | 新增或檢查 `migrations/` SQL 時 |
 | [upstream-sync.md](upstream-sync.md) | 準備對齊 `tianma-if/edgeever` 或處理上游遷移編號時 |
 | [public-repo-rules.md](public-repo-rules.md) | 寫入任何會進入本公開庫的檔案或 PR 正文時 |
+| 根目錄 `REVIEW.md` | 審查本 Fork 的 PR 時 |
 
 ## 使用方式
 

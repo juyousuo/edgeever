@@ -21,7 +21,27 @@ Thank you for contributing! Please keep each PR small and focused:
 - [ ] 本 PR 仅聚焦单一明确目标，已拆离无关重构或附带修复 / Single focused goal; unrelated refactors or fixes are split out
 - [ ] 如涉及新形态、主布局、数据库迁移或大范围改动，已在 Issue 中对齐方向 / Large or architectural changes were discussed in an Issue first
 - [ ] 已运行相关本地验证（`typecheck`、`build:web`、受影响测试等） / Relevant local checks passed
+- [ ] 公開檔與本 PR 正文沒有內部頁面 ID、內部連結或派工內容
+- [ ] 若新增 migration，編號同時高於本 Fork 與 upstream/main 的最大號
 
 ## Verification / 验证结果
 
-<!-- 列出已运行的命令、测试结果及未验证项 / List verification commands, results, and any known gaps. -->
+- Commit SHA：
+- 指令：
+- 輸出（修剪後）：
+
+```
+貼上實際跑過的指令與輸出
+```
+
+## 修 bug 時必填
+
+- [ ] 這不是修 bug
+- 拿掉修正後，原本會失敗的測試／指令：
+- 拿掉修正後的結果（應失敗）：
+
+```
+貼上還原修正後的失敗輸出
+```
+
+此還原檢查只寫在 PR，不由 CI 自動執行。
