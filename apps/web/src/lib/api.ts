@@ -15,6 +15,11 @@ import {
   POSTER_RENDER_SESSION_PROTOCOL_PREFIX,
 } from "@edgeever/shared/poster-render-events";
 import { createClientUuid } from "./client-id";
+import {
+  clearPendingCloudBillingReturn,
+  observeCloudEntitlementResponse,
+  resetCloudEntitlementTracker,
+} from "./cloud-entitlement-sync";
 
 export { ApiRequestError };
 export type {
@@ -46,7 +51,7 @@ export const getCachedDesktopSession = (): AuthSession | null => {
   }
 };
 
-const getDesktopSessionToken = () => {
+export const getDesktopSessionToken = () => {
   if (typeof window === "undefined" || !window.edgeeverDesktop?.isAvailable) return undefined;
   if (desktopSessionToken) return desktopSessionToken;
 
@@ -101,6 +106,8 @@ export const cacheDesktopSession = async (session: AuthSession) => {
 };
 
 export const clearCachedDesktopSession = () => {
+  resetCloudEntitlementTracker();
+  clearPendingCloudBillingReturn();
   if (typeof window === "undefined" || !window.edgeeverDesktop?.isAvailable) return;
   try {
     window.localStorage.removeItem(DESKTOP_SESSION_STORAGE_KEY);
@@ -147,6 +154,28 @@ export const saveDesktopApiBaseUrl = async (value: string) => {
   await window.edgeeverDesktop?.setApiBaseUrl(normalized);
   window.localStorage.setItem(DESKTOP_API_BASE_URL_STORAGE_KEY, normalized);
   return normalized;
+};
+
+export const acceptDesktopOAuthSession = async (input: {
+  instanceUrl: string;
+  sessionToken: string;
+}): Promise<AuthSession> => {
+  const normalizedUrl = await saveDesktopApiBaseUrl(input.instanceUrl);
+  const token = input.sessionToken.trim();
+  if (!token) {
+    throw new ApiRequestError("Authentication failed", 401, "oauth_exchange_failed");
+  }
+  await setDesktopSessionToken(token);
+  desktopSessionRejected = false;
+  const session = await api.getSession();
+  if (!session.authenticated) {
+    clearCachedDesktopSession();
+    throw new ApiRequestError("Authentication failed", 401, "unauthorized");
+  }
+  const merged: AuthSession = { ...session, sessionToken: token };
+  await cacheDesktopSession(merged);
+  window.localStorage.setItem(DESKTOP_API_BASE_URL_STORAGE_KEY, normalizedUrl);
+  return merged;
 };
 
 const createWebDeviceId = () => `web-${createClientUuid()}`;
@@ -363,15 +392,47 @@ const desktopAiDirectEnabled = Boolean(
 export const directProviderFetch: typeof fetch = (input, init) =>
   client.fetchAiProvider(input, init);
 
+type WebCompanionAttachmentTools = ReturnType<
+  typeof import("./companion-local-tools").createWebCompanionAttachmentTools
+>;
+let companionAttachmentToolsPromise: Promise<WebCompanionAttachmentTools> | null = null;
+const loadCompanionAttachmentTools = () => {
+  companionAttachmentToolsPromise ??= import("./companion-local-tools").then(({ createWebCompanionAttachmentTools }) =>
+    createWebCompanionAttachmentTools({
+      getResourceResponse: (path, init) => client.getResourceResponse(path, init),
+    }),
+  );
+  return companionAttachmentToolsPromise;
+};
+const companionAttachmentTools: WebCompanionAttachmentTools = {
+  readResource: async (input) => (await loadCompanionAttachmentTools()).readResource(input),
+  transcribeResource: async (input) => (await loadCompanionAttachmentTools()).transcribeResource(input),
+};
+
+const apiFetch: typeof fetch = async (input, init) => {
+  const scope = `${getConfiguredDesktopApiBaseUrl()}\0${getDesktopSessionToken() ?? ""}`;
+  const response = await globalThis.fetch(input, init);
+  if (scope === `${getConfiguredDesktopApiBaseUrl()}\0${getDesktopSessionToken() ?? ""}`) {
+    observeCloudEntitlementResponse({
+      scope,
+      url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+      response,
+    });
+  }
+  return response;
+};
+
 const client = createEdgeEverClient({
   baseUrl: getConfiguredDesktopApiBaseUrl,
   token: getDesktopSessionToken,
+  fetch: apiFetch,
   beforeRequest,
   shouldAttachToken: (path) => !isLoginRequest(path),
   onUnauthorized: handleUnauthorized,
   directAiGeneration: desktopAiDirectEnabled,
   allowAiServerFallback: !desktopAiDirectEnabled,
   providerFetch: desktopAiDirectEnabled ? desktopProviderFetch : undefined,
+  companionAttachmentTools,
 });
 
 export const openPosterRenderEvents = () => {
@@ -486,6 +547,54 @@ export const api = {
       return null;
     }
   },
+
+  fetchLinkPreview: async (rawUrl: string): Promise<{
+    url: string;
+    title: string;
+    description: string;
+    faviconUrl: string;
+    imageUrl: string;
+    fallback?: boolean;
+  } | null> => {
+    const bridge = typeof window !== "undefined" ? window.edgeeverDesktop : undefined;
+    if (bridge?.fetchLinkPreview) {
+      try {
+        const result = await bridge.fetchLinkPreview(rawUrl);
+        if (result?.url) return result;
+      } catch {
+        // Fall through to server preview endpoint when Desktop IPC cannot reach it.
+      }
+    }
+    try {
+      const token = getDesktopSessionToken();
+      const baseUrl = getConfiguredDesktopApiBaseUrl();
+      const response = await fetch(`${baseUrl}/api/v1/links/preview?url=${encodeURIComponent(rawUrl)}`, {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!response.ok) return null;
+      const data = await response.json() as {
+        url?: unknown;
+        title?: unknown;
+        description?: unknown;
+        faviconUrl?: unknown;
+        imageUrl?: unknown;
+        fallback?: unknown;
+      };
+      if (typeof data.url !== "string" || !data.url) return null;
+      return {
+        url: data.url,
+        title: typeof data.title === "string" ? data.title : "",
+        description: typeof data.description === "string" ? data.description : "",
+        faviconUrl: typeof data.faviconUrl === "string" ? data.faviconUrl : "",
+        imageUrl: typeof data.imageUrl === "string" ? data.imageUrl : "",
+        ...(typeof data.fallback === "boolean" ? { fallback: data.fallback } : {}),
+      };
+    } catch {
+      return null;
+    }
+  },
 };
 
 let mfaLoginDeviceId: string | null = null;
@@ -513,6 +622,20 @@ export const createNoteImportClient = (signal: AbortSignal, accountId: string | 
       return response;
     },
   });
+};
+
+/**
+ * Return a valid cached desktop session immediately at startup so the workspace
+ * opens offline-first while `getWorkspaceSession` revalidates in the background.
+ */
+export const getInitialDesktopWorkspaceSession = (): AuthSession | undefined => {
+  if (typeof window === "undefined" || !window.edgeeverDesktop?.isAvailable) return undefined;
+  if (!getConfiguredDesktopApiBaseUrl() || desktopSessionRejected) return undefined;
+  const cached = getCachedDesktopSession();
+  if (!cached || !isAuthSession(cached) || !cached.authenticated || cached.mfaRebindRequired) {
+    return undefined;
+  }
+  return cached;
 };
 
 /** Keep an established desktop account usable when its server is unavailable. */

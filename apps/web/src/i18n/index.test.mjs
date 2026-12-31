@@ -20,10 +20,9 @@ describe("lazy Japanese catalog", () => {
     expect(mobileEditorSource).toContain("void bootstrapI18n().then(() => {");
   });
 
-  test("keeps the Japanese chunk out of HTML modulepreload and caches it after first use", () => {
-    expect(viteConfig).toContain("globPatterns: []");
+  test("keeps the Japanese chunk out of HTML modulepreload and splits optional locales", () => {
+    expect(viteConfig).toContain("modulePreload:");
     expect(viteConfig).toContain("name: \"i18n-ja\"");
-    expect(viteConfig).toContain("edgeever-optional-locales");
     expect(viteConfig).toContain("i18n-(?:en-US|ja|pl|ru|zh-TW|es|de|fr)-");
   });
 
@@ -87,6 +86,15 @@ describe("optional English catalog", () => {
       `], { encoding: "utf8" });
       expect(result.stderr).toBe("");
       expect(result.status).toBe(0);
+    }
+  });
+});
+
+describe("structuredTable catalog single source", () => {
+  test("does not duplicate structuredTable overrides in web resource files", () => {
+    for (const locale of ["zh-CN", "zh-TW", "en-US", "ja", "pl", "ru", "es", "de", "fr"]) {
+      const resourceSource = readFileSync(new URL(`./resources/${locale}.ts`, import.meta.url), "utf8");
+      expect(resourceSource, locale).not.toMatch(/^\s*(?:"structuredTable"|structuredTable)\s*:/m);
     }
   });
 });

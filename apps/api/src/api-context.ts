@@ -73,6 +73,40 @@ export type Bindings = {
   EDGE_EVER_COMMUNITY_REGISTRY_URL?: string;
   /** Extra exact redirect URIs (comma-separated) that OAuth clients may register for MCP. */
   EDGE_EVER_OAUTH_REDIRECT_URIS?: string;
+  /** Optional dedicated origin (e.g. https://user.example.link) for public shares, sites, and forms. */
+  EDGE_EVER_PUBLIC_SHARE_ORIGIN?: string;
+  /** Set to "false" to disable creating and viewing public shares, notebook sites, and public forms. */
+  EDGE_EVER_PUBLIC_SHARING_ENABLED?: string;
+  /** Optional HTTPS URL for rendering a "Report abuse" footer link on public pages. */
+  EDGE_EVER_PUBLIC_SHARE_REPORT_URL?: string;
+  /** Optional instance-wide resource storage quota in bytes. */
+  EDGE_EVER_STORAGE_QUOTA_BYTES?: string;
+  /** Optional per-file maximum upload size in bytes. */
+  EDGE_EVER_MAX_UPLOAD_BYTES?: string;
+  /** Optional maximum number of user accounts allowed in this instance. */
+  EDGE_EVER_MAX_USERS?: string;
+  /** Set to "true" to put the instance into read-only export mode (blocks mutations, allows reads & exports). */
+  EDGE_EVER_READ_ONLY?: string;
+  /** Set to "false" to disallow configuring external S3/OSS object storage on this instance. */
+  EDGE_EVER_ALLOW_EXTERNAL_OBJECT_STORAGE?: string;
+  /** Set to "cloud" when running as a managed EdgeEver Cloud workspace. */
+  EDGE_EVER_EDITION?: string;
+  /** Optional display name for managed cloud deployments (defaults to "EdgeEver Cloud"). */
+  EDGE_EVER_CLOUD_NAME?: string;
+  /** Optional commercial plan code exposed to authenticated workspace sessions (e.g. "pro", "ultra"). */
+  EDGE_EVER_CLOUD_PLAN?: string;
+  /** Set to "true" when the managed cloud workspace is currently in a trial period. */
+  EDGE_EVER_CLOUD_TRIAL?: string;
+  /** Optional ISO-8601 timestamp when the managed cloud trial ends. */
+  EDGE_EVER_CLOUD_TRIAL_ENDS_AT?: string;
+  /** Optional billing management URL (HTTPS URL or same-origin path like "/_cloud/billing"). */
+  EDGE_EVER_CLOUD_BILLING_URL?: string;
+  /** Optional active public promotion discount percentage (1-90) for managed cloud workspaces. */
+  EDGE_EVER_CLOUD_PROMO_DISCOUNT_PERCENT?: string;
+  /** Optional active public promotion campaign key (e.g. "new_year_early_bird", "early_bird", "seasonal"). */
+  EDGE_EVER_CLOUD_PROMO_CAMPAIGN?: string;
+  /** Optional ISO-8601 timestamp when the active public promotion ends. */
+  EDGE_EVER_CLOUD_PROMO_ENDS_AT?: string;
 };
 
 export type WorkerBindings = Omit<
@@ -91,6 +125,7 @@ export type AuthContext = {
   actorId: string | null;
   username: string;
   displayName: string | null;
+  avatarUrl?: string | null;
   scopes: string[];
   workspaceId: string;
   role: "owner" | "member";

@@ -1,10 +1,10 @@
 export const frSiteTagline =
-  "Application de prise de notes native IA & alternative à Evernote/Obsidian avec synchronisation instantanée & MCP natif. Gratuit sur Cloudflare ou auto-hébergé via Docker.";
+  "Application de prise de notes native IA & alternative à Notion/Obsidian/Evernote avec synchronisation instantanée & MCP natif. Gratuit sur Cloudflare ou auto-hébergé via Docker.";
 
 export const frSiteCopy = {
   layout: {
     defaultDescription:
-      "EdgeEver est un espace de travail de notes et une base de connaissances open source, auto-hébergé et natif pour l'IA. Profitez du workflow classique à trois volets (Arborescence · Liste de notes · Éditeur) sur macOS, Windows, Linux, iOS, Android et Web Clipper, avec synergie native d'agents locaux ACP, barre latérale compagnon et notes avec diagrammes. Fonctionne sur le forfait gratuit de Cloudflare ou sur Docker.",
+      "EdgeEver est un espace de travail de notes et base de connaissances open source natif IA, alternative à Notion, Obsidian et Evernote. Interface classique à trois volets, tableaux multidimensionnels, MCP et ACP natifs et synchro instantanée. Prêt sur le Cloud officiel ou auto-hébergé gratuitement sur Cloudflare ou Docker.",
     defaultTitle: `EdgeEver - ${frSiteTagline}`,
     imageAlt: "Capture d'écran de l'application de notes EdgeEver",
     ogLocale: "fr_FR",
@@ -24,6 +24,7 @@ export const frSiteCopy = {
     notionMigration: "Migrer depuis Notion",
     flomoMigration: "Migrer depuis Flomo",
     bestPractices: "Démonstrations",
+    pluginDocs: "Docs API des plugins",
     advancedPlay: "Workflows avec agents IA",
     blog: "Blog",
     backToBlog: "Retour au blog",
@@ -236,7 +237,7 @@ export const frSiteCopy = {
       },
       {
         title: "Applications multiplateformes et synchronisation multi-appareils",
-        summary: "Accessible sur macOS, Windows, iOS, Android, extension Web Clipper pour navigateur et Web/PWA, sans restriction commerciale sur le nombre d'appareils.",
+        summary: "Accessible sur macOS, Windows, iOS, Android, extension Web Clipper pour navigateur et Web, sans restriction commerciale sur le nombre d'appareils.",
         points: [
           "Nombre d'appareils illimité : votre propre API supprime les restrictions commerciales comme la « limite de 2 appareils ».",
           "Application de bureau macOS : Electron + sidecar Rust + SQLite pour une vitesse locale maximale, la synergie ACP et la synchronisation hors ligne.",
@@ -270,7 +271,7 @@ export const frSiteCopy = {
       },
       {
         title: "Migrer depuis d'autres applications de notes",
-        summary: "Import natif en un clic pour Evernote, Obsidian et Joplin, ou profitez des agents IA et de MCP pour Notion, flomo et Memos.",
+        summary: "Import natif en un clic pour Evernote, Obsidian, Notion, SiYuan, flomo, Joplin, Word (.docx), Markdown et CSV / XLSX, ou migrez Memos et plus via agents IA et MCP.",
         href: "/blog/note-migration-guide",
         cta: "Consulter le guide de migration",
       },

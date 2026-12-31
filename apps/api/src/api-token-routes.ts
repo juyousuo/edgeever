@@ -9,6 +9,7 @@ import { zValidator } from "@hono/zod-validator";
 import type { Hono } from "hono";
 import { auditStatement } from "./audit";
 import type { AppContext, AppEnv } from "./api-context";
+import { encryptApiTokenValue, resolveReadableApiTokenValue } from "./api-token-encryption";
 import { randomToken } from "./auth-crypto";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { apiError, badRequest, forbidden, notFound } from "./http-errors";
@@ -33,7 +34,9 @@ const isWorkItemCredentialOwner = (context: AppContext) => {
 export type ApiTokenRow = {
   id: string;
   name: string;
+  token_hash?: string;
   token_value: string | null;
+  token_value_encrypted?: string | null;
   scopes_json: string;
   notebook_access_json: string | null;
   notebook_access_level: string | null;
@@ -48,10 +51,10 @@ type ApiTokenRouteDependencies = {
   sha256: (value: string) => Promise<string>;
 };
 
-export const mapApiToken = (row: ApiTokenRow): ApiToken => ({
+export const mapApiToken = (row: ApiTokenRow, resolvedToken?: string | null): ApiToken => ({
   id: row.id,
   name: row.name,
-  token: row.token_value,
+  token: resolvedToken !== undefined ? resolvedToken : row.token_value,
   scopes: parseJsonArray(row.scopes_json),
   notebookAccess: parseNotebookAccessJson(row.notebook_access_json),
   notebookAccessLevel: parseNotebookAccessLevel(row.notebook_access_level),
@@ -66,7 +69,7 @@ const getApiTokenRow = (
   id: string,
   workspaceId: string,
 ) => database.prepare(
-  `SELECT id, name, token_value, scopes_json, notebook_access_json, notebook_access_level, last_used_at, expires_at, is_revoked, created_at, workspace_id
+  `SELECT id, name, token_hash, token_value, token_value_encrypted, scopes_json, notebook_access_json, notebook_access_level, last_used_at, expires_at, is_revoked, created_at, workspace_id
    FROM api_tokens
    WHERE id = ? AND workspace_id = ?`,
 ).bind(id, workspaceId).first<ApiTokenRow>();
@@ -109,15 +112,25 @@ export const registerApiTokenRoutes = (
     if (userOnly) return userOnly;
 
     const rows = await context.env.storage.db.prepare(
-      `SELECT id, name, token_value, scopes_json, notebook_access_json, notebook_access_level, last_used_at, expires_at, is_revoked, created_at, workspace_id
+      `SELECT id, name, token_hash, token_value, token_value_encrypted, scopes_json, notebook_access_json, notebook_access_level, last_used_at, expires_at, is_revoked, created_at, workspace_id
        FROM api_tokens
        WHERE workspace_id = ?
        ORDER BY is_revoked ASC, created_at DESC
        LIMIT 200`,
     ).bind(getWorkspaceId(context)).all<ApiTokenRow>();
 
+    const apiTokens = await Promise.all(
+      rows.results.map(async (row) => {
+        const resolvedToken = await resolveReadableApiTokenValue(row, context.env, {
+          db: context.env.storage.db,
+          sha256: dependencies.sha256,
+        });
+        return mapApiToken(row, resolvedToken);
+      }),
+    );
+
     return context.json({
-      apiTokens: rows.results.filter((row) => isWorkItemCredentialOwner(context) || !parseJsonArray(row.scopes_json).some(isDedicatedWorkItemScope)).map(mapApiToken),
+      apiTokens: apiTokens.filter((token) => isWorkItemCredentialOwner(context) || !token.scopes.some(isDedicatedWorkItemScope)),
       availableScopes: ALL_TOKEN_SCOPES,
     });
   });
@@ -157,19 +170,22 @@ export const registerApiTokenRoutes = (
 
       const id = createId("tok");
       const token = `${API_TOKEN_PREFIX}_${randomToken(API_TOKEN_BYTES)}`;
+      const tokenHash = await dependencies.sha256(token);
+      const encryptedToken = await encryptApiTokenValue(token, id, context.env);
       const now = isoNow();
       const actor = getAuditActor(context);
       const workspaceId = getWorkspaceId(context);
       await context.env.storage.db.batch([
         context.env.storage.db.prepare(
-          `INSERT INTO api_tokens (id, workspace_id, name, token_hash, token_value, scopes_json, notebook_access_json, notebook_access_level, expires_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO api_tokens (id, workspace_id, name, token_hash, token_value, token_value_encrypted, scopes_json, notebook_access_json, notebook_access_level, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
           id,
           workspaceId,
           input.name,
-          await dependencies.sha256(token),
-          dedicatedWorkItem ? null : token,
+          tokenHash,
+          null,
+          dedicatedWorkItem ? null : encryptedToken,
           JSON.stringify(scopes),
           notebookAccessJson,
           input.notebookAccessLevel ?? null,
@@ -190,9 +206,68 @@ export const registerApiTokenRoutes = (
       const row = await getApiTokenRow(context.env.storage.db, id, workspaceId);
       if (!row) return notFound(context, "API token not found");
       if (dedicatedWorkItem) context.header("Cache-Control", "no-store");
-      return context.json({ token, apiToken: mapApiToken(row) } satisfies CreatedApiToken, 201);
+      return context.json(
+        { token, apiToken: mapApiToken(row, dedicatedWorkItem ? null : (encryptedToken ? token : null)) } satisfies CreatedApiToken,
+        201,
+      );
     },
   );
+
+  app.post("/api/v1/api-tokens/:id/rotate", async (context) => {
+    const userOnly = requireUser(context);
+    if (userOnly) return userOnly;
+
+    const id = context.req.param("id");
+    const workspaceId = getWorkspaceId(context);
+    const current = await getApiTokenRow(context.env.storage.db, id, workspaceId);
+    if (!current) return notFound(context, "API token not found");
+    if (!current.token_hash) {
+      return apiError(context, "api_token_conflict", "API token is no longer active.", 409);
+    }
+
+    const token = `${API_TOKEN_PREFIX}_${randomToken(API_TOKEN_BYTES)}`;
+    const tokenHash = await dependencies.sha256(token);
+    const encryptedToken = await encryptApiTokenValue(token, id, context.env);
+    const now = isoNow();
+    const actor = getAuditActor(context);
+    const results = await context.env.storage.db.batch([
+      context.env.storage.db.prepare(
+        `UPDATE api_tokens
+         SET token_hash = ?, token_value = NULL, token_value_encrypted = ?, last_used_at = NULL
+         WHERE id = ? AND workspace_id = ? AND token_hash = ? AND is_revoked = 0
+           AND (expires_at IS NULL OR expires_at > ?)`,
+      ).bind(tokenHash, encryptedToken, id, workspaceId, current.token_hash, now),
+      context.env.storage.db.prepare(
+        `INSERT INTO audit_events (id, actor_type, actor_id, action, entity_type, entity_id, metadata_json, created_at)
+         SELECT ?, ?, ?, 'api_token.rotate', 'api_token', ?, ?, ? WHERE changes() > 0`,
+      ).bind(
+        createId("audit"),
+        actor.actorType,
+        actor.actorId,
+        id,
+        JSON.stringify({}),
+        now,
+      ),
+    ]);
+    if (!(Number(results.at(-1)?.meta.changes) > 0)) {
+      return apiError(context, "api_token_conflict", "API token is expired, revoked, or changed.", 409);
+    }
+
+    const row = await getApiTokenRow(context.env.storage.db, id, workspaceId);
+    if (!row) return notFound(context, "API token not found");
+    if (
+      !row.token_hash
+      || row.token_hash !== tokenHash
+      || Boolean(row.is_revoked)
+      || (row.expires_at !== null && row.expires_at <= now)
+    ) {
+      return apiError(context, "api_token_conflict", "API token is expired, revoked, or changed.", 409);
+    }
+    return context.json(
+      { token, apiToken: mapApiToken(row, encryptedToken ? token : null) } satisfies CreatedApiToken,
+      200,
+    );
+  });
 
   app.patch(
     "/api/v1/api-tokens/:id",
@@ -314,7 +389,11 @@ export const registerApiTokenRoutes = (
 
       const row = await getApiTokenRow(context.env.storage.db, id, workspaceId);
       if (!row) return notFound(context, "API token not found");
-      return context.json({ apiToken: mapApiToken(row) });
+      const resolvedToken = await resolveReadableApiTokenValue(row, context.env, {
+        db: context.env.storage.db,
+        sha256: dependencies.sha256,
+      });
+      return context.json({ apiToken: mapApiToken(row, resolvedToken) });
     },
   );
 

@@ -1,6 +1,7 @@
 import {
   DeleteMemosSchema,
   DuplicateMemoSchema,
+  LEGACY_TABLE_HYDRATION_LIMIT,
   MemoCreateSchema,
   MemoOriginalSchema,
   MergeMemosSchema,
@@ -47,6 +48,7 @@ type MemoRouteDependencies = {
     input: {
       notebookId: string;
       title?: string;
+      contentJson?: unknown;
       contentMarkdown?: string;
       tags?: string[];
       createdAt?: string;
@@ -76,6 +78,7 @@ type MemoRouteDependencies = {
     workspaceId: string,
     memoId: string,
     includeDeleted?: boolean,
+    options?: { compactTable?: boolean; maxTableRows?: number },
   ) => Promise<MemoDetail | null>;
   listMemoRevisions: (
     database: DatabaseAdapter,
@@ -178,6 +181,7 @@ export const registerMemoRoutes = (
     return context.json(await dependencies.listMemos(context.env.storage.db, {
       workspaceId: getWorkspaceId(context),
       scope: context.req.query("scope"),
+      hideRowPages: context.req.query("hideRowPages") === undefined ? undefined : context.req.query("hideRowPages") === "1",
       userId: notebookPreferenceUser(context.get("auth")),
       includeTotal: context.req.query("includeTotal") !== "0",
       notebookId: context.req.query("notebookId"),
@@ -288,11 +292,13 @@ export const registerMemoRoutes = (
     const denied = requireScopes(context, "read:memos");
     if (denied) return denied;
 
+    const compactTable = context.req.query("compactTable") === "1" || context.req.query("tableRecords") === "1";
     const memo = await dependencies.getMemoDetail(
       context.env.storage.db,
       getWorkspaceId(context),
       context.req.param("id"),
       context.req.query("includeDeleted") === "1",
+      { compactTable, maxTableRows: LEGACY_TABLE_HYDRATION_LIMIT },
     );
     if (memo) {
       try {

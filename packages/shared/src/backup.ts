@@ -59,8 +59,9 @@ export type BackupTablePage = {
   nextCursor: string | null;
 };
 export type BackupVersion = { identity: string; backupRevision: string };
-export type BackupTableSnapshot = { revisionId: string | null; header: TableDocument; rowCount: number };
-export type BackupTableRestoreStart = { restoreId: string; memo: MemoDetail; snapshots: number };
+export type BackupTableSnapshot = { revisionId: string | null; header: TableDocument; rowCount: number; propertyHistoryCount?: number; propertyHistoryPaths?: string[] };
+export type BackupMemoDetail = MemoDetail & { pageNotebookId?: string };
+export type BackupTableRestoreStart = { restoreId: string; memo: BackupMemoDetail; snapshots: number };
 export type BackupTableRestoreSnapshot = {
   ordinal: number;
   revision: JsonBackupRevision | null;
@@ -79,7 +80,7 @@ export type JsonBackupResource = Omit<Resource, "url"> & {
 };
 
 export type JsonBackupMemo = {
-  memo: MemoDetail;
+  memo: BackupMemoDetail;
   revisions: JsonBackupRevision[];
   resources: JsonBackupResource[];
 };
@@ -139,6 +140,7 @@ export const JsonBackupRevisionSchema = z.object({
 });
 
 export const BackupMemoDetailSchema = z.object({
+  pageNotebookId: z.string().min(1).max(80).optional(),
   rowPage: z.object({ tableId: z.string().min(1), recordId: z.string().min(1).max(80) }).optional(),
   id: z.string().trim().min(1),
   notebookId: z.string().trim().min(1),
@@ -179,6 +181,7 @@ export const JsonBackupMemoSchema = z.object({
     height: z.number().int().positive().nullable(),
     createdAt: DateTimeSchema,
     updatedAt: DateTimeSchema,
+    sourceModifiedAt: DateTimeSchema.nullable().optional(),
     archivePath: z.string().trim().min(1),
   })),
 });
@@ -251,6 +254,7 @@ export type DesktopBackupError = { code: string; message?: string; status?: numb
 // Optional WebDAV copy of each completed local backup. The password stays in the main process.
 export type DesktopOffsiteConfig = { enabled: boolean; url: string; username: string; folder: string };
 export type DesktopOffsiteStatus = {
+  archiveStates?: Record<string, "uploading" | "uploaded" | "failed" | "pending" | "unrecorded">;
   config: DesktopOffsiteConfig;
   passwordSet: boolean;
   secureStorageAvailable: boolean;

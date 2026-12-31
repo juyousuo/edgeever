@@ -1,4 +1,6 @@
 import { hydrateSharedMemo } from "./table-memo-storage";
+import { SharedTableStore } from "./shared-table-store";
+import { tableQuerySchema } from "./shared-table-routes";
 import {
   NotebookShareUpdateSchema,
   NotebookSiteUpdateSchema,
@@ -16,6 +18,7 @@ import {
   sanitizeNoteProseCss,
   parsePublishedNoteBodyFont,
   resolveMemoContentDoc,
+  LEGACY_TABLE_HYDRATION_LIMIT,
   type NotebookShare,
   type PublicNotebookShare,
   type PublicMemoShare,
@@ -28,6 +31,7 @@ import type { AppEnv, Bindings } from "./api-context";
 import { hashPassword, verifyPassword, randomToken } from "./auth-crypto";
 import { audit } from "./audit";
 import { isDemoModeEnabled } from "./demo-mode";
+import { getPublicShareReportUrl, isPublicSharingEnabled } from "./instance-policy";
 import { createId, isoNow, parseJsonArray } from "./entity-utils";
 import { apiError, notFound } from "./http-errors";
 import { getAuditActor, getWorkspaceId, requireUser } from "./request-auth";
@@ -176,6 +180,9 @@ export const registerNotebookShareRoutes = (
     if (checkDemoMode(c.env)) {
       return apiError(c, "demo_mode_restricted", "Public sharing is disabled in demo mode.", 403);
     }
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     const db = c.env.storage.db;
     const existing = await db.prepare(`${selectShareSql} AND ns.notebook_id = ?`)
       .bind(getWorkspaceId(c), c.req.param("id")).first<ShareRow>();
@@ -277,6 +284,9 @@ export const registerNotebookShareRoutes = (
     if (checkDemoMode(c.env)) {
       return apiError(c, "demo_mode_restricted", "Public sharing is disabled in demo mode.", 403);
     }
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     const workspaceId = getWorkspaceId(c);
     const notebookId = c.req.param("id");
     const notebook = await c.env.storage.db
@@ -326,6 +336,9 @@ export const registerNotebookShareRoutes = (
     if (denied) return denied;
     if (checkDemoMode(c.env)) {
       return apiError(c, "demo_mode_restricted", "Public sharing is disabled in demo mode.", 403);
+    }
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
     }
     const workspaceId = getWorkspaceId(c);
     const notebookId = c.req.param("id");
@@ -379,6 +392,9 @@ export const registerPublicNotebookShareRoutes = (
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     if (checkDemoMode(c.env)) return notFound(c, "Shared notebook not found");
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     const identity = await resolveNotebookSiteToken(c.env.storage.db, c.req.param("slug"));
     return identity ? c.json(identity) : notFound(c, "Shared notebook not found");
   });
@@ -386,6 +402,9 @@ export const registerPublicNotebookShareRoutes = (
     c.header("Cache-Control", "private, no-store");
     c.header("X-Robots-Tag", "noindex, nofollow, noarchive");
     if (checkDemoMode(c.env)) return notFound(c, "Shared notebook not found");
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     const token = c.req.path.split("/")[4] ?? "";
     if (!validToken(token)) return notFound(c, "Shared notebook not found");
     const gate = await c.env.storage.db.prepare(`SELECT ns.workspace_id, ns.password_hash FROM notebook_shares ns
@@ -590,6 +609,7 @@ export const registerPublicNotebookShareRoutes = (
       notebooks.results.sort((left, right) => direction * compareNotebookSiteTitles(left, right));
       memos.results.sort((left, right) => direction * compareNotebookSiteTitles(left, right));
     }
+    const reportAbuseUrl = getPublicShareReportUrl(c.env);
     const share: PublicNotebookShare = {
       notebookId: root.notebook_id,
       siteSlug: root.site_slug,
@@ -600,6 +620,7 @@ export const registerPublicNotebookShareRoutes = (
         parentId: n.id === root.notebook_id ? null : n.parentId,
       })),
       memos: memos.results,
+      ...(reportAbuseUrl ? { reportAbuseUrl } : {}),
     };
     return c.json({ share });
   });
@@ -634,7 +655,16 @@ export const registerPublicNotebookShareRoutes = (
         }
       >();
     if (!row) return notFound(c, "Shared note not found");
-    const projected = await hydrateSharedMemo(c.env.storage.db, row.workspace_id, c.req.param("memoId"), row);
+    const compactTable = c.req.query("compactTable") === "1" || c.req.query("tableRecords") === "1";
+    const projected = await hydrateSharedMemo(
+      c.env.storage.db,
+      row.workspace_id,
+      c.req.param("memoId"),
+      row,
+      compactTable
+        ? { compact: true }
+        : { maxRows: LEGACY_TABLE_HYDRATION_LIMIT, truncate: true },
+    );
     const contentJson = JSON.parse(projected.content_json) as TiptapDoc;
     const memoUrls: Record<string, string> = {};
     const ids = collectMemoLinkIds(
@@ -670,8 +700,27 @@ export const registerPublicNotebookShareRoutes = (
             ? null
             : sanitizeNoteProseCss(account.customCss),
       }),
+      ...(projected.shared_table_revision != null ? { sharedTableRevision: projected.shared_table_revision } : {}),
+      ...(projected.table_record_count !== undefined ? { tableRecordCount: projected.table_record_count } : {}),
+      ...(projected.table_truncated ? { tableTruncated: true } : {}),
     };
     return c.json({ share, memoUrls });
+  });
+  app.post("/api/public/notebook-shares/:token/memos/:memoId/table/query", zValidator("json", tableQuerySchema), async (c) => {
+    const token = c.req.param("token");
+    const memoId = c.req.param("memoId");
+    const row = await c.env.storage.db
+      .prepare(
+        `${publicTreeSql}
+         SELECT m.workspace_id, mc.shared_table_revision
+         FROM visible_memos m
+         JOIN memo_contents_for_read mc ON mc.memo_id = m.id
+         WHERE m.id = ? AND m.is_deleted = 0`,
+      )
+      .bind(token, memoId)
+      .first<{ workspace_id: string; shared_table_revision: number | null }>();
+    if (!row || row.shared_table_revision == null) return notFound(c, "Shared table not found");
+    return c.json(await new SharedTableStore(c.env.storage.db).query(row.workspace_id, memoId, c.req.valid("json")));
   });
   app.get(
     "/api/public/notebook-shares/:token/resources/:resourceId/blob",

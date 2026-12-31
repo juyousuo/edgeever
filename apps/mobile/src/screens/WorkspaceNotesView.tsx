@@ -1,22 +1,47 @@
-import { memo, useRef, type ReactNode } from "react";
+import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import type { MemoFilterMode, MemoSortMode } from "@edgeever/client/mobile";
 import { DEFAULT_MEMO_TITLE, getMemoListTimestamp, getNotebookDescendantMemoCount, type MemoSummary, type Notebook } from "@edgeever/shared/mobile-native";
 import { toggleMobileMemoFilterMode } from "@edgeever/shared/mobile-ui";
-import { FlatList, Platform, RefreshControl, useWindowDimensions, View } from "react-native";
+import { FlatList, Keyboard, Platform, RefreshControl, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector, MouseButton, PointerType } from "react-native-gesture-handler";
-import { ActivityIndicator, Check, ChevronDown, ChevronLeft, LayoutTemplate, MoreHorizontal, Plus, RotateCcw, Search, Sparkles, Tag, X } from "../components/icons";
+import {
+  ActivityIndicator,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  GitBranch,
+  Image as ImageIcon,
+  Layers,
+  LayoutTemplate,
+  MoreHorizontal,
+  PenTool,
+  PieChart,
+  Plus,
+  RotateCcw,
+  Search,
+  Star,
+  Table2,
+  Tag,
+  Workflow,
+  X,
+} from "../components/icons";
+import { NotebookAppearanceBadge } from "../components/NotebookAppearanceBadge";
 import { Pressable, Text, TextInput } from "../components/LocalizedText";
+import { resolveMobileNotebookPresentation } from "../lib/mobile-notebook-appearance";
+import { resolveMobileMemoTypePresentation, type MobileMemoTypeKind } from "../lib/mobile-memo-type";
+import { resolveMobileMemoListTags } from "../lib/mobile-tags";
 import type { MobileBootstrapProgress } from "../lib/local-mirror";
 import { useMobileLocale, getMobileCatalog } from "../lib/mobile-locale";
 import { useMobileTheme } from "../lib/mobile-theme";
 import type { MobileMemoListDensity } from "../lib/preferences";
-import { formatMemoPreviewDate } from "./workspace-utils";
+import { formatMemoListTimestampText } from "./workspace-utils";
 import { styles } from "./workspace-styles";
 
 type MemoView = "notebook" | "trash";
 
 export const NotesView = ({
   activeNotebook,
+  detectedClipboardUrl = null,
   error,
   initialSyncProgress,
   isError,
@@ -33,7 +58,13 @@ export const NotesView = ({
   onCreateFromTemplate,
   onClearTag,
   onClearSelection,
+  onClipDetectedClipboardUrl,
+  onDismissDetectedClipboardUrl,
   onFilterModeChange,
+  canSwipeOpenNotebookDrawer = false,
+  onNotebookDrawerDragEnd,
+  onNotebookDrawerDragStart,
+  onNotebookDrawerDragUpdate,
   onOpenActions,
   onOpenTagFilter,
   onOpenNotebookPicker,
@@ -52,6 +83,7 @@ export const NotesView = ({
   selectionMode,
 }: {
   activeNotebook: Notebook | null;
+  detectedClipboardUrl?: string | null;
   error: unknown;
   initialSyncProgress: MobileBootstrapProgress | null;
   isError: boolean;
@@ -68,7 +100,13 @@ export const NotesView = ({
   onCreateFromTemplate?: () => void;
   onClearTag: () => void;
   onClearSelection: () => void;
+  onClipDetectedClipboardUrl?: (url: string) => void;
+  onDismissDetectedClipboardUrl?: (url: string) => void;
   onFilterModeChange: (filterMode: MemoFilterMode) => void;
+  canSwipeOpenNotebookDrawer?: boolean;
+  onNotebookDrawerDragEnd?: (translationX: number, velocityX: number) => void;
+  onNotebookDrawerDragStart?: () => void;
+  onNotebookDrawerDragUpdate?: (translationX: number) => void;
   onOpenActions: () => void;
   onOpenTagFilter: () => void;
   onOpenNotebookPicker: () => void;
@@ -88,6 +126,7 @@ export const NotesView = ({
 }) => {
   const { resolvedTheme } = useMobileTheme();
   const { translate } = useMobileLocale();
+  const [searchFocused, setSearchFocused] = useState(false);
   const searchActive = searchText.trim().length > 0;
   const filterActive = memoFilterMode !== "all" || Boolean(selectedTag);
   // With sub-notebooks hidden, an empty parent must not look like its notes are gone.
@@ -106,8 +145,50 @@ export const NotesView = ({
         : translate("无标签");
   const filterResultLabel = translate(`筛选：${activeFilterLabel} · ${totalMemoCount} 条`);
   const resetFilterLabel = translate("重置");
+  const drawerDragActiveRef = useRef(false);
+  const swipeEnabled = Boolean(
+    canSwipeOpenNotebookDrawer
+    && onNotebookDrawerDragStart
+    && onNotebookDrawerDragUpdate
+    && onNotebookDrawerDragEnd,
+  );
+  const openDrawerSwipeGesture = useMemo(
+    () => Gesture.Pan()
+      .enabled(swipeEnabled)
+      .activeOffsetX(20)
+      .failOffsetX(-10)
+      .failOffsetY([-12, 12])
+      .minPointers(1)
+      .maxPointers(1)
+      .runOnJS(true)
+      .onStart(() => {
+        drawerDragActiveRef.current = true;
+        onNotebookDrawerDragStart?.();
+      })
+      .onUpdate((event) => {
+        if (drawerDragActiveRef.current) {
+          onNotebookDrawerDragUpdate?.(event.translationX);
+        }
+      })
+      .onEnd((event) => {
+        if (!drawerDragActiveRef.current) {
+          return;
+        }
+        drawerDragActiveRef.current = false;
+        onNotebookDrawerDragEnd?.(event.translationX, event.velocityX);
+      })
+      .onFinalize(() => {
+        if (!drawerDragActiveRef.current) {
+          return;
+        }
+        drawerDragActiveRef.current = false;
+        onNotebookDrawerDragEnd?.(0, 0);
+      }),
+    [onNotebookDrawerDragEnd, onNotebookDrawerDragStart, onNotebookDrawerDragUpdate, swipeEnabled],
+  );
 
   return (
+    <GestureDetector gesture={openDrawerSwipeGesture}>
     <View style={styles.viewBody}>
       <View style={styles.mobileListHeader}>
         {selectionMode ? (
@@ -127,49 +208,89 @@ export const NotesView = ({
             style={styles.mobileNotebookTitleButton}
           >
             {memoView === "trash" || selectedTag ? <ChevronLeft color="#475569" size={18} /> : null}
-            <Text numberOfLines={1} style={styles.mobileNotebookTitle}>
-              {memoView === "trash" ? "回收站" : selectedTag ? `#${selectedTag}` : activeNotebook?.name ?? "全部笔记"}
-            </Text>
+            {memoView === "notebook" && !selectedTag && activeNotebook ? (
+              <NotebookAppearanceBadge notebook={activeNotebook} size={16} />
+            ) : null}
+            {(() => {
+              const titlePresentation = memoView === "notebook" && !selectedTag && activeNotebook
+                ? resolveMobileNotebookPresentation(activeNotebook, { dark: resolvedTheme === "dark" })
+                : null;
+              return (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.mobileNotebookTitle,
+                    titlePresentation?.titleColor ? { color: titlePresentation.titleColor } : null,
+                    titlePresentation?.isBold ? { fontWeight: "800" } : null,
+                  ]}
+                >
+                  {memoView === "trash" ? "回收站" : selectedTag ? `#${selectedTag}` : activeNotebook?.name ?? "全部笔记"}
+                </Text>
+              );
+            })()}
             {memoView === "notebook" && !selectedTag ? <ChevronDown color="#64748b" size={16} /> : null}
           </Pressable>
-          <Pressable accessibilityLabel={selectionMode ? "批量操作" : "列表选项"} accessibilityRole="button" onPress={onOpenActions} style={styles.mobileMoreButton}>
-            <MoreHorizontal color="#475569" size={20} />
+          <Pressable accessibilityLabel={selectionMode ? "批量操作" : "列表选项"} accessibilityRole="button" hitSlop={6} onPress={onOpenActions} style={styles.mobileMoreButton}>
+            <MoreHorizontal color="#525b66" size={20} />
           </Pressable>
         </View>
 
         <>
           <View style={styles.mobileSearchRow}>
-              <View style={[styles.mobileSearchButton, searchActive && styles.mobileSearchButtonActive, searchActive && resolvedTheme === "dark" && styles.mobileSearchButtonActiveDark]}>
-                <Search color={searchActive && resolvedTheme === "dark" ? "rgb(5, 150, 105)" : searchActive ? "#059669" : "#64748b"} size={17} />
+              <View style={[styles.mobileSearchButton, (searchActive || searchFocused) && styles.mobileSearchButtonActive]}>
+                <Search color={searchActive || searchFocused ? "#2a3037" : "#525b66"} size={17} />
                 <TextInput
                   accessibilityLabel="搜索笔记"
                   autoCapitalize="none"
                   autoCorrect={false}
+                  onBlur={() => setSearchFocused(false)}
                   onChangeText={onSearchTextChange}
+                  onFocus={() => setSearchFocused(true)}
                   placeholder="搜索笔记"
                   placeholderTextColor="#94a3b8"
                   returnKeyType="search"
-                  style={[styles.mobileSearchInput, searchActive && resolvedTheme === "dark" && styles.mobileSearchInputActiveDark]}
+                  selectionColor={resolvedTheme === "dark" ? "#b6b6b8" : "#2a3037"}
+                  style={styles.mobileSearchInput}
                   value={searchText}
                 />
                 {searchText ? (
-                  <Pressable accessibilityLabel="清空搜索" accessibilityRole="button" onPress={() => onSearchTextChange("")} style={styles.mobileSearchClearButton}>
-                    <X color={resolvedTheme === "dark" ? "rgb(100, 116, 139)" : "#64748b"} size={14} />
+                  <Pressable accessibilityLabel="清空搜索" accessibilityRole="button" hitSlop={6} onPress={() => onSearchTextChange("")} style={styles.mobileSearchClearButton}>
+                    <X color="#525b66" size={14} />
                   </Pressable>
                 ) : null}
               </View>
-              <MobileFilterButton
-                active={memoFilterMode === "pinned"}
-                icon={<Sparkles color={memoFilterMode === "pinned" ? "#ffffff" : "#475569"} size={18} />}
-                label="置顶"
-                onPress={() => onFilterModeChange(toggleMobileMemoFilterMode(memoFilterMode, "pinned"))}
-              />
-              <MobileFilterButton
-                active={Boolean(selectedTag)}
-                icon={<Tag color={selectedTag ? "#ffffff" : "#475569"} size={18} />}
-                label={selectedTag ? `#${selectedTag}` : "按标签筛选"}
-                onPress={onOpenTagFilter}
-              />
+              {searchFocused ? (
+                <Pressable
+                  accessibilityLabel="取消"
+                  accessibilityRole="button"
+                  hitSlop={6}
+                  onPress={() => {
+                    if (searchText) {
+                      onSearchTextChange("");
+                    }
+                    Keyboard.dismiss();
+                    setSearchFocused(false);
+                  }}
+                  style={styles.mobileSearchCancelButton}
+                >
+                  <Text style={styles.mobileSearchCancelText}>取消</Text>
+                </Pressable>
+              ) : (
+                <>
+                  <MobileFilterButton
+                    active={memoFilterMode === "pinned"}
+                    icon={<Star color={memoFilterMode === "pinned" ? "#ffffff" : "#525b66"} size={18} />}
+                    label="置顶"
+                    onPress={() => onFilterModeChange(toggleMobileMemoFilterMode(memoFilterMode, "pinned"))}
+                  />
+                  <MobileFilterButton
+                    active={Boolean(selectedTag)}
+                    icon={<Tag color={selectedTag ? "#ffffff" : "#525b66"} size={18} />}
+                    label={selectedTag ? `#${selectedTag}` : "按标签筛选"}
+                    onPress={onOpenTagFilter}
+                  />
+                </>
+              )}
           </View>
           {searchActive || filterActive ? (
             <View accessibilityLiveRegion="polite" style={[styles.mobileListConstraint, !searchActive && styles.mobileListConstraintFilter]}>
@@ -191,6 +312,32 @@ export const NotesView = ({
                   {searchActive ? exitSearchLabel : resetFilterLabel}
                 </Text>
               </Pressable>
+            </View>
+          ) : null}
+          {detectedClipboardUrl && memoView === "notebook" && !selectionMode && onClipDetectedClipboardUrl && onDismissDetectedClipboardUrl ? (
+            <View accessibilityLiveRegion="polite" style={styles.clipboardPromptBanner}>
+              <View style={styles.clipboardPromptCopy}>
+                <Text style={styles.clipboardPromptTitle}>检测到剪贴板链接</Text>
+                <Text numberOfLines={1} style={styles.clipboardPromptUrl}>{detectedClipboardUrl}</Text>
+              </View>
+              <View style={styles.clipboardPromptActions}>
+                <Pressable
+                  accessibilityLabel="剪藏"
+                  accessibilityRole="button"
+                  onPress={() => onClipDetectedClipboardUrl(detectedClipboardUrl)}
+                  style={styles.clipboardPromptButton}
+                >
+                  <Text style={styles.clipboardPromptButtonText}>剪藏</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="忽略"
+                  accessibilityRole="button"
+                  onPress={() => onDismissDetectedClipboardUrl(detectedClipboardUrl)}
+                  style={styles.clipboardPromptDismissButton}
+                >
+                  <Text style={styles.clipboardPromptDismissText}>忽略</Text>
+                </Pressable>
+              </View>
             </View>
           ) : null}
         </>
@@ -216,6 +363,7 @@ export const NotesView = ({
       isLoadingMore={isLoadingMore}
       isRefreshing={isRefreshing}
       listDensity={memoListDensity}
+      selectedTag={selectedTag}
       sortMode={memoView === "trash" ? "updated-desc" : memoSortMode}
       memos={memos}
       onMemoLongPress={onMemoLongPress}
@@ -227,6 +375,7 @@ export const NotesView = ({
       selectedMemoIds={selectedMemoIds}
     />
     </View>
+    </GestureDetector>
   );
 };
 
@@ -241,6 +390,7 @@ const MemoList = ({
   isLoadingMore = false,
   isRefreshing,
   listDensity,
+  selectedTag = null,
   sortMode,
   memos,
   onMemoLongPress,
@@ -261,6 +411,7 @@ const MemoList = ({
   isLoadingMore?: boolean;
   isRefreshing: boolean;
   listDensity: MobileMemoListDensity;
+  selectedTag?: string | null;
   sortMode: MemoSortMode;
   memos: MemoSummary[];
   onMemoLongPress?: (memo: MemoSummary) => void;
@@ -271,6 +422,7 @@ const MemoList = ({
   selectionMode?: boolean;
   selectedMemoIds?: Set<string>;
 }) => {
+  const { resolvedTheme } = useMobileTheme();
   const { translate } = useMobileLocale();
   const { width } = useWindowDimensions();
   const columnCount = width >= 1000 ? 3 : width >= 600 ? 2 : 1;
@@ -291,7 +443,7 @@ const MemoList = ({
     return (
       <View accessibilityLabel={loadingTitle} accessibilityLiveRegion="polite" style={styles.memoListStateWrap}>
         <View style={styles.memoListLoadingCard}>
-          <ActivityIndicator color="#059669" size="large" />
+          <ActivityIndicator color="#525b66" size="large" />
           <Text style={styles.memoListLoadingTitle}>{loadingTitle}</Text>
           <Text style={styles.memoListLoadingDescription}>{loadingDescription}</Text>
           {totalCount > 0 ? (
@@ -309,7 +461,7 @@ const MemoList = ({
       <View style={styles.memoListStateWrap}>
         <View style={styles.memoListErrorCard}>
           <Text style={styles.memoListErrorTitle}>暂时没有拉到笔记</Text>
-          <Text style={styles.memoListErrorDescription}>网络或 PWA 后台恢复可能短暂中断了同步。这里不会把它当作空笔记本。</Text>
+          <Text style={styles.memoListErrorDescription}>网络波动或应用从后台恢复可能短暂中断了同步。这里不会把它当作空笔记本。</Text>
         {onRetry ? (
           <Pressable accessibilityLabel="重试加载" accessibilityRole="button" onPress={onRetry} style={styles.memoListRetryButton}>
             <RotateCcw color="#92400e" size={17} />
@@ -333,13 +485,24 @@ const MemoList = ({
       onEndReached={onLoadMore}
       onEndReachedThreshold={0.35}
       removeClippedSubviews={Platform.OS === "android"}
-      refreshControl={<RefreshControl onRefresh={onRefresh} refreshing={isRefreshing} tintColor="#0f172a" />}
+      refreshControl={(
+        <RefreshControl
+          colors={[resolvedTheme === "dark" ? "#dddddf" : "#2a3037"]}
+          onRefresh={onRefresh}
+          progressBackgroundColor={resolvedTheme === "dark" ? "#27282a" : "#ffffff"}
+          refreshing={isRefreshing}
+          tintColor={resolvedTheme === "dark" ? "#b6b6b8" : "#363c44"}
+        />
+      )}
+      showsVerticalScrollIndicator={false}
       style={styles.memoList}
       renderItem={({ item }) => (
         <View style={columnCount === 1 ? undefined : columnCount === 2 ? styles.memoGridCellHalf : styles.memoGridCellThird}>
           <MemoCard
             memo={item}
             listDensity={listDensity}
+            resolvedTheme={resolvedTheme}
+            selectedTag={selectedTag}
             sortMode={sortMode}
             onLongPress={!selectionMode && onMemoLongPress ? () => onMemoLongPress(item) : undefined}
             onPress={() => onMemoPress(item.id)}
@@ -364,7 +527,7 @@ const MemoList = ({
                     style={isSecondary ? styles.emptyActionSecondaryButton : styles.emptyActionButton}
                   >
                     {isSecondary
-                      ? <LayoutTemplate color="#0f172a" size={16} />
+                      ? <LayoutTemplate color="#2a3037" size={16} />
                       : <Plus color="#ffffff" size={18} />}
                     <Text style={isSecondary ? styles.emptyActionSecondaryButtonText : styles.emptyActionButtonText}>
                       {action.label}
@@ -378,7 +541,7 @@ const MemoList = ({
       }
       ListHeaderComponent={hasInitialSyncProgress ? (
           <View accessibilityLiveRegion="polite" style={styles.memoSyncBanner}>
-            <ActivityIndicator color="#059669" size="small" />
+            <ActivityIndicator color="#525b66" size="small" />
             <View style={styles.memoSyncBannerContent}>
               <Text style={styles.memoSyncBannerTitle}>{progressTitle}</Text>
               <Text style={styles.memoSyncBannerDescription}>{progressDescription}</Text>
@@ -403,7 +566,7 @@ const MemoList = ({
             ) : null}
           </View>
         ) : null}
-      ListFooterComponent={isLoadingMore ? <ActivityIndicator color="#0f172a" style={styles.listLoadingFooter} /> : null}
+      ListFooterComponent={isLoadingMore ? <ActivityIndicator color="#525b66" style={styles.listLoadingFooter} /> : null}
       updateCellsBatchingPeriod={32}
       windowSize={7}
     />
@@ -423,9 +586,31 @@ const MobileFilterButton = ({ active, icon, label, onPress }: { active: boolean;
   </Pressable>
 );
 
+const renderMemoTypeIcon = (kind: MobileMemoTypeKind) => {
+  const iconProps = { color: "#475569", size: 11 };
+  switch (kind) {
+    case "mind-map":
+      return <GitBranch {...iconProps} />;
+    case "flowchart":
+      return <Workflow {...iconProps} />;
+    case "architecture":
+      return <Layers {...iconProps} />;
+    case "table":
+      return <Table2 {...iconProps} />;
+    case "poster":
+      return <ImageIcon {...iconProps} />;
+    case "whiteboard":
+      return <PenTool {...iconProps} />;
+    case "infographic":
+      return <PieChart {...iconProps} />;
+  }
+};
+
 const MemoCard = memo(function MemoCard({
   listDensity,
   memo,
+  resolvedTheme: _resolvedTheme,
+  selectedTag = null,
   sortMode,
   onLongPress,
   onPress,
@@ -434,6 +619,8 @@ const MemoCard = memo(function MemoCard({
 }: {
   listDensity: MobileMemoListDensity;
   memo: MemoSummary;
+  resolvedTheme: "light" | "dark";
+  selectedTag?: string | null;
   sortMode: MemoSortMode;
   onLongPress?: () => void;
   onPress: () => void;
@@ -442,11 +629,14 @@ const MemoCard = memo(function MemoCard({
 }) {
   const { preference: localePreference, resolvedLocale } = useMobileLocale();
   const memoTitle = memo.title?.trim() || DEFAULT_MEMO_TITLE;
+  const memoType = resolveMobileMemoTypePresentation(memo, resolvedLocale);
+  const listTags = resolveMobileMemoListTags(memo.tags, { listDensity, selectedTag });
   const listTimestamp = getMemoListTimestamp(memo, sortMode);
-  const listTimestampLabel = formatMemoPreviewDate(listTimestamp.value, localePreference);
-  const listTimestampKind = listTimestamp.field === "createdAt"
-    ? getMobileCatalog(resolvedLocale).mobile.notes.created
-    : getMobileCatalog(resolvedLocale).mobile.notes.updated;
+  const listTimestampText = formatMemoListTimestampText(
+    listTimestamp,
+    localePreference,
+    getMobileCatalog(resolvedLocale).mobile.notes.created,
+  );
   const handledLongPressRef = useRef(false);
   const rightClickGesture = Gesture.Tap()
     .mouseButton(MouseButton.RIGHT)
@@ -478,7 +668,7 @@ const MemoCard = memo(function MemoCard({
         ) : null}
         <Pressable
           accessibilityHint={selectionMode ? undefined : getMobileCatalog(resolvedLocale).mobile.notes.selectHint}
-          accessibilityLabel={memoTitle}
+          accessibilityLabel={memoType ? `${memoTitle}, ${memoType.label}` : memoTitle}
           accessibilityRole="button"
           delayLongPress={520}
           onLongPress={onLongPress ? () => {
@@ -501,19 +691,55 @@ const MemoCard = memo(function MemoCard({
             <Text numberOfLines={1} style={styles.memoTitle}>
               {memoTitle}
             </Text>
+            {memoType ? (
+              <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.memoTypeBadge}>
+                {renderMemoTypeIcon(memoType.kind)}
+                <Text numberOfLines={1} style={styles.memoTypeBadgeText}>
+                  {memoType.label}
+                </Text>
+              </View>
+            ) : null}
           </View>
           {listDensity === "preview" ? (
-            <Text numberOfLines={2} style={styles.memoExcerpt}>
-              {memo.excerpt || "空笔记"}
-            </Text>
+            memoType ? (
+              memoType.countsText ? (
+                <View style={styles.memoStructuredPreview}>
+                  <Text numberOfLines={1} style={styles.memoStructuredPreviewMeta}>
+                    {memoType.countsText}
+                  </Text>
+                  {memoType.detailText ? (
+                    <Text numberOfLines={1} style={styles.memoStructuredPreviewDetail}>
+                      {memoType.detailText}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : (
+                <Text numberOfLines={2} style={styles.memoExcerpt}>
+                  {memoType.fallbackPreviewText}
+                </Text>
+              )
+            ) : (
+              <Text numberOfLines={2} style={styles.memoExcerpt}>
+                {memo.excerpt || "空笔记"}
+              </Text>
+            )
           ) : null}
           <View style={[styles.memoMeta, listDensity === "compact" && styles.memoMetaCompact]}>
-            <Text style={styles.memoDate}>{listTimestampKind} {listTimestampLabel}</Text>
-            {memo.tags.slice(0, 3).map((tag) => (
-              <Text key={tag} style={styles.tag}>
-                #{tag}
-              </Text>
-            ))}
+            <Text numberOfLines={1} style={styles.memoDate}>{listTimestampText}</Text>
+            {listTags.visibleTags.length > 0 ? (
+              <View style={styles.memoTagRow}>
+                {listTags.visibleTags.map((tag) => (
+                  <Text ellipsizeMode="tail" key={tag} numberOfLines={1} style={styles.tag}>
+                    #{tag}
+                  </Text>
+                ))}
+                {listTags.overflowCount > 0 ? (
+                  <Text numberOfLines={1} style={styles.memoTagOverflow}>
+                    +{listTags.overflowCount}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
           </View>
         </Pressable>
       </View>
@@ -522,6 +748,8 @@ const MemoCard = memo(function MemoCard({
 }, (previous, next) =>
   previous.memo === next.memo &&
   previous.listDensity === next.listDensity &&
+  previous.resolvedTheme === next.resolvedTheme &&
+  previous.selectedTag === next.selectedTag &&
   previous.sortMode === next.sortMode &&
   previous.selected === next.selected &&
   previous.selectionMode === next.selectionMode

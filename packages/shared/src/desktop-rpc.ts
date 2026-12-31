@@ -27,6 +27,7 @@ export const DESKTOP_RPC_METHODS = [
   "sync.outbox.fail",
   "sync.outbox.retry",
   "sync.outbox.recoverMemoUpdate",
+  "sync.outbox.reconcileOrphans",
   "sync.outbox.discard",
   "sync.apply",
   "sync.cursor.set",
@@ -48,6 +49,7 @@ export const DESKTOP_RPC_METHODS = [
   "tag.list",
   "tag.rename",
   "tag.delete",
+  "memo.acknowledgeMove",
   "memo.moveBatch",
   "memo.deleteBatch",
   "memo.emptyTrash",
@@ -55,6 +57,7 @@ export const DESKTOP_RPC_METHODS = [
   "memo.merge",
   "memo.list",
   "memo.listTodoMemos",
+  "memo.rowPage",
   "memo.get",
   "memo.create",
   "memo.update",
@@ -70,6 +73,7 @@ export type DesktopRpcMethod = (typeof DESKTOP_RPC_METHODS)[number];
 
 export type DesktopMemoListParams = {
   scope?: MemoListScope;
+  hideRowPages?: boolean;
   includeTotal?: boolean;
   notebookId?: string | null;
   notebookIds?: string[];
@@ -122,6 +126,7 @@ export type DesktopRpcResponses = {
   "tag.list": { tags: import("./types").TagSummary[] };
   "tag.rename": { ok: true; updated: number };
   "tag.delete": { ok: true; updated: number };
+  "memo.acknowledgeMove": { memo: MemoDetail; queued: boolean };
   "memo.moveBatch": { ok: true; moved: number };
   "memo.deleteBatch": { ok: true; deleted: number };
   "memo.emptyTrash": { ok: true; deleted: number };
@@ -129,6 +134,7 @@ export type DesktopRpcResponses = {
   "memo.merge": { memo: MemoDetail };
   "memo.list": { memos: MemoSummary[]; totalCount?: number; nextCursor: string | null };
   "memo.listTodoMemos": { memos: MemoDetail[] };
+  "memo.rowPage": { id: string | null; pending: boolean; observedChange: number };
   "memo.get": { memo: MemoDetail };
   "memo.create": { memo: MemoDetail };
   "memo.update": { memo: MemoDetail };
@@ -146,6 +152,7 @@ export type DesktopRpcResponses = {
   "sync.outbox.fail": { ok: true };
   "sync.outbox.retry": { ok: true };
   "sync.outbox.recoverMemoUpdate": { ok: true; memo: MemoDetail };
+  "sync.outbox.reconcileOrphans": { healed: number; failed: number };
   "sync.outbox.discard": { ok: true };
   "sync.apply": { applied: number };
   "sync.cursor.set": { ok: true };
@@ -175,6 +182,7 @@ export type DesktopRpcParams = {
   "tag.list": Record<string, never>;
   "tag.rename": { tag: string; name: string };
   "tag.delete": { tag: string };
+  "memo.acknowledgeMove": { memoId: string; notebookId: string; revision: number; updatedAt: string };
   "memo.moveBatch": { memoIds: string[]; notebookId: string };
   "memo.deleteBatch": { memoIds: string[]; permanent?: boolean };
   "memo.emptyTrash": Record<string, never>;
@@ -192,6 +200,7 @@ export type DesktopRpcParams = {
   };
   "memo.list": DesktopMemoListParams;
   "memo.listTodoMemos": Record<string, never>;
+  "memo.rowPage": { tableId: string; recordId: string };
   "memo.get": { memoId: string; includeDeleted?: boolean };
   "memo.create": DesktopMemoCreateParams;
   "memo.update": DesktopMemoUpdateParams;
@@ -203,14 +212,15 @@ export type DesktopRpcParams = {
   "memo.revision.cache": { revision: import("./types").MemoRevision };
   "sync.status": Record<string, never>;
   "sync.bootstrap.prepare": { reset?: boolean };
-  "sync.outbox.list": { limit?: number; includeConflicts?: boolean };
+  "sync.outbox.list": { limit?: number; includeConflicts?: boolean; entityId?: string };
   "sync.outbox.rememberTable": { id: number; version: number; draft: Record<string, unknown> };
-  "sync.outbox.ack": { id: number; version?: number; remoteMemo?: MemoDetail; remoteNotebook?: Notebook; remoteTemplate?: MemoTemplate };
+  "sync.outbox.ack": { id: number; version?: number; adoptCloud?: boolean; expectedRowPage?: MemoDetail["rowPage"] | null; remoteMemo?: MemoDetail; remoteNotebook?: Notebook; remoteTemplate?: MemoTemplate };
   "sync.outbox.fail": { id: number; version?: number; error: string; errorCode?: string | null; conflict?: boolean; retryable?: boolean; nextAttemptAt?: string | null };
   "sync.outbox.retry": { id: number; version?: number };
   "sync.outbox.recoverMemoUpdate": { id: number; version?: number; notebookId: string };
-  "sync.outbox.discard": { id: number; version?: number };
-  "sync.apply": { changes: Array<{ entityType: "memo" | "notebook"; operation: "upsert" | "delete"; memo?: MemoDetail | null; notebook?: Notebook | null; entityId: string }> };
+  "sync.outbox.reconcileOrphans": Record<string, never>;
+  "sync.outbox.discard": { id: number; version?: number; expectedMemoId?: string; expectedMemoMissing?: boolean; expectedRowPage?: MemoDetail["rowPage"] | null };
+  "sync.apply": { adoptCloud?: boolean; cacheRowPageSince?: number; changes: Array<{ entityType: "memo" | "notebook"; operation: "upsert" | "delete"; memo?: MemoDetail | null; notebook?: Notebook | null; entityId: string }> };
   "sync.cursor.set": { cursor: number; syncIdentity: string };
   "system.info": Record<string, never>;
   "storage.health": Record<string, never>;
@@ -231,6 +241,8 @@ export type DesktopRpcContractIsComplete =
   AssertNoDesktopRpcContractMismatch<DesktopRpcContractMismatch>;
 
 export type DesktopOutboxItem = {
+  memoMissing?: boolean;
+  rowPage?: MemoDetail["rowPage"];
   id: number;
   kind: "memo.create" | "memo.update" | "memo.delete" | "memo.restore" | "memo.move" | "memo.deleteBatch" | "memo.emptyTrash" | "memo.pinBatch" | "memo.merge" | "notebook.create" | "notebook.update" | "notebook.delete" | "notebook.trash" | "notebook.restore" | "template.create" | "template.update" | "template.delete" | "tag.rename" | "tag.delete";
   entityId: string;

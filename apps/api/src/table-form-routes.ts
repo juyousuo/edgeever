@@ -20,6 +20,7 @@ import { audit } from "./audit";
 import { authenticateRequest } from "./auth-service";
 import { hashPassword, randomToken, verifyPassword } from "./auth-crypto";
 import { isDemoModeEnabled } from "./demo-mode";
+import { isPublicSharingEnabled } from "./instance-policy";
 import { createId, isoNow } from "./entity-utils";
 import { deleteReleasedFiles } from "./file-deletions";
 import { apiError, notFound } from "./http-errors";
@@ -95,7 +96,10 @@ const publicFields = (form: TableFormRow, document: Pick<TableDocument, "fields"
       type: field.type,
       required: setting.required,
     };
-    if (field.type === "select") view.options = field.options ?? [];
+    if (field.type === "select") {
+      view.options = field.options ?? [];
+      if (field.optionColors) view.optionColors = field.optionColors;
+    }
     return [view];
   });
 };
@@ -223,6 +227,9 @@ export const registerPublicTableFormRoutes = (
 
   app.use("/api/public/forms/*", async (c, next) => {
     if (checkDemoMode(c.env)) return notFound(c, "Form not found");
+    if (!isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     await next();
   });
 
@@ -396,11 +403,14 @@ export const registerTableFormRoutes = (
     if (checkDemoMode(c.env)) {
       return apiError(c, "demo_mode_restricted", "Public forms are disabled in demo mode.", 403);
     }
+    const input = c.req.valid("json");
+    if (input.enabled && !isPublicSharingEnabled(c.env)) {
+      return apiError(c, "public_sharing_disabled", "Public sharing is disabled on this instance.", 403);
+    }
     const memoId = c.req.param("id");
     const workspaceId = getWorkspaceId(c);
     const { document } = await getTableFormSource(c.env.storage.db, workspaceId, memoId);
     if (!document) return notFound(c, "Table not found");
-    const input = c.req.valid("json");
     const fields = activeFieldSettings(document, input.fields);
     if (input.enabled && fields.length === 0) {
       return apiError(c, "table_form_invalid", "Choose at least one field for the form.", 400);

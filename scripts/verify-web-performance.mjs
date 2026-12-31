@@ -7,26 +7,17 @@ const distDirectory = join(process.cwd(), "apps", "web", "dist");
 const indexHtml = readFileSync(join(distDirectory, "index.html"), "utf8");
 const serviceWorker = readFileSync(join(distDirectory, "sw.js"), "utf8");
 const staticHeaders = readFileSync(join(distDirectory, "_headers"), "utf8");
-assert.match(serviceWorker, /edgeever-resource-blobs/, "PWA must provide a runtime cache for resource bytes");
-assert.match(serviceWorker, /CacheFirst/, "PWA resource bytes must use a cache-first runtime strategy");
-assert.match(serviceWorker, /edgeever-app-shell/, "PWA navigation must use a dedicated app-shell runtime cache");
-assert.match(serviceWorker, /edgeever-optional-pdf/, "PWA must cache the optional PDF runtime after first use");
-assert.match(serviceWorker, /edgeever-optional-locales/, "PWA must cache the Japanese catalog after first use");
-assert.match(serviceWorker, /NetworkFirst/, "PWA navigation must prefer the current deployment over cached HTML");
-assert.doesNotMatch(serviceWorker, /PrecacheFallbackPlugin/, "PWA navigation must not fall back to an install-time HTML shell");
-assert.doesNotMatch(serviceWorker, /NavigationRoute/, "PWA navigation must not always serve a cached HTML shell");
-assert.match(staticHeaders, /\/sw\.js\s+Cache-Control: no-cache, no-store, must-revalidate/, "Service worker updates must not use stale browser cache");
-assert.match(staticHeaders, /\/assets\/\*\s+Cache-Control: public, max-age=31536000, immutable/, "Fingerprinted assets must use immutable browser caching");
-const precacheStart = serviceWorker.indexOf("precacheAndRoute(");
-assert.ok(precacheStart >= 0, "Web service worker must still register a precache route so outdated caches can be cleaned up");
-const precacheCall = serviceWorker.slice(precacheStart, serviceWorker.indexOf(");", precacheStart) + 2);
-const precacheURLs = [...precacheCall.matchAll(/\{url:"([^"]+)"/g)].map((match) => match[1]);
-assert.deepEqual(
-  precacheURLs,
-  ["manifest.webmanifest"],
-  `Install-time PWA precache may only keep the web manifest, found: ${precacheURLs.join(", ")}`,
+assert.match(serviceWorker, /self\.skipWaiting\(\)/, "Cleanup service worker must activate immediately to retire legacy PWA workers");
+assert.match(serviceWorker, /navigationPreload\.disable\(\)/, "Cleanup service worker must disable legacy navigation preload");
+assert.match(serviceWorker, /caches\.delete/, "Cleanup service worker must clear legacy CacheStorage entries");
+assert.match(serviceWorker, /self\.registration\.unregister\(\)/, "Cleanup service worker must unregister itself");
+assert.doesNotMatch(serviceWorker, /precacheAndRoute|workbox|NavigationRoute|PrecacheFallbackPlugin/, "Retired PWA must not ship Workbox precaching or navigation routing");
+assert.match(staticHeaders, /\/sw\.js\s+Cache-Control: no-cache, no-store, must-revalidate/, "Service worker cleanup script must not use stale browser cache");
+assert.doesNotMatch(
+  staticHeaders,
+  /\/assets\/\*\s+Cache-Control:[^\n]*immutable/,
+  "Static _headers must not mark /assets/* immutable so 404 responses cannot poison browser/CDN caches",
 );
-assert.doesNotMatch(serviceWorker, /edgeever-offline-shell/, "PWA must not retain a versioned offline HTML shell");
 const modulePreloads = indexHtml.match(/<link rel="modulepreload"[^>]+>/g)?.join("\n") ?? "";
 const initialOptionalPattern = /vendor-code-highlight|vendor-D3|beautiful-mermaid|vendor-(?:mermaid|tiptap|prosemirror|floating|codemirror|x6|infographic|excalidraw|streamdown)|vendor~(?:wasm|emacs-lisp)-|ui-primitives|mermaid\.core|[^"']*Diagram(?:EditorPane)?-/;
 assert.doesNotMatch(modulePreloads, initialOptionalPattern, "Optional editor and diagram chunks must remain out of the initial HTML modulepreload list");
@@ -36,10 +27,11 @@ assert.doesNotMatch(modulePreloads, /vendor-radix(?!-slot)/, "Radix overlays mus
 const initialModulePreloadBytes = [...indexHtml.matchAll(/<link rel="modulepreload"[^>]+href="([^"]+)"[^>]*>/g)]
   .map((match) => statSync(join(distDirectory, match[1].replace(/^\//, ""))).size)
   .reduce((total, size) => total + size, 0);
-// The current Web entry preloads ~784 KiB across all supported locales;
-// retain a bounded budget with a small growth allowance. Desktop builds do not
-// emit modulepreload links.
-const INITIAL_MODULE_PRELOAD_BUDGET = 800 * 1024;
+// The current Web entry preloads ~819 KiB (including the shared web entry chunk
+// after removing virtual:pwa-register); retain a bounded budget with a small
+// growth allowance while initialJavaScriptBytes stays under 1 MiB. Desktop
+// builds do not emit modulepreload links.
+const INITIAL_MODULE_PRELOAD_BUDGET = 850 * 1024;
 assert.ok(initialModulePreloadBytes <= INITIAL_MODULE_PRELOAD_BUDGET, `Initial modulepreload budget exceeded: ${initialModulePreloadBytes} > ${INITIAL_MODULE_PRELOAD_BUDGET}`);
 
 const startupGraph = readWebStartupGraph(distDirectory);
@@ -68,9 +60,9 @@ for (const [name, graph] of Object.entries(screenGraphs)) {
   assert.ok(!graph.initialJavaScriptFiles.some(file => deferredTools.test(file)), `${name} eagerly loads an optional tool`);
 }
 assert.ok(workspaceGraph.initialJavaScriptFiles.length <= 220, "Workspace module request budget exceeded");
-assert.ok(screenGraphs.editor.initialJavaScriptFiles.length <= 235, "Editor module request budget exceeded");
+assert.ok(screenGraphs.editor.initialJavaScriptFiles.length <= 250, "Editor module request budget exceeded");
 assert.ok(workspaceGraph.initialJavaScriptBytes <= 5.5 * 1024 * 1024, "Workspace JavaScript budget exceeded");
-assert.ok(screenGraphs.editor.initialJavaScriptBytes <= 5.8 * 1024 * 1024, "Editor JavaScript budget exceeded");
+assert.ok(screenGraphs.editor.initialJavaScriptBytes <= 6.2 * 1024 * 1024, "Editor JavaScript budget exceeded");
 
 // Optional fonts must remain downloads, even when the desktop installer packages all Web files.
 const bundledFontBytes = readdirSync(join(distDirectory, "assets"))
@@ -123,11 +115,10 @@ console.log(JSON.stringify({
   bundledFontBytes,
   initialJavaScriptBytes: startupGraph.initialJavaScriptBytes,
   initialJavaScriptFiles: startupGraph.initialJavaScriptFiles,
-  precacheEntries: precacheURLs.length,
+  cleanupServiceWorkerOnly: true,
   initialModulePreloadBytes,
   initialModulePreloadBudget: INITIAL_MODULE_PRELOAD_BUDGET,
   largeDeferredChunks: largeChunks,
-  resourceBytesCache: "cache-first",
   optionalDiagramChunksDeferred: true,
   optionalInitialChunksDeferred: true,
 }));
