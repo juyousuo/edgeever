@@ -122,6 +122,7 @@ export const MfaRebindScreen = () => {
               <Pressable
                 accessibilityRole="button"
                 disabled={signingOut}
+                hitSlop={6}
                 onPress={() => void handleSignOut()}
                 style={({ pressed }) => [styles.signOutButton, (pressed || signingOut) && styles.pressed]}
               >
@@ -132,7 +133,7 @@ export const MfaRebindScreen = () => {
 
             <View style={styles.card}>
               <View style={styles.hero}>
-                <ShieldCheck color="#15803d" size={22} />
+                <ShieldCheck color={TOTP_PRIMARY_COLOR} size={22} />
                 <View style={styles.flex}>
                   <Text style={styles.title}>{t.rebindRequiredTitle}</Text>
                   <Text style={styles.help}>{t.rebindRequiredDescription}</Text>
@@ -175,17 +176,17 @@ export const MfaRebindScreen = () => {
 };
 
 const baseRebindStyles = StyleSheet.create({
-  safeArea: { backgroundColor: "#ecfdf5", flex: 1 },
+  safeArea: { backgroundColor: "#f8fafc", flex: 1 },
   flex: { flex: 1 },
   scrollContent: { flexGrow: 1, justifyContent: "center", padding: 20 },
   column: { alignSelf: "center", gap: 14, maxWidth: 460, width: "100%" },
   banner: { alignItems: "flex-start", backgroundColor: "#fffbeb", borderColor: "#fde68a", borderRadius: 14, borderWidth: 1, flexDirection: "row", gap: 10, padding: 14 },
   bannerText: { color: "#92400e", fontSize: 13, lineHeight: 19 },
-  signOutButton: { alignItems: "center", backgroundColor: "#ffffff", borderColor: "#fde68a", borderRadius: 8, borderWidth: 1, flexDirection: "row", gap: 5, minHeight: 34, paddingHorizontal: 10 },
+  signOutButton: { alignItems: "center", backgroundColor: "#ffffff", borderColor: "#fde68a", borderRadius: 10, borderWidth: 1, flexDirection: "row", gap: 5, minHeight: 44, paddingHorizontal: 12 },
   signOutText: { color: "#92400e", fontSize: 12, fontWeight: "800" },
-  card: { backgroundColor: "#ffffff", borderColor: "#a7f3d0", borderRadius: 18, borderWidth: 1, gap: 16, padding: 20 },
+  card: { backgroundColor: "#ffffff", borderColor: "#e2e8f0", borderRadius: 18, borderWidth: 1, gap: 16, padding: 20 },
   hero: { alignItems: "flex-start", flexDirection: "row", gap: 10 },
-  title: { color: "#17211a", fontSize: 18, fontWeight: "800" },
+  title: { color: "#2a3037", fontSize: 18, fontWeight: "800" },
   help: { color: "#64748b", fontSize: 12, lineHeight: 18, marginTop: 3 },
   stack: { gap: 12 },
   error: { color: "#be123c", fontSize: 13, lineHeight: 19 },

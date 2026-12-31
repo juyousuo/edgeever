@@ -19,16 +19,21 @@ import { AllCodeBlocksCollapseContext, type AllCodeBlocksCollapse } from "@/lib/
 import { CodeCollapseMinLinesContext } from "@/lib/code-collapse-min-lines";
 import { sanitizeAndScopeCss } from "@/lib/css-sandbox";
 import {
+  buildPublicShareReportLink,
   parseImageWidth,
   getImageReferrerPolicy,
   createEdgeEverDocumentExtensions,
   noteProseCssVariables,
   parsePublishedNoteBodyFont,
+  parseTableDocument,
   resolveNoteProse,
+  serializeTableDocument,
   type PublicMemoShare,
   type ShareBodyAccess,
+  type TableRecord,
   getMemoDisplayTitle,
 } from "@edgeever/shared";
+import { publicShareMarkdown } from "@edgeever/shared/public-share-markdown";
 import { resolveSupportedLocale, type SupportedLocale } from "@edgeever/shared/i18n/locales";
 import { activateHeadingAnchorClick } from "@/lib/editor-heading-anchor";
 import { applyEditorBodyFontPreference } from "@/lib/editor-body-font";
@@ -36,6 +41,9 @@ import { createEdgeEverMathematics } from "@edgeever/shared/mathematics";
 import { PdfAttachment } from "@/components/editor/PdfAttachment";
 import { FileAttachment } from "@/components/editor/FileAttachment";
 import { createVideoEmbedExtension } from "@/components/editor/VideoEmbedNode";
+import { createBookmarkCardExtension } from "@/components/editor/BookmarkCardNode";
+import { createEmbeddedCanvasExtension } from "@/components/editor/EmbeddedCanvasNode";
+import { DetailsRailTooltip } from "@/components/editor/DetailsRailTooltip";
 import { NotebookSiteCodeBlock } from "./NotebookSiteCodeBlock";
 import { NotebookSiteArticleTools } from "./NotebookSiteArticleTools";
 import { PublicArticleOutline } from "./PublicArticleOutline";
@@ -102,15 +110,20 @@ const SharedRichText = ({ content, site = false }: { content: PublicMemoShare["c
   const [imagePreview, setImagePreview] = useState<{ alt: string; url: string } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const videoEmbedExtension = useMemo(() => createVideoEmbedExtension(), []);
+  const bookmarkCardExtension = useMemo(() => createBookmarkCardExtension(), []);
+  const embeddedCanvasExtension = useMemo(() => createEmbeddedCanvasExtension(), []);
   const editor = useEditor({
     extensions: [
       ...createEdgeEverDocumentExtensions({
         mathematics: createEdgeEverMathematics(),
+        codeBlock: false,
         starterKit: { codeBlock: false, link: { openOnClick: true } },
         image: SharedImage.configure({ allowBase64: false, inline: false }),
         pdf: PdfAttachment,
         file: FileAttachment,
         videoEmbed: videoEmbedExtension,
+        bookmarkCard: bookmarkCardExtension,
+        embeddedCanvas: embeddedCanvasExtension,
         table: { table: { renderWrapper: true } },
       }),
       (site ? SiteCodeBlock : EdgeEverCodeBlock).configure({ lowlight: codeBlockLowlight, defaultLanguage: "plaintext" }),
@@ -150,7 +163,9 @@ const SharedRichText = ({ content, site = false }: { content: PublicMemoShare["c
         event.preventDefault(); setImagePreview({ alt: event.target.alt, url: event.target.currentSrc });
       }
     } : undefined}>
-      <EditorContent editor={editor} />
+      <DetailsRailTooltip label={t("editor.collapseDetails")}>
+        <EditorContent editor={editor} />
+      </DetailsRailTooltip>
       {imagePreview ? (
         <Suspense fallback={null}>
           <ImageViewer
@@ -270,12 +285,13 @@ export const PublicSharePasswordForm = ({
   );
 };
 
-export const PublicSharePage = () => {
+export const PublicSharePage = ({ rawContent = false }: { rawContent?: boolean } = {}) => {
   const { t } = useTranslation();
   const { token: routeToken = "" } = useParams();
-  // The dev server answers `/share/<token>.md` itself. If the app shell still
-  // loads that address, the suffix is not part of the share token.
-  const token = routeToken.endsWith(".md") ? routeToken.slice(0, -3) : routeToken;
+  // `.md` and `/raw` are raw-content aliases. Neither suffix is part of the share token.
+  const markdownSuffix = routeToken.endsWith(".md");
+  const token = markdownSuffix ? routeToken.slice(0, -3) : routeToken;
+  const showRawContent = rawContent || markdownSuffix;
   const shareQuery = useQuery({
     queryKey: ["public-share", token],
     queryFn: () => api.getPublicMemoShare(token),
@@ -333,17 +349,27 @@ export const PublicSharePage = () => {
     );
   }
 
+  if (showRawContent) {
+    return (
+      <main className="min-h-[100dvh] bg-white">
+        <pre className="m-2 whitespace-pre-wrap break-words font-mono text-sm leading-6 text-slate-900">{publicShareMarkdown(share.title, share.contentMarkdown)}</pre>
+      </main>
+    );
+  }
+
   return <main data-public-share-scroll className="bg-slate-50"><PublicShareArticle share={share} token={token} /></main>;
 };
 
 export const PublicShareArticle = ({
   share,
   token,
+  memoId,
   access,
   layout = "standalone",
 }: {
   share: PublicMemoShare;
   token: string;
+  memoId?: string;
   access?: ShareBodyAccess;
   layout?: "standalone" | "site";
 }) => {
@@ -359,6 +385,16 @@ export const PublicShareArticle = ({
   const publishedBodyFont = parsePublishedNoteBodyFont(share.bodyFont);
   const showUpdatedAt = layout === "site" || share.showUpdatedAt !== false;
   const showBranding = layout === "standalone" && share.showBranding !== false;
+  const reportHref = layout === "standalone"
+    ? buildPublicShareReportLink(
+        share.reportAbuseUrl,
+        share.reportAbuseUrl?.includes("url=")
+          ? undefined
+          : typeof window !== "undefined"
+            ? window.location.href
+            : undefined,
+      )
+    : null;
 
   useEffect(() => {
     if (publishedBodyFont === undefined) return undefined;
@@ -375,8 +411,70 @@ export const PublicShareArticle = ({
     };
   }, [publishedBodyFont]);
 
-  const prose = resolveNoteProse(share.prose);
-  const body = useMemo(() => resolvePublicShareBody(share, token, access), [share, token, access]);
+  const [extraTableRecords, setExtraTableRecords] = useState<TableRecord[]>([]);
+  const [tableQueryCursor, setTableQueryCursor] = useState<string | null>(null);
+  const [tableQueryRevision, setTableQueryRevision] = useState<number | undefined>(undefined);
+  const [tableQueryExhausted, setTableQueryExhausted] = useState(false);
+  const [loadingTableMore, setLoadingTableMore] = useState(false);
+
+  useEffect(() => {
+    setExtraTableRecords([]);
+    setTableQueryCursor(null);
+    setTableQueryRevision(share.sharedTableRevision ?? undefined);
+    setTableQueryExhausted(false);
+  }, [share.contentMarkdown, share.sharedTableRevision, token, memoId]);
+
+  const effectiveShare = useMemo(() => {
+    if (!extraTableRecords.length) return share;
+    const parsed = parseTableDocument(share.contentMarkdown);
+    if (!parsed) return share;
+    const seen = new Set(parsed.records.map((r) => r.id));
+    const additions = extraTableRecords.filter((r) => !seen.has(r.id));
+    if (!additions.length) return share;
+    return {
+      ...share,
+      contentMarkdown: serializeTableDocument({ ...parsed, records: [...parsed.records, ...additions] }),
+    };
+  }, [extraTableRecords, share]);
+
+  const baseTableDoc = useMemo(() => parseTableDocument(effectiveShare.contentMarkdown), [effectiveShare.contentMarkdown]);
+  const totalTableRecordCount = share.tableRecordCount ?? baseTableDoc?.records.length ?? 0;
+  const loadedTableRecordCount = baseTableDoc?.records.length ?? 0;
+  const hasMoreSharedTableRows =
+    Boolean(baseTableDoc) &&
+    share.sharedTableRevision != null &&
+    !tableQueryExhausted &&
+    (Boolean(share.tableTruncated) || loadedTableRecordCount < totalTableRecordCount);
+
+  const loadMoreSharedTableRows = async () => {
+    if (loadingTableMore || !hasMoreSharedTableRows) return;
+    setLoadingTableMore(true);
+    try {
+      const payload = {
+        view: { match: "all" as const, filters: [], sorts: [] },
+        ...(tableQueryRevision !== undefined ? { revision: tableQueryRevision } : {}),
+        ...(tableQueryCursor ? { cursor: tableQueryCursor } : {}),
+        includeTotal: false,
+      };
+      const page = memoId
+        ? await api.queryPublicNotebookShareTable(token, memoId, payload)
+        : await api.queryPublicMemoShareTable(token, payload);
+      setTableQueryRevision(page.revision);
+      setTableQueryCursor(page.next);
+      setTableQueryExhausted(page.next === null);
+      if (page.records.length > 0) {
+        setExtraTableRecords((prev) => {
+          const seen = new Set(prev.map((r) => r.id));
+          return [...prev, ...page.records.filter((r) => !seen.has(r.id))];
+        });
+      }
+    } finally {
+      setLoadingTableMore(false);
+    }
+  };
+
+  const prose = resolveNoteProse(effectiveShare.prose);
+  const body = useMemo(() => resolvePublicShareBody(effectiveShare, token, access), [effectiveShare, token, access]);
   const hasCollapsibleCode = useMemo(
     () => body.type === "rich-text" && hasCollapsibleCodeBlock(body.content, prose.codeCollapseMinLines),
     [body, prose.codeCollapseMinLines],
@@ -511,21 +609,52 @@ export const PublicShareArticle = ({
                 site={layout === "site"}
                 resourceBasePath={access?.resourceBasePath ?? `/api/public/shares/${encodeURIComponent(token)}/resources`}
               />
+              {hasMoreSharedTableRows ? (
+                <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 print:hidden">
+                  <span>{loadedTableRecordCount} / {totalTableRecordCount}</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={loadingTableMore}
+                    onClick={() => void loadMoreSharedTableRows()}
+                  >
+                    {loadingTableMore ? t("sharing.publicLoading") : t("common.loadMore")}
+                  </Button>
+                </div>
+              ) : null}
             </CodeCollapseMinLinesContext.Provider>
           </AllCodeBlocksCollapseContext.Provider>
         </div>
-        {showBranding ? (
+        {showBranding || reportHref ? (
           <footer className="px-5 pb-6 pt-2 text-center text-xs text-slate-500 sm:px-10 sm:pb-8">
-            <a
-              href="https://edgeever.org/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="rounded-sm transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
-            >
-              {t("sharing.publishedWith")}
-            </a>
-            <span aria-hidden="true"> · </span>
-            <span>{t("sharing.independentHostingNotice")}</span>
+            {showBranding ? (
+              <>
+                <a
+                  href="https://edgeever.org/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-sm transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                >
+                  {t("sharing.publishedWith")}
+                </a>
+                <span aria-hidden="true"> · </span>
+              </>
+            ) : null}
+            <span>{t(reportHref ? "sharing.userContentDisclaimer" : "sharing.independentHostingNotice")}</span>
+            {reportHref ? (
+              <>
+                <span aria-hidden="true"> · </span>
+                <a
+                  href={reportHref}
+                  target="_blank"
+                  rel="nofollow noopener noreferrer"
+                  className="rounded-sm underline underline-offset-2 transition-colors hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+                >
+                  {t("sharing.reportAbuse")}
+                </a>
+              </>
+            ) : null}
           </footer>
         ) : null}
       </article>

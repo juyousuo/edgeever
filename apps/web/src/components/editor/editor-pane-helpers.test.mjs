@@ -120,8 +120,15 @@ describe("resource drops across the editor canvas", () => {
 
 describe("editor outline demo preference wiring", () => {
   test("defaults outline to expanded in demo mode when unset and resets on demo restore", () => {
-    const editorSource = readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8");
-    const workspaceSource = readFileSync(new URL("../WorkspaceApp.tsx", import.meta.url), "utf8");
+    const editorSource = [
+      readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneHeader.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./useEditorPanePreferences.ts", import.meta.url), "utf8"),
+    ].join("\n");
+    const workspaceSource = [
+      readFileSync(new URL("../WorkspaceApp.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../../hooks/useWorkspaceRuntimeEffects.ts", import.meta.url), "utf8"),
+    ].join("\n");
 
     expect(editorSource).toContain("readEditorOutlineCollapsedPreference({ defaultCollapsed: !demoMode })");
     expect(workspaceSource).toContain("demoMode={demoMode}");
@@ -129,10 +136,21 @@ describe("editor outline demo preference wiring", () => {
   });
 });
 
+const readOutlineSource = () => [
+  readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8"),
+  readFileSync(new URL("./useEditorOutlineState.ts", import.meta.url), "utf8"),
+  readFileSync(new URL("./useOutlineHoverPreview.ts", import.meta.url), "utf8"),
+  readFileSync(new URL("./EditorOutlineDrawer.tsx", import.meta.url), "utf8"),
+].join("\n");
+
 describe("collapsed outline entry", () => {
   test("pins the collapsed mini-rail and hover preview to the editor pane instead of the scrolling note", () => {
-    const editorSource = readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8");
-    const outlineSource = readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8");
+    const editorSource = [
+      readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneHeader.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneCanvas.tsx", import.meta.url), "utf8"),
+    ].join("\n");
+    const outlineSource = readOutlineSource();
 
     expect(editorSource).toContain('data-editor-outline-anchor="collapsed"');
     expect(editorSource).toContain("collapsedAnchor={collapsedOutlineAnchor}");
@@ -143,14 +161,14 @@ describe("collapsed outline entry", () => {
   });
 
   test("keeps airy rail bar spacing and a right-edge hover bridge for scrollbar overshoots", () => {
-    const outlineSource = readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8");
+    const outlineSource = readOutlineSource();
 
     expect(outlineSource).toContain("max-h-full min-h-48 flex-col items-end justify-center gap-3");
     expect(outlineSource).toContain("RAIL_SAFE_ZONE_PADDING");
   });
 
   test("keeps the collapsed rail footprint clear of code-block actions inside the compact reading gutter", () => {
-    const outlineSource = readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8");
+    const outlineSource = readOutlineSource();
 
     expect(outlineSource).toContain("py-4 pl-0.5 pr-2.5");
     expect(outlineSource).not.toContain("lg:pl-8");
@@ -158,8 +176,13 @@ describe("collapsed outline entry", () => {
   });
 
   test("throttles scroll tracking with requestAnimationFrame and avoids per-frame launcher polling", () => {
-    const editorSource = readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8");
-    const outlineSource = readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8");
+    const editorSource = [
+      readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneHeader.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneCanvas.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./useEditorFocusZoomAndLayout.ts", import.meta.url), "utf8"),
+    ].join("\n");
+    const outlineSource = readOutlineSource();
 
     expect(outlineSource).toContain("requestAnimationFrame(updateFromScroll)");
     expect(outlineSource).toContain("findActiveOutlineItem");
@@ -169,8 +192,11 @@ describe("collapsed outline entry", () => {
   });
 
   test("exposes a compact drawer outline trigger when the sidebar outline is hidden on mobile or narrow panes", () => {
-    const editorSource = readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8");
-    const outlineSource = readFileSync(new URL("../EditorOutline.tsx", import.meta.url), "utf8");
+    const editorSource = [
+      readFileSync(new URL("../EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("./EditorPaneHeader.tsx", import.meta.url), "utf8"),
+    ].join("\n");
+    const outlineSource = readOutlineSource();
 
     expect(editorSource).toContain("showCompactDocumentOutline");
     expect(editorSource).toContain("<EditorOutlineDrawer");
@@ -200,5 +226,60 @@ test('document reset keeps reused image sources, releases removed media and clea
   expect(view.dom.querySelector('img')).toBeNull();expect(image.getAttribute('src')).toBe('');
  } finally {
   view?.destroy();for(const [key,descriptor] of originals){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete globalThis[key];}
+ }
+});
+
+test('toggling editable without emitUpdate and disabling trailingNode avoids appending empty paragraphs or dirtying notes', async () => {
+ const { Editor } = await import('@tiptap/core');
+ const { undoDepth } = await import('@tiptap/pm/history');
+ const { createEdgeEverDocumentExtensions } = await import('@edgeever/shared');
+ const { createEdgeEverMarkdownMathematics } = await import('../../../../../packages/shared/src/mathematics-markdown.ts');
+ const initialDoc = {
+  type: 'doc',
+  content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Section Title' }] }],
+ };
+ const editor = new Editor({
+  extensions: createEdgeEverDocumentExtensions({
+   mathematics: createEdgeEverMarkdownMathematics(),
+   starterKit: { codeBlock: false, link: false, trailingNode: false },
+  }),
+  content: initialDoc,
+ });
+ try {
+  let updates = 0;
+  let transactions = 0;
+  editor.on('update', () => { updates += 1; });
+  editor.on('transaction', () => { transactions += 1; });
+
+  for (const doc of [
+   { type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Heading end' }] }] },
+   { type: 'doc', content: [{ type: 'codeBlock', attrs: { language: 'plaintext', title: null }, content: [{ type: 'text', text: 'const x = 1;' }] }] },
+   { type: 'doc', content: [{ type: 'blockquote', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Quote end' }] }] }] },
+   { type: 'doc', content: [{ type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'List end' }] }] }] }] },
+   { type: 'doc', content: [{ type: 'table', content: [{ type: 'tableRow', content: [{ type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Col' }] }] }] }] }] },
+  ]) {
+   editor.commands.setContent(doc, { emitUpdate: false });
+   editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).setMeta('preventUpdate', true));
+   expect(editor.state.doc.lastChild?.type.name).toBe(doc.content[0].type);
+   expect(editor.state.doc.childCount).toBe(1);
+
+   updates = 0;
+   transactions = 0;
+   editor.setEditable(false, false);
+   editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).setMeta('preventUpdate', true));
+   expect(editor.isEditable).toBe(false);
+   expect(updates).toBe(0);
+   expect(transactions).toBe(1);
+
+   editor.setEditable(true, false);
+   editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false).setMeta('preventUpdate', true));
+   expect(editor.isEditable).toBe(true);
+   expect(updates).toBe(0);
+   expect(transactions).toBe(2);
+   expect(editor.state.doc.childCount).toBe(1);
+   expect(undoDepth(editor.state)).toBe(0);
+  }
+ } finally {
+  editor.destroy();
  }
 });

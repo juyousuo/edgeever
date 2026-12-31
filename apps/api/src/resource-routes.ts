@@ -1,4 +1,4 @@
-import { resolveResourceUploadMimeType, ResourceUpdateSchema, type MemoDetail, type Resource } from "@edgeever/shared";
+import { normalizeSourceModifiedAt, resolveResourceUploadMimeType, ResourceUpdateSchema, type MemoDetail, type Resource } from "@edgeever/shared";
 import { zValidator } from "@hono/zod-validator";
 import type { Context, Hono } from "hono";
 import { auditStatement } from "./audit";
@@ -40,6 +40,7 @@ type ResourceRouteDependencies = {
     mimeType: string;
     bytes: Uint8Array;
     actor: AuditActor;
+    sourceModifiedAt?: string | null;
   }) => Promise<Resource>;
   createImageResource: (context: AppContext, input: {
     memoId: string;
@@ -48,6 +49,7 @@ type ResourceRouteDependencies = {
     bytes: Uint8Array;
     actor: AuditActor;
     source: "upload" | "mcp";
+    sourceModifiedAt?: string | null;
   }) => Promise<Resource>;
   getMemoDetail: (
     database: DatabaseAdapter,
@@ -211,12 +213,22 @@ export const registerResourceRoutes = (
       );
     }
 
+    const declaredFilename = form.get("filename");
+    const declaredMimeType = form.get("mimeType");
+    const filename = typeof declaredFilename === "string" && declaredFilename.trim()
+      ? declaredFilename.trim()
+      : file.name;
+    const rawMimeType = typeof declaredMimeType === "string" && declaredMimeType.trim()
+      ? declaredMimeType.trim()
+      : file.type;
+
     const input = {
       memoId,
-      filename: file.name,
-      mimeType: resolveResourceUploadMimeType(file.name, file.type),
+      filename,
+      mimeType: resolveResourceUploadMimeType(filename, rawMimeType),
       bytes: new Uint8Array(await file.arrayBuffer()),
       actor: getAuditActor(context),
+      sourceModifiedAt: normalizeSourceModifiedAt(form.get("sourceModifiedAt")),
     };
     let resource: Resource;
     try {
@@ -264,11 +276,13 @@ export const registerResourceRoutes = (
     }
 
     try {
+      const sourceModifiedAt = normalizeSourceModifiedAt(payload?.sourceModifiedAt);
       const upload = await dependencies.initiateResourceUpload(context, {
         memoId,
         filename,
         mimeType,
         byteSize,
+        ...(sourceModifiedAt ? { sourceModifiedAt } : {}),
       });
       return context.json({ upload }, 201);
     } catch (error) {
@@ -399,7 +413,12 @@ export const registerResourceRoutes = (
       return appErrorResponse(context, error);
     }
     context.header("Cache-Control", "no-store");
-    return context.json({ byteSize: resource.byte_size, updatedAt: "updated_at" in resource ? resource.updated_at : null });
+    const sourceModifiedAt = "source_modified_at" in resource ? resource.source_modified_at ?? null : null;
+    return context.json({
+      byteSize: resource.byte_size,
+      updatedAt: "updated_at" in resource ? resource.updated_at : null,
+      ...(sourceModifiedAt ? { sourceModifiedAt } : {}),
+    });
   });
 
   app.get("/api/v1/resources/:id/blob", async (context) => {

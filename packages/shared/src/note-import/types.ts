@@ -1,8 +1,9 @@
 import type { MemoDetail } from "../types";
 
 export type ImportFormat = "evernote" | "obsidian" | "joplin" | "flomo" | "notion" | "siyuan" | "markdown" | "spreadsheet" | "docx" | "pptx" | "pdf";
-export const importsIntoNotebook = (format: ImportFormat) =>
-  format === "markdown" || format === "spreadsheet" || format === "docx" || format === "pptx" || format === "pdf";
+export type ImportSourceFormat = ImportFormat | "yuque";
+export const importsIntoNotebook = (format: ImportSourceFormat) =>
+  format === "yuque" || format === "markdown" || format === "spreadsheet" || format === "docx" || format === "pptx" || format === "pdf";
 export type PdfPageExtraction = { ok: true; pages: string[] } | { ok: false; code?: "invalidPdf" | "pdfNoTextLayer" };
 export type ImportOptions = {
   includeUnreferencedAttachments?: boolean;
@@ -12,7 +13,7 @@ export type ImportOptions = {
 };
 export const MARKDOWN_DESTINATION_REQUIRED = "markdown:destinationRequired";
 export const IMPORT_DESTINATION_RESULT_KEY = "__destination";
-export type ImportFile = { path: string; file: File; expandArchive?: boolean };
+export type ImportFile = { path: string; file: File; expandArchive?: boolean; tar?: boolean };
 export type ImportIssue = { key: string; severity: "error" | "warning"; code: string; path: string; detail?: string };
 export type SourceEntry = { key: string; path: string; size: number; fileIndex: number; archivePath?: string; offset?: number };
 export type ImportNotebook = { key: string; name: string; parentKey: string | null };
@@ -22,6 +23,7 @@ export type ImportNote = {
   key: string; path: string; notebookKey: string; title: string; tags: string[];
   createdAt?: string; updatedAt?: string; entryKey: string; ordinal?: number;
   resources: ImportResource[]; references?: ImportReference[]; raw?: boolean; attachmentMarkdown?: string;
+  spreadsheet?: boolean;
   originalTitle?: string;
   skippedResources?: ImportResource[];
 };

@@ -6,7 +6,7 @@ import { getBrowserTimeZone } from "@edgeever/shared/mobile-native";
 import { localizeDefaultMemoTemplate } from "@edgeever/shared/memo-template-seeds";
 import type { createMobileEdgeEverClient } from "@edgeever/client/mobile";
 import { Modal, Pressable, ScrollView, View } from "react-native";
-import { ActivityIndicator, FileText, LayoutTemplate, X } from "./icons";
+import { ActivityIndicator, Clipboard, FileText, LayoutTemplate, X } from "./icons";
 import { Text } from "./LocalizedText";
 import {
   galleryEntryToMobileSelectableTemplate,
@@ -107,8 +107,8 @@ export const MobileTemplatePickerModal = ({
               {translate("选择一个模板快速开始。所有模板都可以在网页端修改或删除。")}
             </Text>
           </View>
-          <Pressable accessibilityLabel={translate("关闭")} accessibilityRole="button" onPress={onClose} style={styles.sheetCloseButton}>
-            <X color="#0f172a" size={18} />
+          <Pressable accessibilityLabel={translate("关闭")} accessibilityRole="button" hitSlop={8} onPress={onClose} style={styles.sheetCloseButton}>
+            <X color="#2a3037" size={18} />
           </Pressable>
         </View>
 
@@ -116,7 +116,7 @@ export const MobileTemplatePickerModal = ({
           <Text style={styles.actionSheetSectionTitle}>{translate("模板")}</Text>
           {isLoadingSaved ? (
             <View style={styles.templatePickerLoading}>
-              <ActivityIndicator color="#0f172a" size="small" />
+              <ActivityIndicator color="#2a3037" size="small" />
               <Text style={styles.mutedText}>{translate("正在加载模板")}</Text>
             </View>
           ) : null}
@@ -171,6 +171,7 @@ export const MobileCreateChoiceModal = ({
   bottomOffset = 0,
   canCreate,
   onBlank,
+  onClipboard,
   onClose,
   onTemplate,
   visible,
@@ -178,6 +179,7 @@ export const MobileCreateChoiceModal = ({
   bottomOffset?: number;
   canCreate: boolean;
   onBlank: () => void;
+  onClipboard?: () => void;
   onClose: () => void;
   onTemplate: () => void;
   visible: boolean;
@@ -193,8 +195,8 @@ export const MobileCreateChoiceModal = ({
               <Text numberOfLines={1} style={styles.actionSheetTitle}>{translate("新建笔记")}</Text>
               <Text numberOfLines={1} style={styles.actionSheetSubtitle}>{translate("选择创建方式")}</Text>
             </View>
-            <Pressable accessibilityLabel={translate("关闭")} accessibilityRole="button" onPress={onClose} style={styles.sheetCloseButton}>
-              <X color="#0f172a" size={18} />
+            <Pressable accessibilityLabel={translate("关闭")} accessibilityRole="button" hitSlop={8} onPress={onClose} style={styles.sheetCloseButton}>
+              <X color="#2a3037" size={18} />
             </Pressable>
           </View>
           <View style={styles.listActionSheetContent}>
@@ -208,7 +210,7 @@ export const MobileCreateChoiceModal = ({
               style={[styles.templateChoiceRow, !canCreate && styles.templateChoiceRowDisabled]}
             >
               <View style={styles.templateChoiceIcon}>
-                <FileText color="#0f172a" size={18} />
+                <FileText color="#2a3037" size={18} />
               </View>
               <View style={styles.templateChoiceText}>
                 <Text style={styles.templateChoiceTitle}>{translate("空白笔记")}</Text>
@@ -225,13 +227,32 @@ export const MobileCreateChoiceModal = ({
               style={[styles.templateChoiceRow, !canCreate && styles.templateChoiceRowDisabled]}
             >
               <View style={styles.templateChoiceIcon}>
-                <LayoutTemplate color="#0f172a" size={18} />
+                <LayoutTemplate color="#2a3037" size={18} />
               </View>
               <View style={styles.templateChoiceText}>
                 <Text style={styles.templateChoiceTitle}>{translate("从模板新建")}</Text>
                 <Text style={styles.templateChoiceDescription}>{translate("使用会议纪要、周报等预设结构")}</Text>
               </View>
             </Pressable>
+            {onClipboard ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={!canCreate}
+                onPress={() => {
+                  onClose();
+                  onClipboard();
+                }}
+                style={[styles.templateChoiceRow, !canCreate && styles.templateChoiceRowDisabled]}
+              >
+                <View style={styles.templateChoiceIcon}>
+                  <Clipboard color="#2a3037" size={18} />
+                </View>
+                <View style={styles.templateChoiceText}>
+                  <Text style={styles.templateChoiceTitle}>{translate("从剪贴板剪藏")}</Text>
+                  <Text style={styles.templateChoiceDescription}>{translate("识别剪贴板中的链接或文本并创建笔记")}</Text>
+                </View>
+              </Pressable>
+            ) : null}
           </View>
         </Pressable>
       </Pressable>
@@ -249,7 +270,7 @@ const TemplateRow = ({
   return (
     <Pressable accessibilityRole="button" onPress={onPress} style={styles.templateRow}>
       <View style={styles.templateRowIcon}>
-        <LayoutTemplate color="#047857" size={16} />
+        <LayoutTemplate color="#2a3037" size={16} />
       </View>
       <View style={styles.templateRowText}>
         <View style={styles.templateRowTitleRow}>

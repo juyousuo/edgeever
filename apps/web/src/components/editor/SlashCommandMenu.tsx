@@ -1,10 +1,10 @@
 import { forwardRef, type ComponentType } from "react";
 import { Extension, type Editor, type Range } from "@tiptap/core";
-import { ReactRenderer } from "@tiptap/react";
 import { PluginKey } from "@tiptap/pm/state";
 import Suggestion, { type SuggestionProps } from "@tiptap/suggestion";
 import {
   BetweenHorizontalStart,
+  Bookmark,
   Bot,
   Braces,
   CalendarClock,
@@ -22,6 +22,8 @@ import {
   List,
   ListOrdered,
   ListTodo,
+  Mic,
+  PenTool,
   Pilcrow,
   Quote,
   Sigma,
@@ -36,7 +38,12 @@ import {
   CommandShortcut,
   COMMAND_ITEM_STRONG_SELECTED_CLASS_NAME,
 } from "@/components/ui/command";
-import { useCommandSuggestionMenu, type CommandSuggestionMenuHandle } from "./command-menu-scroll";
+import {
+  createSuggestionPopupRenderer,
+  useCommandSuggestionMenu,
+  type CommandSuggestionMenuHandle,
+} from "./command-menu-scroll";
+import { getPreferredCodeBlockLanguage } from "@/lib/code-block";
 
 export type SlashCommandId =
   | "ai"
@@ -61,8 +68,11 @@ export type SlashCommandId =
   | "current-time"
   | "current-date-time"
   | "attachment"
+  | "voice-recording"
   | "note-link"
-  | "external-link";
+  | "external-link"
+  | "bookmark-card"
+  | "embedded-whiteboard";
 
 type SlashCommandGroup = "suggested" | "basic" | "insert";
 type SlashCommandIcon = ComponentType<{ className?: string }>;
@@ -78,9 +88,11 @@ export type SlashCommandLabels = {
 export type SlashCommandActions = {
   openAi: () => void;
   openAttachmentPicker: () => void;
+  startVoiceRecording: () => void;
   openExternalLinkPicker: () => void;
   openNoteLinkPicker: () => void;
   openMathFormula: (kind: "inline" | "block", range?: { from: number; to: number }) => void;
+  insertEmbeddedWhiteboard: () => void;
 };
 
 export type SlashCommandItem = {
@@ -128,15 +140,35 @@ export const createSlashCommandItems = (labels: SlashCommandLabels): SlashComman
   { id: "inline-math", command: "math", group: "insert", icon: Sigma, label: labels.items["inline-math"], keywords: ["latex", "formula", "katex", "公式", "数学", "数式"] },
   { id: "block-math", command: "equation", group: "insert", icon: Sigma, label: labels.items["block-math"], keywords: ["latex", "formula", "display", "katex", "块级公式", "独立公式", "数式"] },
   { id: "attachment", command: "upload", group: "insert", icon: FileUp, label: labels.items.attachment, keywords: ["file", "attachment", "文件", "上传", "附件"] },
+  { id: "voice-recording", command: "record", group: "insert", icon: Mic, label: labels.items["voice-recording"], keywords: ["audio", "voice", "mic", "microphone", "record", "语音", "录音", "麦克风"] },
   { id: "note-link", command: "note", group: "insert", icon: Link, label: labels.items["note-link"], keywords: ["link", "memo", "card", "reference", "笔记", "引用", "卡片"] },
   { id: "external-link", command: "link", group: "insert", icon: Link, label: labels.items["external-link"], keywords: ["url", "web", "链接", "网址"] },
+  { id: "bookmark-card", command: "bookmark", group: "insert", icon: Bookmark, label: labels.items["bookmark-card"], keywords: ["url", "web", "card", "bookmark", "书签", "卡片", "链接卡片"] },
+  { id: "embedded-whiteboard", command: "draw", group: "insert", icon: PenTool, label: labels.items["embedded-whiteboard"], keywords: ["whiteboard", "draw", "sketch", "canvas", "excalidraw", "手写", "绘图", "画板", "涂鸦", "草图"] },
 ];
+
+const getSearchableValues = (item: SlashCommandItem) => [item.command, item.label, item.id, ...item.keywords];
 
 export const filterSlashCommandItems = (items: SlashCommandItem[], query: string) => {
   const normalizedQuery = query.trim().toLocaleLowerCase();
   if (!normalizedQuery) return items;
-  return items.filter((item) => [item.command, item.label, item.id, ...item.keywords]
+  return items.filter((item) => getSearchableValues(item)
     .some((value) => value.toLocaleLowerCase().includes(normalizedQuery)));
+};
+
+/**
+ * Literal matches first; pinyin is only a fallback, so existing queries keep their results and order.
+ * It needs two Latin letters, as in table search, and loads on demand to stay out of the editor bundle.
+ */
+export const searchSlashCommandItems = async (items: SlashCommandItem[], query: string) => {
+  const matches = filterSlashCommandItems(items, query);
+  const term = query.trim().toLowerCase();
+  if (matches.length || !/[a-z].*[a-z]/u.test(term)) return matches;
+  const pinyin = await import("@/lib/pinyin-search").catch(() => undefined);
+  if (!pinyin) return matches;
+  // Drop spaces so "标题 2" is also found by "bt2".
+  return items.filter((item) => getSearchableValues(item)
+    .some((value) => pinyin.matchPinyin(pinyin.indexText(value.replace(/\s/gu, "")), term).length > 0));
 };
 
 type SlashCommandMenuProps = SuggestionProps<SlashCommandItem, SlashCommandItem> & {
@@ -236,7 +268,7 @@ const runSlashCommand = ({
     case "ordered-list": chain.toggleOrderedList().run(); break;
     case "task-list": chain.toggleTaskList().run(); break;
     case "blockquote": chain.toggleBlockquote().run(); break;
-    case "code-block": chain.setCodeBlock().run(); break;
+    case "code-block": chain.setCodeBlock({ language: getPreferredCodeBlockLanguage() }).run(); break;
     case "divider": chain.setHorizontalRule().run(); break;
     case "fold": chain.setDetails().run(); break;
     case "table": chain.insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(); break;
@@ -255,13 +287,22 @@ const runSlashCommand = ({
       chain.run();
       window.requestAnimationFrame(actions.openAttachmentPicker);
       break;
+    case "voice-recording":
+      chain.run();
+      window.requestAnimationFrame(actions.startVoiceRecording);
+      break;
     case "note-link":
       chain.run();
       window.requestAnimationFrame(actions.openNoteLinkPicker);
       break;
     case "external-link":
+    case "bookmark-card":
       chain.run();
       window.requestAnimationFrame(actions.openExternalLinkPicker);
+      break;
+    case "embedded-whiteboard":
+      chain.run();
+      window.requestAnimationFrame(actions.insertEmbeddedWhiteboard);
       break;
   }
 };
@@ -275,7 +316,6 @@ export const createSlashCommandExtension = ({
 }) => Extension.create({
   name: "edgeeverSlashCommand",
   addProseMirrorPlugins() {
-    const initialItems = createSlashCommandItems(getLabels());
     return [Suggestion<SlashCommandItem, SlashCommandItem>({
       editor: this.editor,
       pluginKey: slashCommandPluginKey,
@@ -284,34 +324,16 @@ export const createSlashCommandExtension = ({
       placement: "bottom-start",
       offset: { mainAxis: 6 },
       decorationClass: "edgeever-slash-command-query",
-      initialItems,
       allow: ({ state, range }) => {
         const position = state.doc.resolve(range.from);
         return this.editor.isEditable && position.parent.type.name === "paragraph";
       },
-      items: ({ query }) => filterSlashCommandItems(createSlashCommandItems(getLabels()), query),
+      // No `initialItems`: they would stay selectable while pinyin loads, so Enter could run an unrelated command.
+      items: ({ query }) => searchSlashCommandItems(createSlashCommandItems(getLabels()), query),
       command: ({ editor, range, props }) => runSlashCommand({ actions, editor, item: props, range }),
-      render: () => {
-        let renderer: ReactRenderer<SlashCommandMenuHandle, SlashCommandMenuProps> | null = null;
-        let unmount: (() => void) | null = null;
-        return {
-          onStart: (props) => {
-            renderer = new ReactRenderer(SlashCommandMenu, {
-              editor: props.editor,
-              props: { ...props, labels: getLabels() },
-            });
-            unmount = props.mount(renderer.element);
-          },
-          onUpdate: (props) => renderer?.updateProps({ ...props, labels: getLabels() }),
-          onKeyDown: (props) => renderer?.ref?.onKeyDown(props) ?? false,
-          onExit: () => {
-            unmount?.();
-            renderer?.destroy();
-            unmount = null;
-            renderer = null;
-          },
-        };
-      },
+      render: createSuggestionPopupRenderer(SlashCommandMenu, () => ({
+        labels: getLabels(),
+      })),
     })];
   },
 });

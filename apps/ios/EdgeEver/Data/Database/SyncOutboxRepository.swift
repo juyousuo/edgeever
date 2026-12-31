@@ -30,8 +30,8 @@ final class SyncOutboxRepository: @unchecked Sendable {
                 sql: """
                 INSERT OR REPLACE INTO mobile_sync_outbox
                   (scope, id, kind, memo_id, status, payload_json, attempt_count, last_error,
-                   next_attempt_at, created_at, updated_at, version)
-                VALUES (?, ?, ?, ?, 'pending', ?, 0, NULL, NULL, ?, ?, ?)
+                   retryable, next_attempt_at, created_at, updated_at, version)
+                VALUES (?, ?, ?, ?, 'pending', ?, 0, NULL, 1, NULL, ?, ?, ?)
                 """,
                 arguments: [scope, id, OutboxKind.memoCreate.rawValue, payload.memoId, payloadJSON, createdAt, now, existingVersion + 1]
             )
@@ -67,7 +67,7 @@ final class SyncOutboxRepository: @unchecked Sendable {
                 try db.execute(
                     sql: """
                     UPDATE mobile_sync_outbox
-                    SET status = 'pending', payload_json = ?, last_error = NULL, next_attempt_at = NULL,
+                    SET status = 'pending', payload_json = ?, last_error = NULL, retryable = 1, next_attempt_at = NULL,
                         updated_at = ?, version = ?
                     WHERE scope = ? AND id = ?
                     """,
@@ -128,8 +128,8 @@ final class SyncOutboxRepository: @unchecked Sendable {
                 sql: """
                 INSERT OR REPLACE INTO mobile_sync_outbox
                   (scope, id, kind, memo_id, status, payload_json, attempt_count, last_error,
-                   next_attempt_at, created_at, updated_at, version)
-                VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, ?, ?, ?)
+                   retryable, next_attempt_at, created_at, updated_at, version)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, 1, NULL, ?, ?, ?)
                 """,
                 arguments: [
                     scope, updateId, OutboxKind.memoUpdate.rawValue, payload.memoId, updateJSON,
@@ -140,20 +140,35 @@ final class SyncOutboxRepository: @unchecked Sendable {
     }
 
     /// Clear backoff so error/conflict items retry immediately (Android force flush).
-    func armImmediateRetry(scope: String) throws {
+    func armImmediateRetry(scope: String, includeNonRetryable: Bool = true) throws {
         try dbQueue.write { db in
-            try db.execute(
-                sql: """
-                UPDATE mobile_sync_outbox
-                SET status = CASE WHEN status IN ('error', 'conflict', 'syncing') THEN 'pending' ELSE status END,
-                    next_attempt_at = NULL,
-                    last_error = CASE WHEN status IN ('error', 'conflict') THEN last_error ELSE last_error END,
-                    updated_at = ?
-                WHERE scope = ?
-                  AND status IN ('pending', 'error', 'syncing', 'conflict')
-                """,
-                arguments: [EdgeEverDate.nowString(), scope]
-            )
+            if includeNonRetryable {
+                try db.execute(
+                    sql: """
+                    UPDATE mobile_sync_outbox
+                    SET status = CASE WHEN status IN ('error', 'conflict', 'syncing') THEN 'pending' ELSE status END,
+                        retryable = 1,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE scope = ?
+                      AND status IN ('pending', 'error', 'syncing', 'conflict')
+                    """,
+                    arguments: [EdgeEverDate.nowString(), scope]
+                )
+            } else {
+                try db.execute(
+                    sql: """
+                    UPDATE mobile_sync_outbox
+                    SET status = CASE WHEN status IN ('error', 'conflict', 'syncing') THEN 'pending' ELSE status END,
+                        next_attempt_at = NULL,
+                        updated_at = ?
+                    WHERE scope = ?
+                      AND status IN ('pending', 'error', 'syncing', 'conflict')
+                      AND (status != 'error' OR retryable = 1)
+                    """,
+                    arguments: [EdgeEverDate.nowString(), scope]
+                )
+            }
         }
     }
 
@@ -185,6 +200,7 @@ final class SyncOutboxRepository: @unchecked Sendable {
                 SELECT * FROM mobile_sync_outbox
                 WHERE scope = ?
                   AND status IN ('pending', 'error', 'syncing', 'conflict')
+                  AND (status != 'error' OR retryable = 1)
                   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
                 ORDER BY created_at ASC
                 """,
@@ -232,43 +248,45 @@ final class SyncOutboxRepository: @unchecked Sendable {
         status: OutboxStatus,
         attemptCount: Int,
         lastError: String?,
+        retryable: Bool = true,
         nextAttemptAt: String?
     ) throws {
         try dbQueue.write { db in
             try db.execute(
                 sql: """
                 UPDATE mobile_sync_outbox
-                SET status = ?, attempt_count = ?, last_error = ?, next_attempt_at = ?, updated_at = ?
+                SET status = ?, attempt_count = ?, last_error = ?, retryable = ?, next_attempt_at = ?, updated_at = ?
                 WHERE scope = ? AND id = ? AND version = ?
                 """,
                 arguments: [
-                    status.rawValue, attemptCount, lastError, nextAttemptAt, EdgeEverDate.nowString(),
+                    status.rawValue, attemptCount, lastError, retryable ? 1 : 0, nextAttemptAt, EdgeEverDate.nowString(),
                     scope, id, expectedVersion,
                 ]
             )
         }
     }
 
-    func promoteCreateToUpdate(scope: String, createId: String, expectedVersion: Int, memo: MemoDetail) throws -> Bool {
+    func promoteCreateToUpdate(scope: String, createId: String, expectedVersion: Int, memo: MemoDetail) throws -> MemoDetail? {
         // If create row still exists at same version, remove it (caller remaps id).
-        // If version advanced (user edited during sync), convert remaining create payload to update.
+        // If version advanced (user edited during sync), convert remaining create payload to update
+        // and return a merged MemoDetail preserving newer local content on the server's id/revision.
         try dbQueue.write { db in
             guard let row = try Row.fetchOne(
                 db,
                 sql: "SELECT * FROM mobile_sync_outbox WHERE scope = ? AND id = ?",
                 arguments: [scope, createId]
-            ) else { return false }
+            ) else { return nil }
 
             let version: Int = row["version"]
             if version == expectedVersion {
                 try db.execute(sql: "DELETE FROM mobile_sync_outbox WHERE scope = ? AND id = ?", arguments: [scope, createId])
-                return true
+                return memo
             }
             // Rebase: convert create → update with new revision base
             guard let createPayload = try? EdgeEverJSON.decoder.decode(
                 MemoCreatePayload.self,
                 from: Data((row["payload_json"] as String).utf8)
-            ) else { return false }
+            ) else { return nil }
             let update = MemoUpdatePayload(
                 memoId: memo.id,
                 expectedRevision: memo.revision,
@@ -292,7 +310,18 @@ final class SyncOutboxRepository: @unchecked Sendable {
                 """,
                 arguments: [scope, updateId, memo.id, json, now, now]
             )
-            return true
+            var merged = memo
+            merged.notebookId = createPayload.notebookId
+            merged.title = createPayload.title
+            merged.contentMarkdown = createPayload.contentMarkdown
+            merged.contentText = createPayload.contentMarkdown
+            merged.excerpt = String(createPayload.contentMarkdown.prefix(160))
+            merged.tags = createPayload.tags
+            merged.updatedAt = (row["updated_at"] as String?) ?? now
+            if let rawJson = createPayload.contentJson, let parsed = try? JSONValue.parse(rawJson) {
+                merged.contentJson = parsed
+            }
+            return merged
         }
     }
 
@@ -348,6 +377,7 @@ final class SyncOutboxRepository: @unchecked Sendable {
             payloadJSON: row["payload_json"],
             attemptCount: row["attempt_count"],
             lastError: row["last_error"],
+            retryable: (row["retryable"] as Int? ?? 1) != 0,
             nextAttemptAt: row["next_attempt_at"],
             createdAt: row["created_at"],
             updatedAt: row["updated_at"],
@@ -357,10 +387,17 @@ final class SyncOutboxRepository: @unchecked Sendable {
 }
 
 enum SyncRetry {
-    static func nextAttemptAt(attemptCount: Int, from date: Date = Date()) -> String {
-        // Exponential-ish backoff: 2^min(attempt,6) seconds
-        let seconds = pow(2.0, Double(min(attemptCount, 6)))
-        let at = date.addingTimeInterval(seconds)
+    static let maxRetryAfterSeconds: Double = 15 * 60
+
+    static func nextAttemptAt(
+        attemptCount: Int,
+        retryAfterSeconds: Int? = nil,
+        from date: Date = Date()
+    ) -> String {
+        // Exponential-ish backoff: 2^min(attempt,6) seconds, honoring server Retry-After when longer.
+        let backoff = pow(2.0, Double(min(attemptCount, 6)))
+        let serverDelay = retryAfterSeconds.map { min(Double(max(0, $0)), maxRetryAfterSeconds) } ?? 0
+        let at = date.addingTimeInterval(max(backoff, serverDelay))
         return ISO8601DateFormatter.edgeEver.string(from: at)
     }
 }

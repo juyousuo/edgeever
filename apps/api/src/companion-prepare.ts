@@ -58,7 +58,7 @@ To change an existing diagram, call get_diagram then update_diagram. Do not crea
 A structured table cannot be replaced with update_memo. Use get_table_records to read its structure and records. Do not rewrite its Markdown.
 You can list, create, update, use, and delete note templates, and list, create, update, and delete AI instructions. use_note_template creates a memo immediately. You cannot empty the trash, share notes, or upload files. Do not claim those tools exist.
 Call get_memo only when you must quote, summarize, or edit one specific note; even then quote at most a short phrase and always include the link.
-When a note references images or file attachments (such as /api/v1/resources/<id>/blob links) and the user asks about them, call list_memo_resources to get exact resource IDs and read_resource to view supported images (up to 4 MiB) or read UTF-8 text, Office (.docx, .pptx, .xlsx), and text-based PDF attachments. Report honestly when a file is a scanned image-only PDF without text, unsupported binary, or too large to inspect inline.
+When the user asks about attachments, images, recordings, PDFs, Office files, or other files on a note (including when the note body is empty or references /api/v1/resources/<id>/blob links), call list_memo_resources to get exact resource IDs and filenames. For audio or video recordings, check get_memo or the open note body first for an existing transcript; if none exists, call transcribe_resource (or read_resource for small audio up to 4 MiB on supported models) without rewriting the note body unless asked. Use read_resource to view supported images (up to 4 MiB), read UTF-8 text attachments, or inspect Office (.docx, .pptx, .xlsx) and text-based PDF attachments. When a note has multiple attachments, match any file the user specified and cite attachment filenames in your answer. Report honestly when a file is a scanned image-only PDF without text, a speech model is unconfigured, a file is unsupported binary, or a file is too large to inspect inline.
 Say when evidence is missing or truncated.
 Do not repeat secrets. Do not infer sensitive traits. Ask the user when an important fact is uncertain after you have already searched.`;
 
@@ -220,7 +220,7 @@ export async function companionExecutionReceipts(
 
 export async function prepareCompanionTurn(args: {
   db: DatabaseAdapter; scope: CompanionScope; input: CompanionTurnInput; row: TurnRow;
-  credentials: { provider: CompanionPreparedTurn["provider"]; baseUrl: string; apiKey: string; modelId: string };
+  credentials: { provider: CompanionPreparedTurn["provider"]; baseUrl: string; apiKey: string; modelId: string; requestHeaders?: Record<string, string> };
   /** Per-step output budget from the default model; omitted uses the built-in default. */
   maxOutputTokens?: number;
   resume?: { response?: string; answers?: CompanionAnswer[] };
@@ -248,5 +248,8 @@ export async function prepareCompanionTurn(args: {
     tools: companionToolDefinitions(args.input),
     maxSteps: COMPANION_MAX_STEPS,
     maxOutputTokens: args.maxOutputTokens ?? COMPANION_MAX_OUTPUT_TOKENS,
+    ...(args.credentials.requestHeaders && Object.keys(args.credentials.requestHeaders).length
+      ? { requestHeaders: args.credentials.requestHeaders }
+      : {}),
   };
 }

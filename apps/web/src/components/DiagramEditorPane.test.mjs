@@ -2,7 +2,40 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { readGlobalsCss } from "../styles/read-globals-css.mjs";
 
-const source = readFileSync(new URL("./DiagramEditorPane.tsx", import.meta.url), "utf8");
+const paneSource = readFileSync(new URL("./DiagramEditorPane.tsx", import.meta.url), "utf8");
+const architectureLibrarySource = readFileSync(new URL("./diagram/architecture-library.tsx", import.meta.url), "utf8");
+const viewportSource = readFileSync(new URL("./diagram/diagram-viewport.ts", import.meta.url), "utf8");
+const graphCellsSource = readFileSync(new URL("./diagram/diagram-graph-cells.ts", import.meta.url), "utf8");
+const graphOpsSource = readFileSync(new URL("./diagram/diagram-graph-operations.ts", import.meta.url), "utf8");
+const mindMapImagesSource = readFileSync(new URL("./diagram/useDiagramMindMapImages.ts", import.meta.url), "utf8");
+const overlaysSource = readFileSync(new URL("./diagram/DiagramCanvasOverlays.tsx", import.meta.url), "utf8");
+const graphLifecycleSource = readFileSync(new URL("./diagram/useDiagramGraphLifecycle.ts", import.meta.url), "utf8");
+const graphActionsSource = readFileSync(new URL("./diagram/useDiagramGraphActions.ts", import.meta.url), "utf8");
+const outlineExportSource = readFileSync(new URL("./diagram/useDiagramOutlineAndExport.ts", import.meta.url), "utf8");
+const persistenceSource = readFileSync(new URL("./diagram/useDiagramPersistence.ts", import.meta.url), "utf8");
+const headerSource = readFileSync(new URL("./diagram/DiagramEditorHeader.tsx", import.meta.url), "utf8");
+const selectionEditorSource = readFileSync(new URL("./diagram/DiagramToolbarSelectionEditor.tsx", import.meta.url), "utf8");
+const dialogsSource = readFileSync(new URL("./diagram/DiagramEditorDialogs.tsx", import.meta.url), "utf8");
+const nodeEditingSource = readFileSync(new URL("./diagram/useDiagramNodeEditing.ts", import.meta.url), "utf8");
+const searchSource = readFileSync(new URL("./diagram/useDiagramSearch.ts", import.meta.url), "utf8");
+const source = [
+  paneSource,
+  architectureLibrarySource,
+  viewportSource,
+  graphCellsSource,
+  graphOpsSource,
+  mindMapImagesSource,
+  overlaysSource,
+  graphLifecycleSource,
+  graphActionsSource,
+  outlineExportSource,
+  persistenceSource,
+  headerSource,
+  selectionEditorSource,
+  dialogsSource,
+  nodeEditingSource,
+  searchSource,
+].join("\n");
 const toolbarSource = readFileSync(new URL("./DiagramToolbar.tsx", import.meta.url), "utf8");
 const topRowLeadingSource = readFileSync(new URL("./MemoEditorTopRowLeading.tsx", import.meta.url), "utf8");
 const globalStyles = readGlobalsCss();
@@ -51,9 +84,9 @@ describe("diagram editor keyboard workflow", () => {
     expect(source).toContain("disableAutoResize()");
     expect(source).toContain("enableAutoResize()");
     expect(source).toContain("scroller.updateScroller()");
-    const settleHelper = source.slice(
-      source.indexOf("const suspendScrollerAutoResize"),
-      source.indexOf("const nodeEditorState"),
+    const settleHelper = viewportSource.slice(
+      viewportSource.indexOf("export const suspendScrollerAutoResize"),
+      viewportSource.indexOf("export const revealDiagramNode"),
     );
     expect(settleHelper.indexOf("ensureDiagramPaperContainsNodes(graph)")).toBeGreaterThan(
       settleHelper.indexOf("scroller.updateScroller()"),
@@ -84,7 +117,7 @@ describe("diagram editor keyboard workflow", () => {
   });
 
   test("continues from text editing into the flowchart node picker", () => {
-    expect(source).toContain('else if (document.kind === "flowchart") openFlowQuickCreateRef.current(editedNode)');
+    expect(overlaysSource).toContain('else if (documentKind === "flowchart") openFlowQuickCreateRef.current(editedNode)');
   });
 });
 
@@ -136,7 +169,8 @@ describe("diagram editor canvas surface", () => {
     expect(source).not.toContain("onOpenPreviousMemo");
     expect(source).not.toContain("onOpenNextMemo");
     expect(source).toContain("<MemoEditorHeaderActions");
-    expect(source).toContain("onSearch={openSearch}");
+    expect(paneSource).toContain("onOpenSearch={openSearch}");
+    expect(headerSource).toContain("onSearch={onOpenSearch}");
     expect(source).toContain("<EditorNoteSearchBar");
     expect(source).toContain('t("editor.versionHistory")');
     expect(source).toContain('"sharing.afterSync" : "sharing.action"');
@@ -327,6 +361,39 @@ describe("diagram editor canvas surface", () => {
     expect(globalStyles).toContain('[data-diagram-kind="architecture"] .x6-port-body');
   });
 
+  test("supports manual resizing of architecture components and boundaries while keeping ports accessible", () => {
+    expect(source).toContain("new Transform({");
+    expect(source).toContain('orthogonal: (node) => node.getData<NodeData>()?.shape === "boundary"');
+    expect(source).toContain("clampArchitectureBoundaryRect");
+    expect(source).toContain('graph.on("node:resizing"');
+    expect(source).toContain('graph.on("node:resized"');
+    expect(source).toContain('data-node-editing={nodeEditor ? "true" : undefined}');
+    expect(globalStyles).toContain(".x6-widget-transform-resize");
+  });
+
+  test("supports manual boundary embedding on drag and explicit boundary assignment in toolbar", () => {
+    expect(source).toContain("findArchitectureContainingBoundary");
+    expect(source).toContain("clampNodeInsideArchitectureBoundary");
+    expect(source).toContain('graph.on("node:change:parent"');
+    expect(source).toContain('graph.on("node:embedded"');
+    expect(source).toContain("assignSelectedParentBoundary");
+    expect(source).toContain('t("diagram.boundaryMembership")');
+    expect(source).toContain('t("diagram.detachFromBoundary")');
+  });
+
+  test("provides edge style, alignment, custom color, and multi-shape grouping tools in toolbar", () => {
+    expect(source).toContain("updateSelectedEdgeStyle");
+    expect(source).toContain('t("diagram.edgeKind")');
+    expect(source).toContain('t("diagram.edgeBidirectional")');
+    expect(source).toContain("alignSelectedNodes");
+    expect(source).toContain("distributeSelectedNodes");
+    expect(source).toContain("updateSelectedNodesColor");
+    expect(source).toContain("ARCHITECTURE_NODE_COLOR_PRESETS");
+    expect(source).toContain("groupSelectedNodes");
+    expect(source).toContain("ungroupSelectedNodes");
+    expect(source).toContain('graph.on("node:change:position"');
+  });
+
   test("organizes architecture resources in a searchable category library", () => {
     expect(source).toContain("ARCHITECTURE_LIBRARY_CATEGORIES");
     expect(source).toContain('onPointerEnter={() => setOpen(true)}');
@@ -355,7 +422,7 @@ describe("diagram editor canvas surface", () => {
     expect(source).toContain('options.label ??');
     expect(source).toContain('resourceIcon: architectureResourceIcon(item)');
     expect(source).toContain('...(data?.resourceIcon ? { resourceIcon: data.resourceIcon } : {})');
-    expect(source).toContain('architectureNodeVisual(node.shape, appearance, size, node.resourceIcon)');
+    expect(source).toContain('architectureNodeVisual(node.shape, appearance, size, node.resourceIcon, node.color)');
     expect(source).toContain('labelKey: "diagram.architectureResources.gpu"');
     expect(source).toContain('labelKey: "diagram.architectureResources.cpu"');
     expect(source).toContain('labelKey: "diagram.architectureResources.memory"');
@@ -434,28 +501,37 @@ describe("diagram editor canvas surface", () => {
     expect(source).toContain('w-[330px] max-w-[calc(100%-24px)]');
     expect(source).toContain('min-w-0 flex-col gap-1 whitespace-nowrap px-2 text-xs');
     expect(source).toContain('t("diagram.quickCreateTitle")');
-    expect(source).toContain('createConnectedFlowNode("process")');
-    expect(source).toContain('createConnectedFlowNode("decision")');
-    expect(source).toContain('createConnectedFlowNode("terminator")');
+    expect(overlaysSource).toContain('onCreateConnectedFlowNode("process")');
+    expect(overlaysSource).toContain('onCreateConnectedFlowNode("decision")');
+    expect(overlaysSource).toContain('onCreateConnectedFlowNode("terminator")');
     expect(source).toContain("draftEdgeId: edge.id");
     expect(source).toContain("removeFlowDraftEdge");
     expect(source).toContain('addEventListener("pointerdown", handleFlowPointerDown, true)');
     expect(source).toContain('addEventListener("pointerup", handleFlowPointerUp, true)');
+    expect(source).toContain("edgeConnectHandledSeq += 1");
+    expect(source).toContain("edgeConnectHandledSeq !== seqAtPointerUp");
+    expect(source).toContain("setFlowConnectingPortsVisible(graph");
+    expect(source).toContain("restoreSelectedFlowPorts()");
+    expect(source).toContain("graph.localToClient(point)");
+    expect(overlaysSource).toContain("focus({ preventScroll: true })");
+    expect(overlaysSource).not.toContain("<Button autoFocus");
     expect(source).toContain("graph.clientToLocal(clientPoint)");
     expect(source).toContain('graph.startBatch("quick-create")');
   });
 
   test("keeps notebook and tags on the title row above the diagram toolbar", () => {
-    const topRow = source.indexOf('cn(MEMO_EDITOR_TOP_ROW_CLASS_NAME, "border-b-0")');
-    const metadata = source.indexOf("<MemoEditorMetadataRow");
-    const status = source.indexOf("ref={setHeaderStatusCluster}");
-    const headerEnd = source.indexOf("</header>");
-    const toolbar = source.indexOf("<DiagramToolbar\n");
+    const topRow = headerSource.indexOf('cn(MEMO_EDITOR_TOP_ROW_CLASS_NAME, "border-b-0")');
+    const metadata = headerSource.indexOf("<MemoEditorMetadataRow");
+    const status = headerSource.indexOf("ref={setHeaderStatusCluster}");
+    const headerEnd = headerSource.indexOf("</header>");
+    const headerTag = paneSource.indexOf("<DiagramEditorHeader");
+    const toolbar = paneSource.indexOf("<DiagramToolbar\n");
     expect(topRow).toBeGreaterThan(-1);
     expect(metadata).toBeGreaterThan(topRow);
     expect(status).toBeGreaterThan(metadata);
     expect(headerEnd).toBeGreaterThan(status);
-    expect(toolbar).toBeGreaterThan(headerEnd);
+    expect(headerTag).toBeGreaterThan(-1);
+    expect(toolbar).toBeGreaterThan(headerTag);
     expect(source).toContain("rowClassName={MEMO_EDITOR_METADATA_ROW_CLASS_NAME}");
     expect(source).toContain("nextTitleStatusClearance");
     expect(source).toContain('cn(MEMO_EDITOR_TOP_ROW_CLASS_NAME, "border-b-0")');

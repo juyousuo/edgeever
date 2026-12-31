@@ -1,10 +1,15 @@
 export const noteImportDe = {
   "destinationLoadFailed": "Die Zielnotizbücher konnten nicht geladen werden.",
-  "importNotes": "Notizen importieren",
+  "importNotes": "Aus Dateien oder Apps importieren",
   "sourceType": "Quelle",
   "fileSources": "Lokale Dateien",
   "appSources": "Notiz-Apps",
   "markdownImport": "Markdown importieren",
+  "yuqueHint": "Einen Yuque-Export (.lakebook) auswählen.",
+  "yuqueScope": "{{skipped}} übersprungen. {{external}} externe Links oder Ressourcen bleiben abhängig von der Quelle.",
+  "yuqueSheets": "Blattwerte importieren ({{selected}}/{{total}} ausgewählt)",
+  "yuqueLoss": "Nicht ausgewählte Blätter werden übersprungen. Die erste Zeile bleibt erhalten. Formate, verbundene Zellen, Einheiten und Auswahlregeln gehen verloren. Formeln werden weder importiert noch neu berechnet. Gespeicherte Ergebnisse können veraltet sein. Fehlende, fehlerhafte oder nicht unterstützte Werte bleiben leer.",
+  "yuqueValues": "{{rows}} Zeilen × {{columns}} Spalten · Formeln {{formulas}} · Fehlend oder fehlerhaft {{missing}} · Nicht unterstützt {{unsupported}}",
   "docxHint": "Eine oder mehrere .docx-Dateien auswählen. Jede Datei wird zu einer bearbeitbaren Notiz mit Überschriften, Text, eingebetteten Bildern und einfachen Tabellen. Komplexe Layouts können sich ändern.",
   "pptxHint": "Eine oder mehrere .pptx-Dateien auswählen. Jede Präsentation wird zu einer bearbeitbaren Notiz nach Folien mit Überschriften, Listen, Tabellen, eingebetteten Bildern und Sprechernotizen.",
   "pdfHint": "Eine oder mehrere textbasierte .pdf-Dateien auswählen. Jede Datei wird zu einer bearbeitbaren Notiz nach Seiten. Gescannte PDFs ohne Textebene werden nicht per OCR konvertiert.",
@@ -53,6 +58,10 @@ export const noteImportDe = {
   "siyuanHint": "Markdown mit assets exportieren. .sy-Sicherungen werden nicht unterstützt; Blockverweise werden nicht rekonstruiert.",
   "flomoHint": "Jeder neue Import erstellt neue Notizen, auch aus derselben ZIP. Zeiten verwenden die Systemzeitzone.",
   "issues": {
+    "yuqueUnsupported": "Nicht unterstützten Eintrag übersprungen.",
+    "yuqueNoBody": "Kein veröffentlichter Inhalt. Übersprungen.",
+    "yuqueInvalidSheet": "Blatt ohne Daten, mit unbekanntem Format oder über dem Limit übersprungen.",
+    "yuqueCards": "Einige Inhalte oder Formate gehen verloren.",
     "invalidDocx": "Das Word-Dokument ist nicht lesbar. Auf Schäden oder Verschlüsselung prüfen und als .docx speichern.",
     "invalidDocxImage": "Ein eingebettetes Bild ist nicht lesbar. Bild prüfen oder in PNG, JPEG, GIF, WebP oder AVIF konvertieren.",
     "docxExternalImage": "Externe Bilder werden ausgelassen. Um sie zu übernehmen, zuerst in Word einbetten.",
@@ -73,6 +82,7 @@ export const noteImportDe = {
     "duplicatePath": "Das Archiv enthält doppelte Pfade.",
     "symlink": "Symbolische Links und spezielle Dateien können nicht importiert werden.",
     "invalidProperties": "Die Notizeigenschaften können nicht analysiert werden.",
+    "skippedInvalidProperties": "Diese Datei wurde übersprungen, da ihr YAML-Frontmatter nicht geparst werden konnte.",
     "conflictingTimes": "Zwei Eigenschaften geben unterschiedliche Zeitpunkte an.",
     "invalidTime": "Die ursprüngliche Zeitangabe ist ungültig oder enthält keine Zeitzone; sie wird als Quelltext beibehalten.",
     "missingTimes": "Ursprüngliche Zeitstempel fehlen; für fehlende Felder wird der Importzeitpunkt verwendet.",
@@ -95,6 +105,7 @@ export const noteImportDe = {
     "invalidArchive": "Das Archiv kann nicht vollständig gelesen werden."
   },
   "errors": {
+    "invalidLakebook": "Eine vollständige .lakebook-Datei auswählen und das Inhaltsverzeichnis prüfen.",
     "chooseSingleMarkdownSource": "Wähle eine Markdown-Datei oder einen Ordner.",
     "chooseMarkdownDestination": "Wähle ein Zielnotizbuch.",
     "preflightErrors": "Behebe die Vorprüfungsfehler vor dem Importieren.",
