@@ -2,16 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObjec
 import type { QueryClient } from "@tanstack/react-query";
 import type { Editor } from "@tiptap/react";
 import type { TFunction } from "i18next";
-import { isPdfAttachment, resolveResourceUploadMimeType, type MemoDetail } from "@edgeever/shared";
+import { getResourceIdFromUrl, isPdfAttachment, resolveResourceUploadMimeType, type MemoDetail } from "@edgeever/shared";
 import { NEW_IMAGE_WIDTH_PERCENT } from "@edgeever/shared/image-display";
 import { MAX_SINGLE_REQUEST_UPLOAD_BYTES, type ResourceUploadProgressOptions } from "@/lib/api";
 import { formatTransferBytes, isDesktopResourceRuntime, stageDesktopResource, toDesktopResourceUrl } from "@/lib/desktop-resources";
 import { createFileBatchQueue, processFileUploadBatch } from "@/lib/file-batch";
-import { compressImageForUpload } from "@/lib/image-compression";
-import { resourceToMarkdown } from "@/lib/markdown-resource-paste";
-import { activeExternalImageHost, uploadImageWithPicGo, type BrowserImgBedFailureChoice } from "@/lib/picgo";
+import type { BrowserImgBedFailureChoice } from "@/lib/picgo";
 import type { EdgeEverRepository } from "@/lib/repository";
-import { insertUploadedResources } from "@/lib/resource-insertion";
 import {
   clampResourceInsertionTarget,
   clearNodeSelectionAtDocumentEnd,
@@ -33,6 +30,21 @@ import {
 import { pruneImageUploadPreviews, registerImageUploadPreview } from "./image-upload-preview";
 
 export type EditorImageUploadState = "idle" | "compressing" | "uploading" | "error";
+
+export type InsertedEditorResource = {
+  memoId: string;
+  url: string;
+  resourceId: string | null;
+  filename: string;
+  mimeType: string;
+  kind: string;
+  file: File;
+};
+
+export type InsertResourceFilesOptions = {
+  onInserted?: (inserted: InsertedEditorResource[]) => void;
+  onSettled?: (insertedCount: number) => void;
+};
 
 type UseEditorResourceUploadOptions = {
   repository: EdgeEverRepository;
@@ -102,11 +114,12 @@ export const useEditorResourceUpload = ({
     if (mimeType !== uploadFile.type) {
       uploadFile = new File([uploadFile], uploadFile.name, { type: mimeType, lastModified: uploadFile.lastModified });
     }
-    const imageHost = isImage ? activeExternalImageHost() : null;
-    if (imageHost) {
+    const picgoModule = isImage ? await import("@/lib/picgo") : null;
+    const imageHost = picgoModule ? picgoModule.activeExternalImageHost() : null;
+    if (imageHost && picgoModule) {
       const instanceKey = editorInstanceMemoIdentityRef.current.instanceKey;
       const failure = imageHost === "imgbed" ? "settings.picgo.imgbed" : "settings.picgo";
-      const external = await uploadImageWithPicGo(uploadFile, {
+      const external = await picgoModule.uploadImageWithPicGo(uploadFile, {
         title: t(`${failure}.failedTitle`),
         message: t(`${failure}.failedMessage`),
         retry: t("settings.picgo.retry"),
@@ -123,7 +136,7 @@ export const useEditorResourceUpload = ({
       }
       if (external) return external;
     }
-    if (isDesktopResourceRuntime() && uploadFile.size > MAX_SINGLE_REQUEST_UPLOAD_BYTES) {
+    if (isDesktopResourceRuntime() && (uploadFile.size > MAX_SINGLE_REQUEST_UPLOAD_BYTES || targetMemoId.startsWith("memo_local_"))) {
       const staged = await stageDesktopResource(targetMemoId, uploadFile);
       if (staged) {
         return {
@@ -169,7 +182,11 @@ export const useEditorResourceUpload = ({
     }
   }, [chooseImgBedFailure, editorInstanceMemoIdentityRef, memoRef, repository, t]);
 
-  const insertResourceFiles = useCallback((files: File[], dropPosition?: number) => {
+  const insertResourceFiles = useCallback((
+    files: File[],
+    dropPosition?: number,
+    options?: InsertResourceFilesOptions,
+  ) => {
     const currentMemo = memoRef.current;
     const currentEditor = editorRef.current;
 
@@ -201,6 +218,7 @@ export const useEditorResourceUpload = ({
     void resourceInsertionLimit(async () => {
       let resumeDesktopSync: (() => void) | null = null;
       let stopTrackingInsertion: (() => void) | undefined;
+      let insertedCount = 0;
       try {
         // A new desktop note can receive its durable ID while a file is being
         // staged. Keep the note ID and staged resource together until the
@@ -235,7 +253,9 @@ export const useEditorResourceUpload = ({
             );
           }
           setImageUploadState(shouldCompress ? "compressing" : "uploading");
-          const preparedFile = shouldCompress ? (await compressImageForUpload(file)).file : file;
+          const preparedFile = shouldCompress
+            ? (await (await import("@/lib/image-compression")).compressImageForUpload(file)).file
+            : file;
           if (placeholder) {
             updateImageUploadPlaceholder(
               editorRef.current,
@@ -358,6 +378,7 @@ export const useEditorResourceUpload = ({
             interactionVersionAtRequest,
             editorCanvasInteractionVersionRef.current,
           );
+          const { insertUploadedResources } = await import("@/lib/resource-insertion");
           const insertion = activeEditor.chain();
           if (updateSelection) {
             insertion.focus();
@@ -386,6 +407,17 @@ export const useEditorResourceUpload = ({
           }
           await persistResourceInsertionDraftRef.current();
           if (!hasUnsavedChangesRef.current) markDirtyStatus();
+          const insertedResources = successfulResults.map(({ file, value: resource }) => ({
+            memoId: activeMemoId,
+            url: resource.url,
+            resourceId: getResourceIdFromUrl(resource.url),
+            filename: resource.filename || file.name,
+            mimeType: resource.mimeType || file.type || "",
+            kind: resource.kind,
+            file,
+          }));
+          insertedCount = insertedResources.length;
+          options?.onInserted?.(insertedResources);
         }
 
         const failures = results.filter((result) => result.status === "rejected");
@@ -404,6 +436,7 @@ export const useEditorResourceUpload = ({
           removeImageUploadPlaceholder(placeholderEditor, placeholder);
         });
         if (isEditorReady(placeholderEditor)) pruneImageUploadPreviews(placeholderEditor, placeholderEditor.state.doc);
+        options?.onSettled?.(insertedCount);
       }
     });
     return true;
@@ -433,6 +466,7 @@ export const useEditorResourceUpload = ({
       const shouldCompress = SUPPORTED_PASTE_IMAGE_TYPES.has(resolveResourceUploadMimeType(file.name, file.type)) && imageCompressionEnabledRef.current;
       if (!shouldCompress) return file;
       setImageUploadState("compressing");
+      const { compressImageForUpload } = await import("@/lib/image-compression");
       return (await compressImageForUpload(file)).file;
     }, async (uploadFile, file) => {
       if (memoRef.current?.id !== targetMemoId) throw new Error("The active note changed during upload");
@@ -445,8 +479,10 @@ export const useEditorResourceUpload = ({
     const failed = results.some((result) => result.status === "rejected");
     setImageUploadState(failed ? "error" : "idle");
     if (failed) window.setTimeout(() => setImageUploadState("idle"), 2200);
-    return results
-      .filter((result) => result.status === "fulfilled")
+    const fulfilled = results.filter((result) => result.status === "fulfilled");
+    if (fulfilled.length === 0) return "";
+    const { resourceToMarkdown } = await import("@/lib/markdown-resource-paste");
+    return fulfilled
       .map((result) => resourceToMarkdown(result.value, result.file.name))
       .join("\n\n");
   }, [effectiveReadOnly, imageCompressionEnabledRef, memoRef, queryClient, uploadEditorResource]);

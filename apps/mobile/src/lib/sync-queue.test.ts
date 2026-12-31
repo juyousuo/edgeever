@@ -202,7 +202,12 @@ test("promotes an edit made while an offline create is syncing", async () => {
       return createResponse.then((memo) => ({ memo }));
     },
   };
-  const sync = syncMobileQueuedChanges(client as never, scope);
+  let syncedMemo: MemoDetail | null = null;
+  const sync = syncMobileQueuedChanges(client as never, scope, {
+    onSynced: (memo) => {
+      syncedMemo = memo;
+    },
+  });
   await createStarted;
   await queueMobileMemoUpdate(scope, {
     ...basePayload,
@@ -218,6 +223,13 @@ test("promotes an edit made while an offline create is syncing", async () => {
   expect(queued?.memoId).toBe("memo-remote");
   expect(queued?.payload.title).toBe("Newest");
   expect(queued?.payload.expectedContentHash).toBe("hash-remote");
+  expect(syncedMemo).toMatchObject({
+    id: "memo-remote",
+    revision: 0,
+    contentHash: "hash-remote",
+    title: "Newest",
+    contentMarkdown: "newest",
+  });
 });
 
 test("cancels queue items for a memo", async () => {
@@ -331,6 +343,53 @@ test("soft-deletes the remote orphan when an offline create is cancelled mid-syn
 
   expect(deletedMemoIds).toEqual(["memo-remote"]);
   expect(await listMobileSyncQueueItems(scope)).toHaveLength(0);
+});
+
+test("forwards contentJson for queued memo creates and updates", async () => {
+  const scope = "https://one.example";
+  const richDoc = {
+    type: "doc" as const,
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "A" }] },
+      { type: "paragraph" },
+      { type: "paragraph", content: [{ type: "text", text: "B" }] },
+    ],
+  };
+
+  await queueMobileMemoCreate(scope, {
+    memoId: "local:rich",
+    title: "Rich",
+    contentJson: richDoc,
+    contentMarkdown: "A\n\n\nB",
+    notebookId: "notebook-1",
+    tags: [],
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+  await queueMobileMemoUpdate(scope, {
+    ...basePayload,
+    contentJson: richDoc,
+    contentMarkdown: "A\n\n\nB",
+  });
+
+  const sentCreates: unknown[] = [];
+  const sentUpdates: unknown[] = [];
+  const result = await syncMobileQueuedChanges({
+    createMemo: async (payload: unknown) => {
+      sentCreates.push(payload);
+      return { memo: createMemo({ id: "memo-created", contentJson: richDoc, contentMarkdown: "A\n\n\nB" }) };
+    },
+    createMemoEditSession: async () => ({
+      editSession: { id: "edit-1", baseRevision: 1, baseContentHash: "hash-1" },
+    }),
+    updateMemo: async (_id: string, payload: unknown) => {
+      sentUpdates.push(payload);
+      return { memo: createMemo({ revision: 2, contentHash: "hash-2", contentJson: richDoc, contentMarkdown: "A\n\n\nB" }) };
+    },
+  } as never, scope);
+
+  expect(result.synced).toBe(2);
+  expect((sentCreates[0] as { contentJson?: unknown }).contentJson).toEqual(richDoc);
+  expect((sentUpdates[0] as { contentJson?: unknown }).contentJson).toEqual(richDoc);
 });
 
 const createMemo = (overrides: Partial<MemoDetail> = {}): MemoDetail => ({

@@ -1,0 +1,17 @@
+---
+import PricingPage from "@/components/pricing-page.astro";
+import { buildPricingMetaDescription, getCloudPricingSnapshot } from "@/data/cloud-pricing";
+import { CANONICAL_CONTENT_LOCALES } from "@/data/seo";
+import Layout from "@/layouts/Layout.astro";
+
+const pricingSnapshot = await getCloudPricingSnapshot();
+const description = buildPricingMetaDescription("zh-CN", pricingSnapshot);
+---
+
+<Layout
+  title="价格与官方托管云"
+  description={description}
+  alternateLocales={CANONICAL_CONTENT_LOCALES}
+>
+  <PricingPage locale="zh-CN" />
+</Layout>

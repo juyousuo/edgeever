@@ -163,13 +163,13 @@ export const restoreJsonMemos = async (
     if (table) snapshots.push(table);
     const active = snapshots.length ? await readActiveTableStorage(db, workspaceId, memo.id) : null;
     const shared = active ? await new SharedTableStore(db).planMemoSnapshotRestore(workspaceId, memo.id, active.run_id, snapshots) : null;
-    const stored = shared && table ? compactSharedMemo(table) : {
+    const stored = shared && table ? compactSharedMemo(shared.headers.at(-1)!) : {
       content_json: JSON.stringify(contentJson), content_markdown: contentMarkdown, content_text: contentText,
     };
     const reference = shared && table ? shared.revisions.at(-1)! : null;
     let tableRevisionIndex = 0;
     const revisionStatements = historical.map(({ revision, doc, markdown, table: historicalTable }) => {
-      const stored = shared && historicalTable ? compactSharedMemo(historicalTable) : {
+      const stored = shared && historicalTable ? compactSharedMemo(shared.headers[tableRevisionIndex]!) : {
         content_json: JSON.stringify(doc), content_markdown: markdown, content_text: docToText(doc),
       };
       const reference = shared && historicalTable ? shared.revisions[tableRevisionIndex++] : null;
@@ -187,9 +187,10 @@ export const restoreJsonMemos = async (
         `INSERT INTO memos (
           id, workspace_id, notebook_id, title, excerpt, tags_json, is_pinned, is_archived, is_deleted,
           source_memo_ids, merge_source_count, merged_into_memo_id,
-          created_by, updated_by, created_at, updated_at, deleted_at, row_table_id, row_record_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'restore', 'restore', ?, ?, NULL, ?, ?)
+          created_by, updated_by, created_at, updated_at, deleted_at, row_table_id, row_record_id, page_notebook_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'restore', 'restore', ?, ?, NULL, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
+          page_notebook_id = excluded.page_notebook_id,
           row_table_id = excluded.row_table_id,
           row_record_id = excluded.row_record_id,
           notebook_id = excluded.notebook_id,
@@ -220,6 +221,7 @@ export const restoreJsonMemos = async (
         memo.updatedAt,
         memo.rowPage?.tableId ?? null,
         memo.rowPage?.recordId ?? null,
+        memo.pageNotebookId ?? null,
       ),
       db.prepare(
         `INSERT INTO memo_contents (

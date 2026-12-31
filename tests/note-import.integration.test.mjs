@@ -14,6 +14,9 @@ import { SpreadsheetSession } from "../apps/web/src/lib/note-import/spreadsheet-
 import { executeNoteImport } from "../apps/web/src/lib/note-import/execute.ts";
 import { convertImportEnml } from "../apps/web/src/lib/note-import/enml.ts";
 import { invalidImportResourceSize } from "../packages/shared/src/note-import/metadata.ts";
+import { scanYuque } from "../apps/web/src/lib/note-import/yuque.ts";
+import { TABLE_FIELD_LIMIT, TABLE_RECORD_LIMIT } from "@edgeever/shared/table";
+import { lakebookFixture } from "./fixtures/note-import/yuque.mjs";
 
 const directories = [];
 const servers = [];
@@ -62,6 +65,93 @@ const target = async () => {
   await client.getImportCapabilities();
   return { client, db, env, intercept: (fn) => { intercept = fn; } };
 };
+
+const previewYuque = async (files, selected = []) => {
+  const index = new MemoryImportIndex();
+  const { session, summary } = await scanYuque(files, index, crypto.randomUUID(), selected, new AbortController().signal, () => {});
+  return { reader: session, index, summary };
+};
+
+test("Yuque rejects a broken tree and allows selection in a sheet-only book", async () => {
+  await expect(previewYuque(await lakebookFixture("broken"))).rejects.toThrow("invalidLakebook");
+  const files = await lakebookFixture("sheets");
+  const off = await previewYuque(files);
+  expect(off.summary).toMatchObject({ notes: 0, errors: 0 });
+  const [first, second] = off.summary.yuque.sheets;
+  const on = await previewYuque(files, [second.path]);
+  expect(on.summary).toMatchObject({ notes: 1, errors: 0 });
+  expect((await on.index.page("note")).map(n => n.title)).toEqual(["Inventory · Summary"]);
+  expect(first).toMatchObject({ rows: 5, columns: 3, formulas: 5, missing: 2, unsupported: 1, selected: false });
+});
+
+test("Yuque keeps conflicting directory names separate and resolves only the intended root-relative links", async () => {
+  const { index, summary } = await previewYuque(await lakebookFixture("names"));
+  expect(summary).toMatchObject({ errors: 0, notes: 2, resources: 2 });
+  const [first, child] = await index.page("note");
+  expect(first.title).toBe("A: Notes");
+  expect(child.notebookKey).toBe("Sample/.git/A: Notes");
+  expect(summary.yuque.sheets[0].path).toStartWith(".git/A: Notes (2)/");
+  expect(first.references.filter(r => r.noteKey).map(r => r.noteKey)).toEqual([child.key]);
+  expect(child.references[0].noteKey).toBe(first.key);
+});
+
+test("Yuque previews sparse values at the table boundary and skips oversized siblings", async () => {
+  const { summary } = await previewYuque(await lakebookFixture("limits"));
+  expect(summary.yuque.sheets).toHaveLength(1);
+  expect(summary.yuque.sheets[0]).toMatchObject({ rows: TABLE_RECORD_LIMIT, columns: TABLE_FIELD_LIMIT, selected: false });
+  expect(summary.yuque.skipped).toBe(3);
+});
+
+test("Yuque preserves trailing missing formula positions and skips sheets without usable values", async () => {
+  const { summary } = await previewYuque(await lakebookFixture("tail"));
+  expect(summary.yuque.sheets).toHaveLength(1);
+  expect(summary.yuque.sheets[0]).toMatchObject({ rows: 7, columns: 5, missing: 3 });
+  expect(summary.yuque.skipped).toBe(1);
+});
+
+for (const include of [false, true]) test(`Yuque tree, linked documents, resources and opt-in sheet (selected: ${include})`, async () => {
+  const { client, db } = await target();
+  db.exec("INSERT INTO ee_table_activation VALUES (1, 'sheet-import', 0, 0)");
+  const { notebook } = await client.createNotebook({ name: "Import destination" });
+  const counts = () => db.query("SELECT (SELECT COUNT(*) FROM memos) AS notes, (SELECT COUNT(*) FROM notebooks) AS folders, (SELECT COUNT(*) FROM ee_table_records) AS rows").get();
+  const before = counts();
+  const files = await lakebookFixture();
+  const preview = await previewYuque(files);
+  expect(preview.summary).toMatchObject({ notes: 2, notebooks: 3, resources: 2, errors: 0, warnings: 2, yuque: { skipped: 1, external: 1 } });
+  const chosen = preview.summary.yuque.sheets[0].path;
+  await preview.reader.close();
+  expect(counts()).toEqual(before);
+  const { reader, index, summary } = await previewYuque(files, include ? [chosen] : []);
+  expect(summary.notes).toBe(include ? 3 : 2);
+  expect(counts()).toEqual(before);
+  const run = () => executeNoteImport({ reader, index, client, parentId: notebook.id, convertEnml: convertImportEnml });
+  expect(await run()).toMatchObject({ failed: 0, completed: summary.notes, resources: 2 });
+  const after = counts();
+  expect(after).toEqual({ notes: before.notes + summary.notes, folders: before.folders + 3, rows: before.rows + (include ? 5 : 0) });
+  expect(await run()).toMatchObject({ failed: 0, completed: summary.notes });
+  expect(counts()).toEqual(after);
+  const [root, child, table] = await index.page("result");
+  const content = (await client.getMemo(root.memo.id)).memo.contentMarkdown;
+  expect(content).toContain("#memo=" + child.memo.id);
+  expect(content).toContain("const answer = 42;");
+  expect(content).toContain("| Alpha | 17");
+  expect(content).not.toContain("Secret draft");
+  expect((await client.getMemo(child.memo.id)).memo.contentMarkdown).toContain("#memo=" + root.memo.id);
+  const { notebooks } = await client.listNotebooks();
+  expect(notebooks.find(n => n.id === child.memo.notebookId)).toMatchObject({ parentId: root.memo.notebookId, name: "Overview" });
+  expect(await (await client.getResourceBlob(root.urls["_resources/assets/file.txt"])).text()).toBe("Synthetic asset");
+  if (include) {
+    const rows = db.query("SELECT cells_json FROM ee_table_records WHERE table_id=? ORDER BY position").all(table.memo.id).map(r => JSON.parse(r.cells_json));
+    expect(rows[0]).toMatchObject({ fld_1: "First row", fld_2: 0, fld_3: "Blue" });
+    expect(Object.values(rows[1]).every(v => v === "" || v == null)).toBe(true);
+    expect(rows[2]).toMatchObject({ fld_1: "=1+2", fld_2: 999, fld_3: "" });
+    expect(rows[3]).toMatchObject({ fld_1: "00042", fld_2: 0, fld_3: "" });
+    expect(rows[4]).toMatchObject({ fld_1: "", fld_2: 1.25, fld_3: "false" });
+  }
+  await reader.close();
+  db.close();
+});
+
 
 describe("native third-party import through the real API", () => {
   test("DOCX imports each document into the selected notebook with editable text, tables and persistent images", async () => {
@@ -1657,5 +1747,51 @@ describe("real desktop-app exports", () => {
     expect(await session.scan()).toMatchObject({ errors: 5 });
     expect((await session.index.page("issue")).filter(issue => issue.code === "outsideRoot")).toHaveLength(5);
     await session.close();
+  });
+
+  test("markdown folder import succeeds when subfolders are named inbox", async () => {
+    const { client, db } = await target();
+    const session = new NoteImportSession("markdown", [
+      { path: "inbox/note.md", file: new File(["# Root Inbox Note\n\nBody"], "note.md") },
+      { path: "projects/inbox/nested.md", file: new File(["# Nested Inbox Note\n\nBody"], "nested.md") },
+    ], new MemoryImportIndex(), crypto.randomUUID(), { markdownRootName: "Vault" });
+    expect(await session.scan()).toMatchObject({ errors: 0, notes: 2, notebooks: 4 });
+    expect(await executeNoteImport({ reader: session, index: session.index, client, convertEnml: convertImportEnml })).toMatchObject({ completed: 2, failed: 0 });
+    const { notebooks } = await client.listNotebooks();
+    const inboxNotebooks = notebooks.filter(nb => nb.name === "inbox");
+    expect(inboxNotebooks).toHaveLength(2);
+    expect(inboxNotebooks.every(nb => nb.slug !== "inbox")).toBe(true);
+    await session.close(); db.close();
+  });
+
+  test("markdown and obsidian imports skip files with invalid frontmatter and report offending lines", async () => {
+    const { client, db } = await target();
+    const badTemplate = "---\ntitle:\ndate: {{date}}\nupdated: {{date}}\nstatus: draft\ntags: []\n---\n\nTemplate body";
+    const files = [
+      { path: "Templates/Daily.md", file: new File([badTemplate], "Daily.md") },
+      { path: "Notes/Valid.md", file: new File(["---\ntitle: Valid Note\ntags: [ok]\n---\n\nValid body"], "Valid.md") },
+    ];
+    for (const format of ["markdown", "obsidian"]) {
+      const session = new NoteImportSession(format, files, new MemoryImportIndex(), crypto.randomUUID(), format === "markdown" ? { markdownRootName: "Vault" } : undefined);
+      const summary = await session.scan();
+      expect(summary).toMatchObject({ errors: 0, warnings: 1, notes: 1 });
+      const issues = await session.index.page("issue");
+      expect(issues).toMatchObject([{
+        severity: "warning",
+        code: "skippedInvalidProperties",
+        path: "Templates/Daily.md",
+      }]);
+      expect(issues[0].detail).toContain('line 2 ("date: {{date}}")');
+      expect(issues[0].detail).toContain('line 3 ("updated: {{date}}")');
+      expect(await executeNoteImport({ reader: session, index: session.index, client, convertEnml: convertImportEnml })).toMatchObject({ completed: 1, failed: 0 });
+      await session.close();
+    }
+
+    const strict = new NoteImportSession("obsidian", files, new MemoryImportIndex(), crypto.randomUUID(), { skipInvalidEvernoteAttachments: false });
+    expect(await strict.scan()).toMatchObject({ errors: 1, notes: 2 });
+    expect((await strict.index.page("issue"))[0]).toMatchObject({ severity: "error", code: "invalidProperties", path: "Templates/Daily.md" });
+    await expect(executeNoteImport({ reader: strict, index: strict.index, client, convertEnml: convertImportEnml })).rejects.toThrow("preflightErrors");
+    await strict.close();
+    db.close();
   });
 });

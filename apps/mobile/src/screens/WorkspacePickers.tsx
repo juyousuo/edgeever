@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import Feather from "@expo/vector-icons/Feather";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ApiRequestError } from "@edgeever/client/mobile";
 import { useQuery } from "@tanstack/react-query";
 import type { Notebook } from "@edgeever/shared";
@@ -13,20 +14,26 @@ import {
   ChevronRight,
   Folder,
   Plus,
-  Search,
+  Sliders,
   Tag,
   TagPlus,
   X,
 } from "../components/icons";
 import {
   type LayoutChangeEvent,
-  Modal,
   ScrollView,
   View,
 } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Alert, Pressable, Text, TextInput } from "../components/LocalizedText";
+import { NotebookAppearanceBadge } from "../components/NotebookAppearanceBadge";
 import { useMobileLocale } from "../lib/mobile-locale";
+import {
+  MOBILE_QUICK_NOTEBOOK_COLORS,
+  MOBILE_QUICK_NOTEBOOK_ICONS,
+  resolveMobileNotebookFeatherIcon,
+  resolveMobileNotebookPresentation,
+} from "../lib/mobile-notebook-appearance";
+import { useMobileTheme } from "../lib/mobile-theme";
 import { listLocalTags } from "../lib/local-mirror";
 import { useSession } from "../lib/session";
 import {
@@ -39,12 +46,16 @@ import {
   parseTags,
   type NotebookOption,
 } from "./workspace-utils";
+import { PickerModal, PickerSearchBar, usePickerSearch } from "./workspace/PickerSearch";
 import { styles } from "./workspace-styles";
 
 const ALL_NOTES_ID = "all";
 
-const useAutoCenterSelectedScrollRow = (visible: boolean, selectedKey: string) => {
-  const scrollRef = useRef<ScrollView>(null);
+const useAutoCenterSelectedScrollRow = (
+  enabled: boolean,
+  selectedKey: string,
+  scrollRef: RefObject<ScrollView | null>,
+) => {
   const viewportHeightRef = useRef(0);
   const rowLayoutsRef = useRef(new Map<string, { height: number; y: number }>());
   const hasCenteredRef = useRef(false);
@@ -52,14 +63,14 @@ const useAutoCenterSelectedScrollRow = (visible: boolean, selectedKey: string) =
   const centerSelectedRow = useCallback(() => {
     const selectedLayout = rowLayoutsRef.current.get(selectedKey);
     const viewportHeight = viewportHeightRef.current;
-    if (!visible || hasCenteredRef.current || !selectedLayout || viewportHeight <= 0) {
+    if (!enabled || hasCenteredRef.current || !selectedLayout || viewportHeight <= 0) {
       return;
     }
 
     hasCenteredRef.current = true;
     const y = getMobileCenteredScrollOffset(selectedLayout.y, selectedLayout.height, viewportHeight);
     requestAnimationFrame(() => scrollRef.current?.scrollTo({ animated: false, y }));
-  }, [selectedKey, visible]);
+  }, [enabled, scrollRef, selectedKey]);
 
   useLayoutEffect(() => {
     hasCenteredRef.current = false;
@@ -82,8 +93,94 @@ const useAutoCenterSelectedScrollRow = (visible: boolean, selectedKey: string) =
     }
   }, [centerSelectedRow, selectedKey]);
 
-  return { onRowLayout, onViewportLayout, scrollRef };
+  return { onRowLayout, onViewportLayout };
 };
+
+export type NotebookAppearanceDraft = {
+  icon?: string | null;
+  color?: string | null;
+};
+
+export const NotebookAppearanceSelector = ({
+  color,
+  icon,
+  onChangeColor,
+  onChangeIcon,
+}: {
+  color: string | null;
+  icon: string | null;
+  onChangeColor: (color: string | null) => void;
+  onChangeIcon: (icon: string | null) => void;
+}) => (
+  <>
+    <View style={styles.notebookAppearanceSection}>
+      <Text style={styles.notebookAppearanceLabel}>颜色</Text>
+      <View style={styles.notebookAppearanceRow}>
+        <Pressable
+          accessibilityLabel="默认颜色"
+          accessibilityRole="button"
+          accessibilityState={{ selected: color === null }}
+          onPress={() => onChangeColor(null)}
+          style={[styles.notebookColorChip, color === null && styles.notebookColorChipActive]}
+        >
+          <View style={styles.notebookColorDefaultDot} />
+        </Pressable>
+        {MOBILE_QUICK_NOTEBOOK_COLORS.map((colorHex) => {
+          const selected = color === colorHex;
+          return (
+            <Pressable
+              key={colorHex}
+              accessibilityLabel={`颜色 ${colorHex}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              onPress={() => onChangeColor(selected ? null : colorHex)}
+              style={[
+                styles.notebookColorChip,
+                { backgroundColor: colorHex, borderColor: colorHex },
+                selected && styles.notebookColorChipActive,
+              ]}
+            >
+              {selected ? <Check color="#ffffff" size={14} /> : null}
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+    <View style={styles.notebookAppearanceSection}>
+      <Text style={styles.notebookAppearanceLabel}>图标</Text>
+      <View style={styles.notebookAppearanceRow}>
+        <Pressable
+          accessibilityLabel="默认图标"
+          accessibilityRole="button"
+          accessibilityState={{ selected: icon === null }}
+          onPress={() => onChangeIcon(null)}
+          style={[styles.notebookIconChip, icon === null && styles.notebookIconChipActive]}
+        >
+          <Text style={styles.notebookAppearanceLabel}>默认</Text>
+        </Pressable>
+        {MOBILE_QUICK_NOTEBOOK_ICONS.map((iconId) => {
+          const selected = icon === iconId;
+          return (
+            <Pressable
+              key={iconId}
+              accessibilityLabel={`图标 ${iconId}`}
+              accessibilityRole="button"
+              accessibilityState={{ selected }}
+              onPress={() => onChangeIcon(selected ? null : iconId)}
+              style={[styles.notebookIconChip, selected && styles.notebookIconChipActive]}
+            >
+              <Feather
+                color={selected ? "#2a3037" : "#64748b"}
+                name={resolveMobileNotebookFeatherIcon(iconId)}
+                size={15}
+              />
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  </>
+);
 
 export const NotebookPickerModal = ({
   activeNotebookId,
@@ -92,6 +189,7 @@ export const NotebookPickerModal = ({
   onClose,
   onCreate,
   onSelect,
+  onUpdateAppearance,
   title,
   visible,
 }: {
@@ -100,21 +198,37 @@ export const NotebookPickerModal = ({
   title?: string;
   notebooks: Notebook[];
   onClose: () => void;
-  onCreate?: (name: string, parentId: string | null) => Promise<string>;
+  onCreate?: (
+    name: string,
+    parentId: string | null,
+    appearance?: NotebookAppearanceDraft,
+  ) => Promise<string>;
   onSelect: (notebookId: string) => void;
+  onUpdateAppearance?: (
+    notebookId: string,
+    appearance: { icon: string | null; color: string | null },
+  ) => Promise<void>;
   visible: boolean;
 }) => {
   const { translate } = useMobileLocale();
-  const safeAreaInsets = useSafeAreaInsets();
-  const [searchText, setSearchText] = useState("");
+  const { resolvedTheme } = useMobileTheme();
+  const search = usePickerSearch(visible);
+  const { isSearching, scrollRef, searchText } = search;
   const [creating, setCreating] = useState(false);
   const [newNotebookName, setNewNotebookName] = useState("");
   const [newNotebookParentId, setNewNotebookParentId] = useState<string | null>(null);
+  const [newNotebookIcon, setNewNotebookIcon] = useState<string | null>(null);
+  const [newNotebookColor, setNewNotebookColor] = useState<string | null>(null);
   const [createError, setCreateError] = useState("");
   const [isSavingNotebook, setIsSavingNotebook] = useState(false);
   const createInFlight = useRef(false);
+  const [editingNotebookId, setEditingNotebookId] = useState<string | null>(null);
+  const [editingIcon, setEditingIcon] = useState<string | null>(null);
+  const [editingColor, setEditingColor] = useState<string | null>(null);
+  const [editingError, setEditingError] = useState("");
+  const [isUpdatingAppearance, setIsUpdatingAppearance] = useState(false);
   const [collapsedNotebookIds, setCollapsedNotebookIds] = useState<Set<string>>(() => new Set());
-  const selectedScroll = useAutoCenterSelectedScrollRow(visible, activeNotebookId);
+  const selectedScroll = useAutoCenterSelectedScrollRow(visible && !isSearching && !creating, activeNotebookId, scrollRef);
   const notebookOptions = flattenNotebooks(notebooks);
   const searchQuery = searchText.trim();
   const childNotebookIds = getNotebookParentIdSet(notebooks);
@@ -129,11 +243,16 @@ export const NotebookPickerModal = ({
 
   useEffect(() => {
     if (visible) {
-      setSearchText("");
       setCreating(false);
       setNewNotebookName("");
       setNewNotebookParentId(null);
+      setNewNotebookIcon(null);
+      setNewNotebookColor(null);
       setCreateError("");
+      setEditingNotebookId(null);
+      setEditingIcon(null);
+      setEditingColor(null);
+      setEditingError("");
       setCollapsedNotebookIds(new Set(Array.from(childNotebookIds).filter((notebookId) => !activeNotebookAncestorIds.has(notebookId))));
     }
   }, [visible, activeNotebookId, notebooks]);
@@ -147,13 +266,47 @@ export const NotebookPickerModal = ({
     setIsSavingNotebook(true);
     setCreateError("");
     try {
-      const notebookId = await onCreate(name, newNotebookParentId);
+      const appearance = newNotebookIcon || newNotebookColor
+        ? { icon: newNotebookIcon, color: newNotebookColor }
+        : undefined;
+      const notebookId = await onCreate(name, newNotebookParentId, appearance);
       onSelect(notebookId);
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : "创建笔记本失败，请重试");
     } finally {
       createInFlight.current = false;
       setIsSavingNotebook(false);
+    }
+  };
+
+  const openAppearanceEditor = (notebook: Notebook) => {
+    if (editingNotebookId === notebook.id) {
+      setEditingNotebookId(null);
+      setEditingError("");
+      return;
+    }
+    setEditingNotebookId(notebook.id);
+    setEditingIcon(notebook.icon ?? null);
+    setEditingColor(notebook.color ?? null);
+    setEditingError("");
+  };
+
+  const submitAppearanceEdit = async () => {
+    if (!onUpdateAppearance || !editingNotebookId || isUpdatingAppearance) {
+      return;
+    }
+    setIsUpdatingAppearance(true);
+    setEditingError("");
+    try {
+      await onUpdateAppearance(editingNotebookId, {
+        icon: editingIcon,
+        color: editingColor,
+      });
+      setEditingNotebookId(null);
+    } catch (error) {
+      setEditingError(error instanceof Error ? error.message : "更新外观失败，请重试");
+    } finally {
+      setIsUpdatingAppearance(false);
     }
   };
 
@@ -176,24 +329,33 @@ export const NotebookPickerModal = ({
   };
 
   return (
-    <Modal animationType="fade" onRequestClose={onClose} transparent visible={visible}>
+    <PickerModal onClose={onClose} visible={visible}>
       <Pressable onPress={onClose} style={styles.actionSheetBackdrop}>
-        <Pressable style={[styles.actionSheet, styles.notebookPickerSheet, { paddingBottom: Math.max(8, safeAreaInsets.bottom) }]}>
+        <Pressable onPress={(event) => event.stopPropagation()} style={[styles.actionSheet, styles.notebookPickerSheet, search.sheetStyle]}>
           <View style={styles.actionSheetHandle} />
           <View style={styles.notebookPickerHeader}>
             <View style={styles.notebookPickerHeaderText}>
               <Text style={styles.actionSheetTitle}>{title ?? "切换笔记本"}</Text>
               {(!title || activeNotebookId) && <Text style={styles.panelLabel}>{translate(`当前：${activeNotebookName}`)}</Text>}
             </View>
-            <Pressable accessibilityLabel="关闭" accessibilityRole="button" onPress={onClose} style={styles.notebookPickerCloseButton}>
-              <X color="#0f172a" size={20} />
+            <Pressable accessibilityLabel="关闭" accessibilityRole="button" hitSlop={6} onPress={onClose} style={styles.notebookPickerCloseButton}>
+              <X color="#2a3037" size={20} />
             </Pressable>
           </View>
 
-          {onCreate ? (
+          <PickerSearchBar onFocus={() => setCreating(false)} search={search} />
+          <ScrollView
+            contentContainerStyle={styles.notebookPickerContent}
+            keyboardShouldPersistTaps="handled"
+            onLayout={selectedScroll.onViewportLayout}
+            ref={scrollRef}
+            showsVerticalScrollIndicator={false}
+            style={isSearching ? styles.viewBody : styles.notebookPickerScroll}
+          >
+          {!isSearching && onCreate ? (
             <View style={styles.notebookCreateWrap}>
               <Pressable accessibilityLabel="新建笔记本" accessibilityRole="button" onPress={() => { setCreating((value) => !value); setCreateError(""); }} style={styles.notebookCreateToggle}>
-                <Plus color="#059669" size={18} />
+                <Plus color="#2a3037" size={18} />
                 <Text style={styles.notebookCreateToggleText}>新建笔记本</Text>
               </Pressable>
               {creating ? (
@@ -209,6 +371,12 @@ export const NotebookPickerModal = ({
                       </Pressable>
                     ) : null}
                   </View>
+                  <NotebookAppearanceSelector
+                    color={newNotebookColor}
+                    icon={newNotebookIcon}
+                    onChangeColor={setNewNotebookColor}
+                    onChangeIcon={setNewNotebookIcon}
+                  />
                   {createError ? <Text accessibilityRole="alert" style={styles.notebookCreateError}>{createError}</Text> : null}
                   <Pressable accessibilityLabel="创建笔记本" accessibilityRole="button" accessibilityState={{ disabled: !newNotebookName.trim() || isSavingNotebook }} disabled={!newNotebookName.trim() || isSavingNotebook} onPress={() => void submitNewNotebook()} style={styles.notebookCreateSubmit}>
                     {isSavingNotebook ? <ActivityIndicator color="#ffffff" size="small" /> : <Text style={styles.notebookCreateSubmitText}>创建笔记本</Text>}
@@ -218,32 +386,7 @@ export const NotebookPickerModal = ({
             </View>
           ) : null}
 
-          <ScrollView
-            contentContainerStyle={styles.notebookPickerContent}
-            onLayout={selectedScroll.onViewportLayout}
-            ref={selectedScroll.scrollRef}
-            style={styles.notebookPickerScroll}
-          >
-          <View style={styles.notebookPickerSearchBox}>
-            <Search color="#64748b" size={18} />
-            <TextInput
-              accessibilityLabel="搜索笔记本"
-              autoCapitalize="none"
-              autoCorrect={false}
-              onChangeText={setSearchText}
-              placeholder="搜索笔记本"
-              placeholderTextColor="#94a3b8"
-              style={styles.notebookPickerSearchInput}
-              value={searchText}
-            />
-            {searchText ? (
-              <Pressable onPress={() => setSearchText("")}>
-                <X color="#64748b" size={18} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          {includeAllNotes ? (
+          {!isSearching && includeAllNotes ? (
           <Pressable
             accessibilityLabel={activeNotebookId === ALL_NOTES_ID ? "当前：全部笔记" : "切换到全部笔记"}
             accessibilityRole="button"
@@ -257,56 +400,125 @@ export const NotebookPickerModal = ({
                 全部笔记
               </Text>
             </View>
-            {activeNotebookId === ALL_NOTES_ID ? <Check color="#0f172a" size={18} /> : null}
+            {activeNotebookId === ALL_NOTES_ID ? <Check color="#2a3037" size={18} /> : null}
           </Pressable>
           ) : null}
 
-          <View style={styles.notebookPickerSectionHeader}>
-            <Text style={styles.label}>{searchQuery ? "匹配的笔记本" : "笔记本"}</Text>
-            {!searchQuery && childNotebookIds.size > 0 ? (
-              <Pressable
-                accessibilityLabel={allNotebookBranchesExpanded ? "收起全部笔记本" : "展开全部笔记本"}
-                accessibilityRole="button"
-                onPress={toggleAllNotebookBranches}
-                style={styles.notebookPickerToggleAll}
-              >
-                <Text style={styles.notebookPickerToggleAllText}>{allNotebookBranchesExpanded ? "收起全部" : "展开全部"}</Text>
-              </Pressable>
-            ) : null}
-          </View>
-          {visibleNotebookOptions.map(({ depth, notebook }) => (
-            <View
-              key={notebook.id}
-              onLayout={(event) => selectedScroll.onRowLayout(notebook.id, event)}
-              style={[styles.notebookPickerRow, activeNotebookId === notebook.id && styles.notebookPickerRowActive, depth > 0 && { marginLeft: Math.min(depth * 18, 54) }]}
-            >
-              {childNotebookIds.has(notebook.id) && !searchQuery ? (
+          {!isSearching ? (
+            <View style={styles.notebookPickerSectionHeader}>
+              <Text style={styles.label}>笔记本</Text>
+              {childNotebookIds.size > 0 ? (
                 <Pressable
-                  accessibilityLabel={`${collapsedNotebookIds.has(notebook.id) ? "展开" : "收起"} ${notebook.name}`}
+                  accessibilityLabel={allNotebookBranchesExpanded ? "收起全部笔记本" : "展开全部笔记本"}
                   accessibilityRole="button"
-                  accessibilityState={{ expanded: !collapsedNotebookIds.has(notebook.id) }}
-                  onPress={() => toggleNotebookCollapsed(notebook.id)}
-                  style={styles.notebookTreeToggle}
+                  onPress={toggleAllNotebookBranches}
+                  style={styles.notebookPickerToggleAll}
                 >
-                  {collapsedNotebookIds.has(notebook.id) ? <ChevronRight color="#64748b" size={17} /> : <ChevronDown color="#64748b" size={17} />}
+                  <Text style={styles.notebookPickerToggleAllText}>{allNotebookBranchesExpanded ? "收起全部" : "展开全部"}</Text>
                 </Pressable>
-              ) : (
-                <View style={styles.notebookTreeTogglePlaceholder} />
-              )}
-              <Pressable
-                accessibilityLabel={`${activeNotebookId === notebook.id ? "当前" : "切换到"} ${notebook.name}`}
-                accessibilityRole="button"
-                accessibilityState={{ selected: activeNotebookId === notebook.id }}
-                onPress={() => onSelect(notebook.id)}
-                style={styles.moveNotebookSelectArea}
-              >
-                <Text numberOfLines={1} style={styles.panelValue}>
-                  {notebook.name}
-                </Text>
-              </Pressable>
-              {activeNotebookId === notebook.id ? <Check color="#0f172a" size={18} /> : null}
+              ) : null}
             </View>
-          ))}
+          ) : null}
+          {visibleNotebookOptions.map(({ depth, notebook }) => {
+            const presentation = resolveMobileNotebookPresentation(notebook, {
+              dark: resolvedTheme === "dark",
+            });
+            const isEditingAppearance = editingNotebookId === notebook.id;
+            return (
+              <View key={notebook.id} onLayout={(event) => selectedScroll.onRowLayout(notebook.id, event)}>
+                <View
+                  style={[
+                    styles.notebookPickerRow,
+                    activeNotebookId === notebook.id && styles.notebookPickerRowActive,
+                    presentation.rowBackgroundColor ? { backgroundColor: presentation.rowBackgroundColor } : null,
+                    depth > 0 && { marginLeft: Math.min(depth * 18, 54) },
+                  ]}
+                >
+                  {childNotebookIds.has(notebook.id) && !searchQuery ? (
+                    <Pressable
+                      accessibilityLabel={`${collapsedNotebookIds.has(notebook.id) ? "展开" : "收起"} ${notebook.name}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: !collapsedNotebookIds.has(notebook.id) }}
+                      onPress={() => toggleNotebookCollapsed(notebook.id)}
+                      style={styles.notebookTreeToggle}
+                    >
+                      {collapsedNotebookIds.has(notebook.id)
+                        ? <ChevronRight color={presentation.rowBackgroundColor ? "#ffffff" : "#64748b"} size={17} />
+                        : <ChevronDown color={presentation.rowBackgroundColor ? "#ffffff" : "#64748b"} size={17} />}
+                    </Pressable>
+                  ) : (
+                    <View style={styles.notebookTreeTogglePlaceholder} />
+                  )}
+                  <Pressable
+                    accessibilityLabel={`${activeNotebookId === notebook.id ? "当前" : "切换到"} ${notebook.name}`}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: activeNotebookId === notebook.id }}
+                    onPress={() => onSelect(notebook.id)}
+                    style={styles.moveNotebookSelectArea}
+                  >
+                    <View style={{ alignItems: "center", flexDirection: "row", gap: 8 }}>
+                      <NotebookAppearanceBadge notebook={notebook} size={16} />
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.panelValue,
+                          { flexShrink: 1 },
+                          presentation.titleColor ? { color: presentation.titleColor } : null,
+                          presentation.isBold ? { fontWeight: "700" } : null,
+                        ]}
+                      >
+                        {notebook.name}
+                      </Text>
+                    </View>
+                  </Pressable>
+                  {onUpdateAppearance ? (
+                    <Pressable
+                      accessibilityLabel={`编辑外观 ${notebook.name}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ expanded: isEditingAppearance }}
+                      onPress={() => openAppearanceEditor(notebook)}
+                      style={styles.notebookAppearanceButton}
+                    >
+                      <Sliders color={presentation.rowBackgroundColor ? "#ffffff" : "#64748b"} size={15} />
+                    </Pressable>
+                  ) : null}
+                  {activeNotebookId === notebook.id ? <Check color={presentation.rowBackgroundColor ? "#ffffff" : "#2a3037"} size={18} /> : null}
+                </View>
+                {isEditingAppearance && onUpdateAppearance ? (
+                  <View style={[styles.notebookAppearanceEditorCard, depth > 0 && { marginLeft: Math.min(depth * 18, 54) }]}>
+                    <NotebookAppearanceSelector
+                      color={editingColor}
+                      icon={editingIcon}
+                      onChangeColor={setEditingColor}
+                      onChangeIcon={setEditingIcon}
+                    />
+                    {editingError ? <Text accessibilityRole="alert" style={styles.notebookCreateError}>{editingError}</Text> : null}
+                    <View style={styles.notebookAppearanceEditorActions}>
+                      <Pressable
+                        accessibilityLabel="取消"
+                        accessibilityRole="button"
+                        onPress={() => { setEditingNotebookId(null); setEditingError(""); }}
+                        style={styles.notebookAppearanceCancelButton}
+                      >
+                        <Text style={styles.notebookAppearanceCancelText}>取消</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel="保存"
+                        accessibilityRole="button"
+                        disabled={isUpdatingAppearance}
+                        onPress={() => void submitAppearanceEdit()}
+                        style={styles.notebookAppearanceSaveButton}
+                      >
+                        {isUpdatingAppearance
+                          ? <ActivityIndicator color="#ffffff" size="small" />
+                          : <Text style={styles.notebookAppearanceSaveText}>保存</Text>}
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
           {visibleNotebookOptions.length === 0 ? (
             <View style={styles.emptyInlinePanel}>
               <Folder color="#94a3b8" size={28} />
@@ -316,7 +528,7 @@ export const NotebookPickerModal = ({
           </ScrollView>
         </Pressable>
       </Pressable>
-    </Modal>
+    </PickerModal>
   );
 };
 
@@ -408,10 +620,10 @@ export const SmartTagButton = ({
       style={[styles.smartTagButton, status === "success" && styles.smartTagButtonSuccess, unavailable && styles.buttonDisabled]}
     >
       {status === "loading"
-        ? <ActivityIndicator color="#047857" size="small" />
+        ? <ActivityIndicator color="#525b66" size="small" />
         : status === "success"
-          ? <Check color="#047857" size={17} />
-          : <TagPlus color="#047857" size={18} />}
+          ? <Check color="#2a3037" size={17} />
+          : <TagPlus color="#363c44" size={18} />}
     </Pressable>
   );
 };
@@ -444,8 +656,8 @@ export const TagPickerModal = ({
   visible: boolean;
 }) => {
   const { translate } = useMobileLocale();
-  const safeAreaInsets = useSafeAreaInsets();
-  const [searchText, setSearchText] = useState("");
+  const search = usePickerSearch(visible);
+  const { isSearching, scrollRef, searchText } = search;
   const tagsQuery = useQuery({
     queryKey: ["mobile-tags", dataScope],
     queryFn: () => listLocalTags(dataScope),
@@ -455,12 +667,6 @@ export const TagPickerModal = ({
   const tags = tagsQuery.data?.tags ?? [];
   const visibleTags = tags.filter((tag) => tag.name.toLocaleLowerCase().includes(normalizedSearch.toLocaleLowerCase()));
   const exactMatch = tags.some((tag) => tag.name.toLocaleLowerCase() === normalizedSearch.toLocaleLowerCase());
-
-  useEffect(() => {
-    if (visible) {
-      setSearchText("");
-    }
-  }, [visible]);
 
   const commit = (nextTags: string[]) => onChange(Array.from(new Set(nextTags)).slice(0, maxSelections));
   const toggleTag = (name: string) => {
@@ -474,61 +680,59 @@ export const TagPickerModal = ({
     const additions = parseTags(normalizedSearch);
     if (additions.length === 0) return;
     commit([...selectedTags, ...additions]);
-    setSearchText("");
+    search.setSearchText("");
   };
 
+  const isSingleSelect = maxSelections === 1;
+
   return (
-    <Modal animationType="fade" onRequestClose={onClose} transparent visible={visible}>
+    <PickerModal onClose={onClose} visible={visible}>
       <Pressable onPress={onClose} style={styles.actionSheetBackdrop}>
-        <Pressable style={[styles.actionSheet, styles.notebookPickerSheet, { paddingBottom: Math.max(8, safeAreaInsets.bottom) }]}>
+        <Pressable onPress={(event) => event.stopPropagation()} style={[styles.actionSheet, styles.notebookPickerSheet, search.sheetStyle]}>
           <View style={styles.actionSheetHandle} />
           <View style={styles.notebookPickerHeader}>
             <View style={styles.notebookPickerHeaderText}>
               <Text style={styles.actionSheetTitle}>{translate(title)}</Text>
               <Text style={styles.panelLabel}>{translate(description)}</Text>
             </View>
-            <Pressable accessibilityLabel="关闭" accessibilityRole="button" disabled={disabled} onPress={onClose} style={styles.notebookPickerCloseButton}>
-              <X color="#0f172a" size={20} />
+            <Pressable accessibilityLabel="关闭" accessibilityRole="button" disabled={disabled} hitSlop={6} onPress={onClose} style={styles.notebookPickerCloseButton}>
+              <X color="#2a3037" size={20} />
             </Pressable>
           </View>
 
-          <ScrollView contentContainerStyle={styles.notebookPickerContent} keyboardShouldPersistTaps="handled" style={styles.notebookPickerScroll}>
-            {headerContent}
+          <PickerSearchBar
+            disabled={disabled}
+            onSubmitEditing={allowCreate ? createTag : undefined}
+            placeholder={allowCreate ? "搜索或输入新标签" : "搜索标签"}
+            search={search}
+          >
+            {allowCreate && normalizedSearch && !exactMatch && selectedTags.length < maxSelections ? (
+              <Pressable accessibilityLabel={`新建标签 ${normalizedSearch}`} accessibilityRole="button" disabled={disabled} onPress={createTag}>
+                <Text style={styles.tagPickerCreateText}>{translate("新建")}</Text>
+              </Pressable>
+            ) : null}
+          </PickerSearchBar>
+          <ScrollView
+            contentContainerStyle={styles.notebookPickerContent}
+            keyboardShouldPersistTaps="handled"
+            ref={scrollRef}
+            showsVerticalScrollIndicator={false}
+            style={isSearching ? styles.viewBody : styles.notebookPickerScroll}
+          >
+            {!isSearching ? headerContent : null}
             {selectedTags.length > 0 ? (
               <View accessibilityLabel="已选标签" style={styles.tagPickerSelectedList}>
                 {selectedTags.map((tag) => (
                   <Pressable key={tag} accessibilityLabel={`移除标签 ${tag}`} accessibilityRole="button" disabled={disabled} onPress={() => toggleTag(tag)} style={styles.tagPickerChip}>
                     <Text style={styles.tagPickerChipText}>#{tag}</Text>
-                    <X color="#047857" size={14} />
+                    <X color="#363c44" size={14} />
                   </Pressable>
                 ))}
               </View>
             ) : null}
 
-            <View style={styles.notebookPickerSearchBox}>
-              <Search color="#64748b" size={18} />
-              <TextInput
-                accessibilityLabel={allowCreate ? "搜索或输入新标签" : "搜索标签"}
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!disabled}
-                onChangeText={setSearchText}
-                onSubmitEditing={allowCreate ? createTag : undefined}
-                placeholder={allowCreate ? "搜索或输入新标签" : "搜索标签"}
-                placeholderTextColor="#94a3b8"
-                returnKeyType={allowCreate ? "done" : "search"}
-                style={styles.notebookPickerSearchInput}
-                value={searchText}
-              />
-              {allowCreate && normalizedSearch && !exactMatch && selectedTags.length < maxSelections ? (
-                <Pressable accessibilityLabel={`新建标签 ${normalizedSearch}`} accessibilityRole="button" disabled={disabled} onPress={createTag}>
-                  <Text style={styles.tagPickerCreateText}>{translate("新建")}</Text>
-                </Pressable>
-              ) : null}
-            </View>
-
             {tagsQuery.isLoading ? (
-              <ActivityIndicator color="#16a06e" style={styles.tagPickerLoading} />
+              <ActivityIndicator color="#525b66" style={styles.tagPickerLoading} />
             ) : visibleTags.length === 0 ? (
               <View style={styles.emptyInlinePanel}>
                 <Tag color="#94a3b8" size={28} />
@@ -546,11 +750,14 @@ export const TagPickerModal = ({
                   onPress={() => toggleTag(tag.name)}
                   style={[styles.notebookPickerRow, selected && styles.notebookPickerRowActive]}
                 >
-                  <View style={[styles.tagPickerCheckbox, selected && styles.tagPickerCheckboxSelected]}>
-                    {selected ? <Check color="#ffffff" size={14} /> : null}
-                  </View>
+                  {!isSingleSelect ? (
+                    <View style={[styles.tagPickerCheckbox, selected && styles.tagPickerCheckboxSelected]}>
+                      {selected ? <Check color="#ffffff" size={14} /> : null}
+                    </View>
+                  ) : null}
                   <Text numberOfLines={1} style={styles.tagPickerRowText}>#{tag.name}</Text>
                   <Text style={styles.panelLabel}>{translate(`${tag.memoCount} 条笔记`)}</Text>
+                  {isSingleSelect && selected ? <Check color="#2a3037" size={18} /> : null}
                 </Pressable>
               );
             })}
@@ -558,12 +765,13 @@ export const TagPickerModal = ({
           {footerContent}
         </Pressable>
       </Pressable>
-    </Modal>
+    </PickerModal>
   );
 };
 
 export const MoveSelectionModal = ({
-  bottomOffset,
+  bottomOffset: _bottomOffset,
+  errorMessage,
   isMoving,
   notebooks,
   onClose,
@@ -572,7 +780,8 @@ export const MoveSelectionModal = ({
   selectedNotebookId,
   visible,
 }: {
-  bottomOffset: number;
+  bottomOffset?: number;
+  errorMessage?: string | null;
   isMoving: boolean;
   notebooks: Notebook[];
   onClose: () => void;
@@ -581,54 +790,54 @@ export const MoveSelectionModal = ({
   selectedNotebookId: string;
   visible: boolean;
 }) => {
-  const [searchText, setSearchText] = useState("");
+  const search = usePickerSearch(visible);
+  const { isSearching, scrollRef, searchText } = search;
+  const [pendingNotebookId, setPendingNotebookId] = useState<string | null>(null);
   const notebookOptions = flattenNotebooks(notebooks);
-  const selectedScroll = useAutoCenterSelectedScrollRow(visible, selectedNotebookId);
+  const selectedScroll = useAutoCenterSelectedScrollRow(visible && !isSearching, selectedNotebookId, scrollRef);
 
   useEffect(() => {
-    if (visible) {
-      setSearchText("");
+    if (!visible) {
+      setPendingNotebookId(null);
     }
   }, [visible]);
 
+  useEffect(() => {
+    if (!isMoving) {
+      setPendingNotebookId(null);
+    }
+  }, [isMoving]);
+
   return (
-    <Modal animationType="fade" onRequestClose={onClose} transparent visible={visible}>
-      <Pressable onPress={onClose} style={[styles.actionSheetBackdrop, { paddingBottom: bottomOffset }]}>
-        <Pressable style={[styles.listActionSheet, styles.moveSelectionSheet]}>
+    <PickerModal onClose={onClose} visible={visible}>
+      <Pressable onPress={onClose} style={styles.actionSheetBackdrop}>
+        <Pressable
+          onPress={(event) => event.stopPropagation()}
+          style={[styles.listActionSheet, styles.moveSelectionSheet, search.sheetStyle]}
+        >
           <View style={styles.actionSheetHandle} />
           <View style={styles.listActionSheetHeader}>
             <View style={styles.listActionSheetHeaderText}>
               <Text style={styles.actionSheetTitle}>移动到笔记本</Text>
               <Text style={styles.actionSheetSubtitle}>{selectedCount > 0 ? `已选择 ${selectedCount} 条` : "选择笔记"}</Text>
             </View>
-            <Pressable accessibilityLabel="关闭" accessibilityRole="button" onPress={onClose} style={styles.sheetCloseButton}>
-              <X color="#0f172a" size={18} />
+            <Pressable accessibilityLabel="关闭" accessibilityRole="button" hitSlop={6} onPress={onClose} style={styles.sheetCloseButton}>
+              <X color="#2a3037" size={18} />
             </Pressable>
           </View>
-          <View style={styles.moveSelectionSearch}>
-            <View style={styles.searchBox}>
-              <Search color="#64748b" size={18} />
-              <TextInput
-                autoCapitalize="none"
-                autoCorrect={false}
-                onChangeText={setSearchText}
-                placeholder="搜索笔记本"
-                placeholderTextColor="#94a3b8"
-                style={styles.searchInput}
-                value={searchText}
-              />
-              {searchText ? (
-                <Pressable onPress={() => setSearchText("")}>
-                  <X color="#64748b" size={18} />
-                </Pressable>
-              ) : null}
+          <PickerSearchBar search={search} />
+          {errorMessage ? (
+            <View accessibilityLiveRegion="polite" style={styles.moveSelectionErrorBanner}>
+              <Text style={styles.moveSelectionErrorText}>{errorMessage}</Text>
             </View>
-          </View>
+          ) : null}
           <ScrollView
             contentContainerStyle={styles.moveSelectionList}
+            keyboardShouldPersistTaps="handled"
             onLayout={selectedScroll.onViewportLayout}
-            ref={selectedScroll.scrollRef}
-            style={styles.listActionSheetScroll}
+            ref={scrollRef}
+            showsVerticalScrollIndicator={false}
+            style={isSearching ? styles.viewBody : styles.listActionSheetScroll}
           >
             <NotebookTreeOptionRows
               collapsible={false}
@@ -636,19 +845,22 @@ export const MoveSelectionModal = ({
               disabled={isMoving}
               emptyIconSize={28}
               notebooks={notebooks}
-              onSelect={onMove}
+              onSelect={(notebookId) => {
+                setPendingNotebookId(notebookId);
+                onMove(notebookId);
+              }}
               options={notebookOptions}
+              pendingNotebookId={isMoving ? pendingNotebookId : null}
               searchText={searchText}
               showDepthPrefix={false}
               showMemoCount={false}
               selectedNotebookId={selectedNotebookId}
               onRowLayout={selectedScroll.onRowLayout}
             />
-            {isMoving ? <ActivityIndicator color="#0f172a" style={styles.listLoadingFooter} /> : null}
           </ScrollView>
         </Pressable>
       </Pressable>
-    </Modal>
+    </PickerModal>
   );
 };
 
@@ -661,6 +873,7 @@ const NotebookTreeOptionRows = ({
   onRowLayout,
   onSelect,
   options,
+  pendingNotebookId = null,
   searchText,
   selectedNotebookId,
   showDepthPrefix = true,
@@ -674,6 +887,7 @@ const NotebookTreeOptionRows = ({
   onRowLayout?: (notebookId: string, event: LayoutChangeEvent) => void;
   onSelect: (notebookId: string) => void;
   options: NotebookOption[];
+  pendingNotebookId?: string | null;
   searchText: string;
   selectedNotebookId: string;
   showDepthPrefix?: boolean;
@@ -711,15 +925,19 @@ const NotebookTreeOptionRows = ({
 
   return (
     <View style={[styles.notebookTreeRows, compact && styles.notebookTreeRowsCompact]}>
-      {visibleNotebookOptions.map(({ depth, notebook }) => (
+      {visibleNotebookOptions.map(({ depth, notebook }) => {
+        const isPending = pendingNotebookId === notebook.id;
+        const isSelected = selectedNotebookId === notebook.id;
+        const isHighlighted = isPending || isSelected;
+        return (
         <View
           key={notebook.id}
           onLayout={onRowLayout ? (event) => onRowLayout(notebook.id, event) : undefined}
           style={[
             styles.moveNotebookRow,
             compact && styles.moveNotebookRowCompact,
-            selectedNotebookId === notebook.id && styles.moveNotebookRowActive,
-            compact && selectedNotebookId === notebook.id && styles.moveNotebookRowCompactActive,
+            isHighlighted && styles.moveNotebookRowActive,
+            compact && isHighlighted && styles.moveNotebookRowCompactActive,
             depth > 0 && { marginLeft: Math.min(depth * 14, 42) },
           ]}
         >
@@ -729,20 +947,21 @@ const NotebookTreeOptionRows = ({
             </Pressable>
           ) : !collapsible ? (
             <View style={styles.notebookTreeTogglePlaceholder}>
-              <Folder color={selectedNotebookId === notebook.id ? "#059669" : "#64748b"} size={17} />
+              <Folder color={isHighlighted ? "#2a3037" : "#64748b"} size={17} />
             </View>
           ) : (
             <View style={styles.notebookTreeTogglePlaceholder} />
           )}
-          <Pressable disabled={disabled} onPress={() => onSelect(notebook.id)} style={[styles.moveNotebookSelectArea, disabled && styles.buttonDisabled]}>
-            <Text numberOfLines={1} style={[styles.panelValue, compact && selectedNotebookId === notebook.id && styles.moveNotebookTextCompactActive]}>
+          <Pressable disabled={disabled} onPress={() => onSelect(notebook.id)} style={[styles.moveNotebookSelectArea, disabled && !isPending && styles.buttonDisabled]}>
+            <Text numberOfLines={1} style={[styles.panelValue, compact && isHighlighted && styles.moveNotebookTextCompactActive]}>
               {showDepthPrefix && depth > 0 ? `${"· ".repeat(depth)}${notebook.name}` : notebook.name}
             </Text>
             {showMemoCount ? <Text style={styles.panelLabel}>{notebook.memoCount} 条笔记</Text> : null}
           </Pressable>
-          {selectedNotebookId === notebook.id ? <Check color={compact ? "#059669" : "#0f172a"} size={18} /> : null}
+          {isPending ? <ActivityIndicator color="#2a3037" size="small" /> : isSelected ? <Check color="#2a3037" size={18} /> : null}
         </View>
-      ))}
+        );
+      })}
     </View>
   );
 };

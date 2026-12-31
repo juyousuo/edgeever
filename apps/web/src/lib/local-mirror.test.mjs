@@ -17,7 +17,9 @@ const {
   listLocalMemos,
   putLocalTemplate,
   putLocalMemo,
+  putSyncedMemoUpdate,
   putLocalMemoUpdate,
+  deleteLocalMemo,
   applyLocalTagRename,
   applyLocalMemoMove,
   applyLocalMemoPin,
@@ -304,6 +306,20 @@ describe("local mirror", () => {
       else if (sort === "title-desc") expect(restIds).toEqual([zulu.id, alpha.id]);
       else expect(restIds.sort()).toEqual([alpha.id, zulu.id].sort());
     }
+  });
+
+  test("a late update acknowledgement cannot resurrect a soft-deleted or permanently deleted memo", async () => {
+    const scope = createLocalDataScope("https://notes.example.org", "user-1");
+    const memo = await createLocalMemo(scope, { notebookId: "inbox", title: "Original" });
+    const response = { ...memo, title: "Server acknowledgement", revision: 1 };
+    expect(await putSyncedMemoUpdate(scope, response)).toBe(true);
+    expect(await getLocalMemo(scope, memo.id)).toMatchObject({ title: response.title, revision: 1 });
+    await deleteLocalMemo(scope, memo.id);
+    expect(await putSyncedMemoUpdate(scope, response)).toBe(false);
+    expect(await getLocalMemo(scope, memo.id)).toMatchObject({ isDeleted: true });
+    await deleteLocalMemo(scope, memo.id, true);
+    expect(await putSyncedMemoUpdate(scope, response)).toBe(false);
+    expect(await getLocalMemo(scope, memo.id)).toBeNull();
   });
 
   test("updates local content and preserves the memo identity", async () => {
@@ -709,9 +725,125 @@ describe("local mirror", () => {
     expect((await getLocalResource(scope, "res-wb-scene"))?.id).toBe("res-wb-scene");
   });
 
+  test("excludes internal embedded canvas snapshots from listLocalResources while keeping getLocalResource", async () => {
+    const scope = createLocalDataScope("https://demo.edgeever.org", "user-2");
+    await putLocalMemo(scope, {
+      id: "memo-ec",
+      notebookId: "nb-1",
+      title: "Rich with canvas",
+      excerpt: "",
+      tags: [],
+      isPinned: false,
+      isArchived: false,
+      isDeleted: false,
+      revision: 1,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      deletedAt: null,
+      contentJson: {
+        type: "doc",
+        content: [
+          {
+            type: "edgeeverEmbeddedCanvas",
+            attrs: { kind: "whiteboard", resourceId: "res-ec-scene", previewResourceId: "res-ec-preview" },
+          },
+        ],
+      },
+      contentMarkdown: "![Whiteboard](/api/v1/resources/res-ec-preview/blob)",
+      contentText: "",
+      contentHash: "hash-ec",
+      sourceMemoIds: [],
+      mergeSourceCount: 0,
+      mergedIntoMemoId: null,
+    });
+    await putLocalResource(scope, {
+      id: "res-ec-scene",
+      memoId: "memo-ec",
+      originalMemoId: null,
+      kind: "attachment",
+      mimeType: "application/vnd.excalidraw+json",
+      filename: "embedded-canvas.excalidraw",
+      byteSize: 128,
+      sha256: "ec1",
+      width: null,
+      height: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      url: "/api/v1/resources/res-ec-scene/blob",
+      memoTitle: "Rich with canvas",
+      memoExcerpt: "",
+      memoDeleted: false,
+    });
+    await putLocalResource(scope, {
+      id: "res-ec-preview",
+      memoId: "memo-ec",
+      originalMemoId: null,
+      kind: "image",
+      mimeType: "image/png",
+      filename: "embedded-canvas-preview.png",
+      byteSize: 256,
+      sha256: "ec2",
+      width: 200,
+      height: 150,
+      createdAt: "2026-01-01T00:00:01.000Z",
+      updatedAt: "2026-01-01T00:00:01.000Z",
+      url: "/api/v1/resources/res-ec-preview/blob",
+      memoTitle: "Rich with canvas",
+      memoExcerpt: "",
+      memoDeleted: false,
+    });
+
+    const listed = await listLocalResources(scope);
+    expect(listed.resources).toEqual([]);
+    expect((await getLocalResource(scope, "res-ec-scene"))?.id).toBe("res-ec-scene");
+  });
+
   test("identifies both Web local_ and Desktop memo_local_ temporary IDs", () => {
     expect(isLocalMemoId("local_123")).toBe(true);
     expect(isLocalMemoId("memo_local_456")).toBe(true);
     expect(isLocalMemoId("memo_durable_789")).toBe(false);
+  });
+
+  test("ranks title hits before pinned or newer body matches in local mirror search", async () => {
+    const scope = createLocalDataScope("https://notes.example.org", "user-rank");
+    const put = (id, title, body, updatedAt, isPinned = false) =>
+      putLocalMemo(scope, {
+        id,
+        notebookId: "nb-1",
+        title,
+        excerpt: "",
+        tags: [],
+        isPinned,
+        isArchived: false,
+        isDeleted: false,
+        revision: 1,
+        createdAt: updatedAt,
+        updatedAt,
+        deletedAt: null,
+        contentJson: null,
+        contentMarkdown: body,
+        contentText: body,
+        contentHash: `hash-${id}`,
+        sourceMemoIds: [],
+        mergeSourceCount: 0,
+        mergedIntoMemoId: null,
+      });
+
+    await put("body-pinned", "周会备忘", "会后整理谷歌密码清单", "2026-05-05T00:00:00.000Z", true);
+    await put("untitled-body", "", "谷歌密码在这里", "2026-05-04T00:00:00.000Z", false);
+    await put("token-title", "谷歌账号与密码", "内容", "2026-05-01T00:00:00.000Z", false);
+    await put("substring-title", "重要谷歌密码", "内容", "2026-05-02T00:00:00.000Z", false);
+    await put("prefix-title", "谷歌密码本", "内容", "2026-05-03T00:00:00.000Z", false);
+    await put("exact-title", "谷歌密码", "内容", "2026-05-01T00:00:00.000Z", false);
+
+    const res = await listLocalMemos(scope, { q: "谷歌密码", limit: 20 });
+    expect(res.memos.map((memo) => memo.id)).toEqual([
+      "exact-title",
+      "prefix-title",
+      "substring-title",
+      "token-title",
+      "body-pinned",
+      "untitled-body",
+    ]);
   });
 });
