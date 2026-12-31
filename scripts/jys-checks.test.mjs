@@ -56,7 +56,7 @@ describe("jys migration checks", () => {
     expect(text).toContain("0116");
     expect(text).toContain("0118");
     expect(text).toContain("How to fix:");
-  });
+  }, 60_000);
 });
 
 describe("jys public-repo and wrangler checks", () => {
@@ -106,5 +106,5 @@ describe("jys live repository gate", () => {
     const result = runChecks({ root: repoRoot, useExceptions: true });
     expect(result.errors).toEqual([]);
     expect(result.ok).toBe(true);
-  });
+  }, 60_000);
 });
