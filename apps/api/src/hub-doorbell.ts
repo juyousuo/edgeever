@@ -189,8 +189,9 @@ const attachTeamHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUnt
           return;
         }
         const jobs = collectSendJobs(env, registry, commit, kind, ringTests);
+        const retry = retryStore(env, original);
         for (const job of jobs) {
-          const send = sendDoorbell(fetchPublic, job.endpoint, job.secret, job.body, job.entryId);
+          const send = deliverDoorbell(retry, fetchPublic, job.endpoint, job.secret, job.body, job.entryId, job.pending);
           void send.then(() => undefined, error => {
             console.warn(LOG, "waitUntil rejection", errorName(error));
           });
@@ -209,7 +210,10 @@ const attachTeamHubDoorbell = (env: Bindings, origin: string, waitUntil: WaitUnt
   return { ...env, storage: { ...env.storage, db } };
 };
 
-type SendJob = { endpoint: string; secret: Uint8Array<ArrayBuffer>; body: string; entryId: string };
+type RetryKind = "ticket" | "message" | "personal_ticket";
+type PendingRef = { kind: RetryKind; entryId: string; workspaceId: string; memoId: string; recordId: string; recordRef: string };
+type SendJob = { endpoint: string; secret: Uint8Array<ArrayBuffer>; body: string; entryId: string; pending: PendingRef };
+type SendOutcome = { ok: boolean; status: string };
 
 function collectSendJobs(
   env: Bindings, registry: RegistryEntry[], commit: HubTableCommit, kind: DoorbellKind, ringTests: boolean,
@@ -289,7 +293,10 @@ function collectSendJobs(
         requesting_person: requestingPerson,
         target_agent: entry.agent,
       });
-      jobs.push({ endpoint: endpoint.href, secret, body, entryId: entry.id });
+      jobs.push({ endpoint: endpoint.href, secret, body, entryId: entry.id, pending: {
+        kind, entryId: entry.id, workspaceId: commit.workspaceId, memoId: commit.memoId,
+        recordId: row.id, recordRef,
+      } });
     }
   }
   if (!jobs.length) logSkip("no_matching_row", { puts: commit.puts.length, kind });
@@ -309,10 +316,11 @@ export const changedTableRows = (before: TableDocument | null, after: TableDocum
 async function sendDoorbell(
   fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, endpoint: string, secret: Uint8Array<ArrayBuffer>,
   body: string, entryId: string,
-): Promise<void> {
+): Promise<SendOutcome> {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let outcome: SendOutcome = { ok: false, status: "not_sent" };
   try {
     const work = (async () => {
       const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -320,6 +328,7 @@ async function sendDoorbell(
       const signature = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
       if (abort.signal.aborted) {
         console.warn(LOG, "send aborted before fetch", { entryId });
+        outcome = { ok: false, status: "aborted" };
         return;
       }
       // compatibility_date 2026-06-26 rejects redirect:"error" before the request is sent.
@@ -329,19 +338,107 @@ async function sendDoorbell(
       if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
         console.warn(LOG, "send failed", "redirect", { status: response.status, entryId });
         await response.body?.cancel();
+        outcome = { ok: false, status: "redirect_" + response.status };
         return;
       }
       console.info(LOG, "fetch result", { status: response.status, entryId });
       await response.body?.cancel();
+      outcome = { ok: response.status >= 200 && response.status < 300, status: String(response.status) };
     })();
     await Promise.race([work, new Promise<void>(resolve => {
       timer = setTimeout(() => { timedOut = true; abort.abort(); resolve(); }, SEND_TIMEOUT_MS);
     })]);
     if (timedOut) console.warn(LOG, "send timed out", { entryId });
+    return timedOut ? { ok: false, status: "timeout" } : outcome;
   } catch (error) {
     console.warn(LOG, "send failed", errorName(error), { entryId });
+    return timedOut ? { ok: false, status: "timeout" } : { ok: false, status: "error_" + errorName(error) };
   }
   finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+// --- Failed ring retry (JUY-47) ----------------------------------------------
+// A ring that gets a non-2xx answer, a redirect, a timeout or a network error is
+// stored in D1 (references only) and retried by the 5-minute cron with backoff.
+// Before each retry the record is re-read: it must still be in the ringing state,
+// with the same assignee/recipient, the same destination entry, and not a test row.
+// Rows are dropped when delivered, ineligible, or older than 24 h.
+// Off-switch: EDGE_EVER_TEAM_DOORBELL_RETRY_ENABLED="false" restores send-once behaviour.
+const RETRY_TABLE_SQL = [
+  "CREATE TABLE IF NOT EXISTS ee_hub_doorbell_pending ("
+    + " id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('ticket','message','personal_ticket')),"
+    + " entry_id TEXT NOT NULL, workspace_id TEXT NOT NULL, memo_id TEXT NOT NULL, record_id TEXT NOT NULL,"
+    + " record_ref TEXT NOT NULL, attempts INTEGER NOT NULL, first_failed_at INTEGER NOT NULL,"
+    + " next_attempt_at INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, last_status TEXT NOT NULL DEFAULT '',"
+    + " UNIQUE(kind, entry_id, memo_id, record_id))",
+  "CREATE INDEX IF NOT EXISTS ee_hub_doorbell_pending_due ON ee_hub_doorbell_pending(next_attempt_at)",
+];
+const RETRY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const RETRY_BASE_MS = 5 * 60 * 1000;
+const RETRY_MAX_DELAY_MS = 60 * 60 * 1000;
+const RETRY_LEASE_MS = 4 * 60 * 1000;
+const RETRY_BATCH = 25;
+
+type RetryStore = { db: DatabaseAdapter };
+
+const retryStore = (env: Bindings, db: DatabaseAdapter): RetryStore | undefined => {
+  if (envString(env, "EDGE_EVER_TEAM_DOORBELL_RETRY_ENABLED") === "false") return undefined;
+  if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true") return undefined;
+  return { db };
+};
+
+const retryDelayMs = (attempts: number): number =>
+  Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1), RETRY_MAX_DELAY_MS);
+
+const pendingId = (ref: PendingRef): string => [ref.kind, ref.entryId, ref.memoId, ref.recordId].join("\u0000");
+
+const retryTablesReady = new WeakSet<DatabaseAdapter>();
+const ensureRetryTable = async (db: DatabaseAdapter): Promise<void> => {
+  if (retryTablesReady.has(db)) return;
+  for (const sql of RETRY_TABLE_SQL) await db.prepare(sql).run();
+  retryTablesReady.add(db);
+};
+
+async function recordFailedRing(store: RetryStore, ref: PendingRef, status: string, now: number): Promise<void> {
+  await ensureRetryTable(store.db);
+  await store.db.prepare(
+    "INSERT INTO ee_hub_doorbell_pending (id, kind, entry_id, workspace_id, memo_id, record_id, record_ref,"
+    + " attempts, first_failed_at, next_attempt_at, lease_until, last_status)"
+    + " VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?)"
+    + " ON CONFLICT(kind, entry_id, memo_id, record_id) DO UPDATE SET"
+    + " attempts = attempts + 1, last_status = excluded.last_status",
+  ).bind(pendingId(ref), ref.kind, ref.entryId, ref.workspaceId, ref.memoId, ref.recordId, ref.recordRef,
+    now, now + RETRY_BASE_MS, status.slice(0, 40)).run();
+  console.warn(LOG, "retry queued", { entryId: ref.entryId, kind: ref.kind, recordRef: ref.recordRef, status });
+}
+
+async function clearPendingRing(store: RetryStore, ref: PendingRef): Promise<void> {
+  try {
+    await ensureRetryTable(store.db);
+    await store.db.prepare("DELETE FROM ee_hub_doorbell_pending WHERE id = ?").bind(pendingId(ref)).run();
+  } catch (error) {
+    console.warn(LOG, "retry clear failed", errorName(error), { entryId: ref.entryId });
+  }
+}
+
+// Sends one ring. On success clears any pending retry for the same destination and
+// record (so a later edit that rang successfully is not rung again by the cron).
+// On failure stores it for the cron. Storage errors never change the send itself.
+async function deliverDoorbell(
+  store: RetryStore | undefined, fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>,
+  endpoint: string, secret: Uint8Array<ArrayBuffer>, body: string, entryId: string, ref: PendingRef,
+): Promise<void> {
+  const outcome = await sendDoorbell(fetchPublic, endpoint, secret, body, entryId);
+  if (!store) return;
+  if (outcome.ok) {
+    await clearPendingRing(store, ref);
+    return;
+  }
+  try {
+    await recordFailedRing(store, ref, outcome.status, Date.now());
+  } catch (error) {
+    console.warn(LOG, "retry store failed", errorName(error), { entryId });
+  }
 }
 
 export const signalHubTableCommit = (db: DatabaseAdapter, commit: HubTableCommit): void => {
@@ -499,7 +596,11 @@ const routeTeamPersonalAgents = (
       record_ref: ref,
       target_agent: route.agent,
     });
-    const send = sendDoorbell(fetchPublic, endpoint.href, new TextEncoder().encode(secretText), body, route.id);
+    const send = deliverDoorbell(retryStore(env, env.storage.db), fetchPublic, endpoint.href,
+      new TextEncoder().encode(secretText), body, route.id, {
+        kind: "personal_ticket", entryId: route.id, workspaceId: commit.workspaceId, memoId: commit.memoId,
+        recordId: row.id, recordRef: ref,
+      });
     void send.then(() => undefined, error => {
       console.warn(LOG, "waitUntil rejection", errorName(error));
     });
@@ -570,4 +671,191 @@ export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: Wait
     },
   };
   return { ...teamEnv, storage: { ...teamEnv.storage, db } };
+};
+
+type PendingRow = {
+  id: string; kind: RetryKind; entry_id: string; workspace_id: string; memo_id: string; record_id: string;
+  record_ref: string; attempts: number; first_failed_at: number;
+};
+
+type RetryTarget = { endpoint: string; secret: Uint8Array<ArrayBuffer>; body: string };
+
+const readCurrentRow = async (
+  db: DatabaseAdapter, workspaceId: string, memoId: string, recordId: string,
+): Promise<{ fields: TableDocument["fields"]; cells: Record<string, unknown>; revision: number } | undefined> => {
+  const row = await db.prepare(
+    "SELECT r.cells_json AS cells_json, h.header_json AS header_json, h.revision AS revision"
+    + " FROM ee_table_records r JOIN ee_table_heads h ON h.workspace_id = r.workspace_id AND h.table_id = r.table_id"
+    + " JOIN memos m ON m.id = r.table_id AND m.is_deleted = 0"
+    + " WHERE r.workspace_id = ? AND r.table_id = ? AND r.record_id = ?",
+  ).bind(workspaceId, memoId, recordId).first<{ cells_json: string; header_json: string; revision: number }>();
+  if (!row) return undefined;
+  const header = JSON.parse(row.header_json) as { fields?: TableDocument["fields"] };
+  const cells = JSON.parse(row.cells_json) as Record<string, unknown>;
+  if (!Array.isArray(header.fields) || !cells || typeof cells !== "object") return undefined;
+  return { fields: header.fields, cells, revision: row.revision };
+};
+
+const secretFor = (env: Bindings, binding: string, pattern: RegExp): Uint8Array<ArrayBuffer> | undefined => {
+  if (!pattern.test(binding)) return undefined;
+  const text = envString(env, binding);
+  if (!text) return undefined;
+  const secret = new TextEncoder().encode(text);
+  return secret.length >= 32 ? secret : undefined;
+};
+
+// Returns the ring to send, "ineligible" to drop, or "unavailable" to try again later
+// (destination temporarily misconfigured, e.g. secret missing).
+const resolveRetry = async (
+  env: Bindings, db: DatabaseAdapter, pending: PendingRow,
+): Promise<RetryTarget | "ineligible" | "unavailable"> => {
+  const current = await readCurrentRow(db, pending.workspace_id, pending.memo_id, pending.record_id);
+  if (!current) return "ineligible";
+  const { fields, cells, revision } = current;
+  if (pending.kind === "personal_ticket") {
+    const defaultMemo = envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_MEMO_ID")?.trim();
+    const routes = parseTeamPersonalRegistry(envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_REGISTRY"));
+    if (!defaultMemo || !routes) return "ineligible";
+    const target = uniqueField(fields, "指派目標 Agent");
+    const status = uniqueField(fields, "狀態");
+    const refField = uniqueField(fields, "單號／關聯卡號");
+    const titleField = uniqueField(fields, "任務標題");
+    if (!target || !status || !refField || !titleField) return "ineligible";
+    const assignee = cellText(cells[target]);
+    const ref = cellText(cells[refField]);
+    const title = typeof cells[titleField] === "string" ? (cells[titleField] as string) : "";
+    const ringTests = envString(env, "EDGE_EVER_TEAM_PERSONAL_DOORBELL_RING_TESTS") === "true";
+    if (cells[status] !== "待接單" || !assignee || ref !== pending.record_ref || !TEAM_PERSONAL_REF_RE.test(ref)) {
+      return "ineligible";
+    }
+    if (!ringTests && (TEAM_PERSONAL_TEST_MARK.test(ref) || TEAM_PERSONAL_TEST_MARK.test(title))) return "ineligible";
+    const matches = routes.filter(route => route.enabled
+      && teamPersonalRouteMatches(route, defaultMemo, pending.workspace_id, pending.memo_id)
+      && route.assignees.includes(assignee));
+    if (matches.length !== 1 || matches[0].id !== pending.entry_id) return "ineligible";
+    const route = matches[0];
+    const secret = secretFor(env, route.secretBinding, TEAM_PERSONAL_SECRET_BINDING);
+    const endpoint = teamPersonalEndpoint(route.url);
+    if (!secret || !endpoint) return "unavailable";
+    return { endpoint: endpoint.href, secret, body: JSON.stringify({
+      event_id: crypto.randomUUID(),
+      timestamp: Math.floor(Date.now() / 1000),
+      table_revision: revision,
+      kind: "personal_ticket",
+      record_ref: ref,
+      target_agent: route.agent,
+    }) };
+  }
+  const kind = pending.kind;
+  const memo = kind === "ticket" ? ticketMemoId(env) : messageMemoId(env);
+  if (memo !== pending.memo_id) return "ineligible";
+  const registry = parseRegistry(env.EDGE_EVER_TEAM_DOORBELL_REGISTRY);
+  if (!registry) return "unavailable";
+  const targetField = uniqueField(fields, kind === "ticket" ? "接手人" : "收件人");
+  const requesterField = uniqueField(fields, kind === "ticket" ? "建單人" : "寄件人");
+  const testField = uniqueField(fields, kind === "ticket" ? "測試單" : "測試訊息");
+  const refField = uniqueField(fields, kind === "ticket" ? "單號" : "訊息編號");
+  const statusField = uniqueField(fields, "狀態");
+  if (!targetField || !requesterField || !testField || !refField || !statusField) return "ineligible";
+  const ringTests = env.EDGE_EVER_TEAM_DOORBELL_RING_TESTS === "true";
+  const targetPerson = personName(cells[targetField]);
+  const ref = cellText(cells[refField]);
+  const expectedStatus = kind === "ticket" ? "已指派" : "未讀";
+  if (!targetPerson || cells[statusField] !== expectedStatus || ref !== pending.record_ref) return "ineligible";
+  if (!ringTests && checkboxChecked(cells[testField])) return "ineligible";
+  const entry = registry.find(item => item.id === pending.entry_id);
+  if (!entry || !entry.enabled || !entry.intake || entry.person !== targetPerson) return "ineligible";
+  const secret = secretFor(env, entry.secretBinding, SECRET_BINDING);
+  const endpoint = httpsEndpoint(entry.url);
+  if (!secret || !endpoint) return "unavailable";
+  return { endpoint: endpoint.href, secret, body: JSON.stringify({
+    event_id: crypto.randomUUID(),
+    timestamp: Math.floor(Date.now() / 1000),
+    table_revision: revision,
+    kind,
+    record_ref: ref,
+    target_person: targetPerson,
+    requesting_person: personName(cells[requesterField]) ?? "",
+    target_agent: entry.agent,
+  }) };
+};
+
+export type HubDoorbellRetrySummary = {
+  checked: number; delivered: number; dropped: number; failed: number; deferred: number;
+};
+
+// Called by the 5-minute cron. Never throws.
+export const retryPendingHubDoorbells = async (
+  env: Bindings, now: number = Date.now(),
+): Promise<HubDoorbellRetrySummary> => {
+  const summary: HubDoorbellRetrySummary = { checked: 0, delivered: 0, dropped: 0, failed: 0, deferred: 0 };
+  try {
+    if (envString(env, "EDGE_EVER_TEAM_DOORBELL_RETRY_ENABLED") === "false") return summary;
+    if (env.EDGE_EVER_TEAM_DOORBELL_ENABLED !== "true" || env.EDGE_EVER_DEMO_MODE?.trim().toLowerCase() === "true") {
+      return summary;
+    }
+    const fetchPublic = env.publicNetworkFetch;
+    if (!fetchPublic) return summary;
+    const db = env.storage.db;
+    const exists = await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ee_hub_doorbell_pending'",
+    ).first<{ name: string }>();
+    if (!exists) return summary;
+    const due = await db.prepare(
+      "SELECT id, kind, entry_id, workspace_id, memo_id, record_id, record_ref, attempts, first_failed_at"
+      + " FROM ee_hub_doorbell_pending WHERE next_attempt_at <= ? AND lease_until <= ?"
+      + " ORDER BY next_attempt_at LIMIT ?",
+    ).bind(now, now, RETRY_BATCH).all<PendingRow>();
+    for (const pending of due.results) {
+      const lease = await db.prepare(
+        "UPDATE ee_hub_doorbell_pending SET lease_until = ? WHERE id = ? AND lease_until <= ?",
+      ).bind(now + RETRY_LEASE_MS, pending.id, now).run();
+      if (Number(lease.meta.changes ?? 1) === 0) continue;
+      summary.checked += 1;
+      const drop = async (reason: string) => {
+        await db.prepare("DELETE FROM ee_hub_doorbell_pending WHERE id = ?").bind(pending.id).run();
+        summary.dropped += 1;
+        console.info(LOG, "retry dropped", { reason, entryId: pending.entry_id, kind: pending.kind, recordRef: pending.record_ref });
+      };
+      if (now - pending.first_failed_at >= RETRY_MAX_AGE_MS) {
+        await drop("expired");
+        continue;
+      }
+      let target: RetryTarget | "ineligible" | "unavailable";
+      try {
+        target = await resolveRetry(env, db, pending);
+      } catch (error) {
+        console.warn(LOG, "retry eligibility check failed", errorName(error), { entryId: pending.entry_id });
+        target = "unavailable";
+      }
+      if (target === "ineligible") {
+        await drop("ineligible");
+        continue;
+      }
+      const attempts = pending.attempts + 1;
+      const postpone = async (status: string) => {
+        await db.prepare(
+          "UPDATE ee_hub_doorbell_pending SET attempts = ?, next_attempt_at = ?, lease_until = 0, last_status = ? WHERE id = ?",
+        ).bind(attempts, now + retryDelayMs(attempts), status.slice(0, 40), pending.id).run();
+      };
+      if (target === "unavailable") {
+        await postpone("unavailable");
+        summary.deferred += 1;
+        continue;
+      }
+      const outcome = await sendDoorbell(fetchPublic, target.endpoint, target.secret, target.body, pending.entry_id);
+      if (outcome.ok) {
+        await db.prepare("DELETE FROM ee_hub_doorbell_pending WHERE id = ?").bind(pending.id).run();
+        summary.delivered += 1;
+        console.info(LOG, "retry delivered", { entryId: pending.entry_id, kind: pending.kind, recordRef: pending.record_ref, attempts });
+      } else {
+        await postpone(outcome.status);
+        summary.failed += 1;
+      }
+    }
+    if (summary.checked) console.info(LOG, "retry run", summary);
+  } catch (error) {
+    console.warn(LOG, "retry run failed", errorName(error));
+  }
+  return summary;
 };
