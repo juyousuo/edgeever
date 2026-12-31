@@ -111,7 +111,7 @@ import { registerPluginDistributionRoutes } from "./plugin-distribution-routes";
 import { registerPosterRenderRoutes } from "./poster-render-routes";
 import { registerSyncRoutes } from "./sync-routes";
 import { registerSharedTableRoutes } from "./shared-table-routes";
-import { attachHubDoorbell } from "./hub-doorbell";
+import { attachHubDoorbell, retryPendingHubDoorbells } from "./hub-doorbell";
 import { registerMemoRoutes } from "./memo-routes";
 import { registerScheduledTaskRoutes } from "./scheduled-task-routes";
 import { registerConnectorRoutes } from "./connector-routes";
@@ -655,6 +655,11 @@ const worker = {
       ctx.waitUntil(backfillMemoTitleFeed(runtimeEnv.storage.db));
       ctx.waitUntil(backfillSearchDocumentsBatch(runtimeEnv.storage.db).catch((error) => {
         console.warn("[search] scheduled segmentation backfill failed", error);
+      }));
+      // JUY-47: retry hub doorbell rings that failed (no-op unless the team doorbell is enabled).
+      ctx.waitUntil(retryPendingHubDoorbells({
+        ...runtimeEnv,
+        publicNetworkFetch: (url, init) => fetch(url, init),
       }));
     }
     if (!isDemoMode(runtimeEnv) || controller.cron !== (env.EDGE_EVER_DEMO_RESET_CRON || "0 19 * * *")) {
