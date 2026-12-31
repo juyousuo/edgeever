@@ -1,9 +1,11 @@
+import { TablePropertyHistoryStore } from "./table-property-history";
 import { hydrateSharedMemoRows } from "./table-memo-storage";
 import { readBackupTableChanges, readBackupTablePage } from "./backup-table-export";
 import { ChunkedTableRestore, tableRestoreActionSchema } from "./backup-table-restore";
 import {
   emptyDoc,
   JsonBackupResourceMetadataSchema,
+  LEGACY_TABLE_HYDRATION_LIMIT,
   RestoreJsonMemosSchema,
   RestoreJsonNotebooksSchema,
   type JsonBackupMemo,
@@ -41,6 +43,7 @@ import type { DatabaseAdapter } from "./storage-contract";
 import type { initiateResourceRestoreUpload as initiateResourceRestoreUploadService } from "./resource-upload-service";
 
 export type BackupMemoDetailRow = {
+  page_notebook_id?: string | null;
   id: string;
   notebook_id: string;
   title: string | null;
@@ -149,8 +152,8 @@ const sharedBackupBody = (alias: string, compact: boolean) => ["content_json", "
 const memoExportSelectSql = (compact = false) => `SELECT m.id, m.notebook_id, m.title, m.excerpt, m.tags_json, m.is_pinned,
             m.is_archived, m.is_deleted, m.created_at, m.updated_at, m.deleted_at, mc.revision,
             ${sharedBackupBody("mc", compact)}, mc.content_hash, mc.shared_table_revision,
-            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id,
-            m.id IN (SELECT memo_id FROM original_memos) AS marked_original${compact ? ", EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id) AS has_history" : ""}
+            m.source_memo_ids, m.merge_source_count, m.merged_into_memo_id, m.row_table_id, m.row_record_id, m.page_notebook_id,
+            m.id IN (SELECT memo_id FROM original_memos) AS marked_original${compact ? ", (mc.shared_table_revision IS NULL AND EXISTS(SELECT 1 FROM memo_revisions r WHERE r.memo_id = m.id)) AS has_history" : ""}
      FROM memos m
      INNER JOIN memo_contents_for_read mc ON mc.memo_id = m.id`;
 const MEMO_EXPORT_SELECT_SQL = memoExportSelectSql();
@@ -177,7 +180,11 @@ const readBackupState = (database: DatabaseAdapter, workspaceId: string) => data
   `SELECT w.created_at AS identity, CAST(w.backup_revision AS TEXT) AS backup_revision,
      (SELECT COUNT(*) FROM notebooks WHERE workspace_id = w.id AND is_deleted = 0) AS notebooks,
      (SELECT COUNT(*) FROM memos WHERE workspace_id = w.id AND is_deleted = 0) AS memos,
-     (SELECT COUNT(*) FROM memo_revisions r JOIN memos m ON m.id = r.memo_id WHERE m.workspace_id = w.id AND m.is_deleted = 0) AS revisions,
+     (SELECT COUNT(*) FROM memo_revisions r
+      JOIN memos m ON m.id = r.memo_id
+      JOIN memo_contents_for_read mc ON mc.memo_id = m.id
+      WHERE m.workspace_id = w.id AND m.is_deleted = 0
+        AND (NOT EXISTS(SELECT 1 FROM ee_table_activation WHERE id = 1) OR mc.shared_table_revision IS NULL)) AS revisions,
      (SELECT COUNT(*) FROM resources r JOIN memos m ON m.id = r.memo_id WHERE m.workspace_id = w.id AND m.is_deleted = 0 AND r.is_deleted = 0) AS resources,
      (SELECT COUNT(*) FROM ai_prompt_templates WHERE workspace_id = w.id) AS prompts,
      EXISTS(SELECT 1 FROM ee_table_activation WHERE id = 1) AS table_active
@@ -190,7 +197,7 @@ const readBackupRelations = async (database: DatabaseAdapter, workspaceId: strin
   const [resources, revisions] = await Promise.all([
     database.prepare(
       `SELECT id, memo_id, original_memo_id, bucket_name, object_key, storage_config_id, kind, mime_type,
-              filename, byte_size, sha256, width, height, created_at, updated_at
+              filename, byte_size, sha256, width, height, created_at, updated_at, source_modified_at
        FROM resources WHERE is_deleted = 0 AND memo_id IN (${placeholders})
        ORDER BY memo_id ASC, created_at ASC, id ASC`,
     ).bind(...memoIds).all<ResourceRow>(),
@@ -262,6 +269,7 @@ const listMarkdownExportPage = async (
   limit: number,
   offset: number,
   memoIds: string[] | null,
+  notebookId: string | undefined,
   includeTotal = true,
   cursor?: ExportCursor,
 ) => {
@@ -269,26 +277,31 @@ const listMarkdownExportPage = async (
     return emptyMarkdownExportPage();
   }
 
-  if (!memoIds) {
+  if (!memoIds && !notebookId) {
     return listBackupPage(database, workspaceId, limit, offset, includeTotal, cursor);
   }
 
-  // json_each keeps the D1 bound-parameter count fixed (workspace + JSON + limit/offset).
-  const memoIdsJson = JSON.stringify(memoIds);
+  const subtree = notebookId ? `WITH RECURSIVE subtree(id) AS (
+    SELECT id FROM notebooks WHERE workspace_id = ? AND id = ? AND is_deleted = 0
+    UNION
+    SELECT n.id FROM subtree s CROSS JOIN notebooks n ON n.parent_id = s.id
+    WHERE n.workspace_id = ? AND n.is_deleted = 0
+  )` : "";
+  const filter = notebookId ? "m.notebook_id IN (SELECT id FROM subtree)" : "m.id IN (SELECT value FROM json_each(?))";
+  const bindings = notebookId ? [workspaceId, notebookId, workspaceId, workspaceId] : [workspaceId, JSON.stringify(memoIds)];
   return Promise.all([
     database.prepare(
-      `${MEMO_EXPORT_SELECT_SQL}
+      `${subtree} ${MEMO_EXPORT_SELECT_SQL}
        WHERE m.workspace_id = ? AND m.is_deleted = 0
-         AND m.id IN (SELECT value FROM json_each(?))
+         AND ${filter}
          ${cursor ? "AND (m.created_at, m.id) > (?, ?)" : ""}
        ORDER BY m.created_at ASC, m.id ASC
        LIMIT ?${cursor ? "" : " OFFSET ?"}`,
-    ).bind(workspaceId, memoIdsJson, ...(cursor ? [cursor.createdAt, cursor.id] : []), includeTotal ? limit : limit + 1, ...(cursor ? [] : [offset])).all<BackupMemoDetailRow>(),
+    ).bind(...bindings, ...(cursor ? [cursor.createdAt, cursor.id] : []), includeTotal ? limit : limit + 1, ...(cursor ? [] : [offset])).all<BackupMemoDetailRow>(),
     includeTotal ? database.prepare(
-      `SELECT COUNT(*) AS count FROM memos
-       WHERE workspace_id = ? AND is_deleted = 0
-         AND id IN (SELECT value FROM json_each(?))`,
-    ).bind(workspaceId, memoIdsJson).first<{ count: number }>() : Promise.resolve(null),
+      `${subtree} SELECT COUNT(*) AS count FROM memos m
+       WHERE m.workspace_id = ? AND m.is_deleted = 0 AND ${filter}`,
+    ).bind(...bindings).first<{ count: number }>() : Promise.resolve(null),
   ]);
 };
 
@@ -309,6 +322,11 @@ export const registerBackupRoutes = (
         )
       : null;
   };
+
+  const backupMemo = (row: BackupMemoDetailRow) => ({
+    ...dependencies.mapMemoDetail(row),
+    ...(row.page_notebook_id ? { pageNotebookId: row.page_notebook_id } : {}),
+  });
 
   app.get("/api/v1/backups/state", async (context) => {
     const denied = requireScopes(context, "read:memos", "read:resources");
@@ -338,7 +356,7 @@ export const registerBackupRoutes = (
     if (restricted) return restricted;
     context.header("Cache-Control", "private, no-store");
     const kind = context.req.query("kind");
-    if (!["memos", "notebooks", "prompts", "revisions", "table", "tableChanges", "check"].includes(kind ?? "")) return badRequest(context, "Unknown backup data kind.");
+    if (!["memos", "notebooks", "prompts", "revisions", "table", "tableChanges", "tablePropertyHistory", "check"].includes(kind ?? "")) return badRequest(context, "Unknown backup data kind.");
     if (kind === "notebooks") {
       const notebookDenied = requireScopes(context, "read:notebooks");
       if (notebookDenied) return notebookDenied;
@@ -363,6 +381,18 @@ export const registerBackupRoutes = (
     const chunked = context.req.query("tableChunks") === "1";
     const limit = dependencies.clampNumber(Number(context.req.query("limit") ?? 25) || 25, 1, chunked || kind === "revisions" ? 10 : 50);
     const memoId = context.req.query("memoId");
+    if (kind === "tablePropertyHistory") {
+      if (!memoId) return badRequest(context, "A backup memo ID is required.");
+      const since = Number(context.req.query("since") ?? 0), through = Number(context.req.query("through"));
+      const head = await database.prepare(`SELECT h.revision FROM ee_table_heads h JOIN memos m ON m.id=h.table_id AND m.workspace_id=h.workspace_id
+        WHERE h.workspace_id=? AND h.table_id=? AND m.is_deleted=0`).bind(workspaceId, memoId).first<{ revision: number }>();
+      if (!head || through > head.revision) return notFound(context, "Backup property history not found.");
+      let cursor;
+      try { cursor = after ? JSON.parse(after) : undefined; } catch { return badRequest(context, "Invalid property history cursor."); }
+      const page = await new TablePropertyHistoryStore(database).page(workspaceId, memoId, through, since, cursor);
+      if (!await unchanged()) return changed();
+      return context.json(page);
+    }
     if (kind === "tableChanges") {
       const revisionId = context.req.query("revisionId");
       if (!memoId || !revisionId) return badRequest(context, "A memo and revision ID are required for table history.");
@@ -385,8 +415,8 @@ export const registerBackupRoutes = (
       const page = rows.results.slice(0, limit);
       const selected = chunked ? page : await hydrateSharedMemoRows(database, workspaceId, page);
       ids = rows.results.map((row) => row.id);
-      result = { memos: selected.map(dependencies.mapMemoDetail), ...await readBackupRelations(database, workspaceId, selected.map((row) => row.id), !chunked),
-        ...(chunked ? { tableHistoryDeltas: true, memosWithHistory: page.filter((row) => row.has_history).map((row) => row.id) } : {}) };
+      result = { memos: selected.map(backupMemo), ...await readBackupRelations(database, workspaceId, selected.map((row) => row.id), !chunked),
+        ...(chunked ? { tableHistoryDeltas: true, memosWithHistory: page.filter((row) => row.has_history && row.shared_table_revision == null).map((row) => row.id) } : {}) };
     } else if (kind === "revisions") {
       if (!memoId) return badRequest(context, "A backup memo ID is required.");
       const rows = await database.prepare(`SELECT r.id, r.memo_id, r.revision, r.title, r.tags_json,
@@ -423,22 +453,47 @@ export const registerBackupRoutes = (
     const cursor = parseExportCursor(context.req.query("cursor"));
     if (cursor === null) return apiError(context, "invalid_export_cursor", "Invalid export cursor.", 400);
     const offset = cursor?.offset ?? dependencies.clampNumber(Number(context.req.query("offset") ?? 0), 0, 1_000_000);
+    const notebookId = context.req.query("notebookId")?.trim();
+    if (notebookId === "" || (notebookId && context.req.query("ids") !== undefined)) {
+      return badRequest(context, "Specify a notebook or note IDs separately.");
+    }
+    if (notebookId) {
+      const notebookDenied = requireScopes(context, "read:notebooks");
+      if (notebookDenied) return notebookDenied;
+    }
     const parsedIds = parseMarkdownExportMemoIds(context.req.query("ids"));
     const includeTotal = cursor ? context.req.query("includeTotal") === "1" : offset === 0 || context.req.query("includeTotal") !== "0";
     if (parsedIds.error === "too_many") {
       return badRequest(context, `Export at most ${MAX_MARKDOWN_EXPORT_MEMO_IDS} notes at a time.`);
     }
     const workspaceId = getWorkspaceId(context);
+    const version = notebookId && !offset ? await readBackupVersion(context.env.storage.db, workspaceId) : null;
+    if (notebookId) context.header("Cache-Control", "private, no-store");
     const [memoRows, totalRow] = await listMarkdownExportPage(
       context.env.storage.db,
       workspaceId,
       limit,
       offset,
       parsedIds.ids,
+      notebookId,
       includeTotal,
       cursor,
     );
-    const page = await hydrateSharedMemoRows(context.env.storage.db, workspaceId, memoRows.results.slice(0, limit));
+    const page = (
+      await hydrateSharedMemoRows(
+        context.env.storage.db,
+        workspaceId,
+        memoRows.results.slice(0, limit),
+        { maxRows: LEGACY_TABLE_HYDRATION_LIMIT, truncate: true },
+      )
+    ).map((row) =>
+      row.table_truncated && row.table_record_count !== undefined
+        ? {
+            ...row,
+            content_markdown: `${row.content_markdown}\n\n> Note: Table export truncated to the first ${LEGACY_TABLE_HYDRATION_LIMIT} of ${row.table_record_count} records. Use EdgeEver ZIP backup for complete data.`,
+          }
+        : row,
+    );
     const memoIds = page.map((row) => row.id);
     let resources: Resource[] = [];
 
@@ -446,7 +501,7 @@ export const registerBackupRoutes = (
       const placeholders = memoIds.map(() => "?").join(", ");
       const resourceRows = await context.env.storage.db.prepare(
         `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind, r.mime_type,
-                r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at
+                r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at, r.source_modified_at
          FROM resources r
          WHERE r.is_deleted = 0 AND r.memo_id IN (${placeholders})
          ORDER BY r.memo_id ASC, r.created_at ASC, r.id ASC`,
@@ -456,6 +511,8 @@ export const registerBackupRoutes = (
 
     const totalCount = totalRow?.count ?? page.length;
     return context.json({
+      ...(notebookId ? { notebookId } : {}),
+      ...(version ? { version: { identity: version.identity, backupRevision: version.backup_revision } } : {}),
       memos: page.map(dependencies.mapMemoDetail),
       resources,
       ...(includeTotal ? { totalCount } : {}),
@@ -476,13 +533,25 @@ export const registerBackupRoutes = (
     const workspaceId = getWorkspaceId(context);
     const includeTotal = cursor ? context.req.query("includeTotal") === "1" : offset === 0 || context.req.query("includeTotal") !== "0";
     const [memoRows, totalRow] = await listBackupPage(context.env.storage.db, workspaceId, limit, offset, includeTotal, cursor);
-    const page = await hydrateSharedMemoRows(context.env.storage.db, workspaceId, memoRows.results.slice(0, limit));
+    const page = await hydrateSharedMemoRows(
+      context.env.storage.db,
+      workspaceId,
+      memoRows.results.slice(0, limit),
+      {
+        maxRows: LEGACY_TABLE_HYDRATION_LIMIT,
+        limitError: {
+          code: "backup_requires_table_chunks",
+          message: "Workspace contains a table with more than 2,000 records; use chunked backup (/api/v1/backups/data?tableChunks=1).",
+          status: 409,
+        },
+      },
+    );
     const memoIds = page.map((row) => row.id);
     const { resources, revisions } = await readBackupRelations(context.env.storage.db, workspaceId, memoIds);
 
     const totalCount = totalRow?.count ?? page.length;
     return context.json({
-      memos: page.map(dependencies.mapMemoDetail),
+      memos: page.map(backupMemo),
       resources,
       revisions,
       ...(includeTotal ? { totalCount } : {}),
@@ -536,6 +605,7 @@ export const registerBackupRoutes = (
     switch (input.action) {
       case "start": await restore.start(input as Omit<BackupTableRestoreStart, "restoreId">); break;
       case "snapshot": await restore.snapshot(input as BackupTableRestoreSnapshot); break;
+      case "propertyHistory": await restore.propertyHistory(input.ordinal, input.history); break;
       case "rows": await restore.rows(input.ordinal, input.rows as BackupTableRow[]); break;
       case "publish": await restore.publish(); break;
       case "cancel": await restore.cancel(); break;
@@ -639,8 +709,8 @@ export const registerBackupRoutes = (
       await context.env.storage.db.prepare(
         `INSERT INTO resources (
           id, memo_id, original_memo_id, bucket_name, object_key, storage_config_id, kind, mime_type, filename,
-          byte_size, sha256, width, height, metadata_json, is_deleted, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL)
+          byte_size, sha256, width, height, metadata_json, is_deleted, created_at, updated_at, source_modified_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL)
         ON CONFLICT(id) DO UPDATE SET
           memo_id = excluded.memo_id,
           original_memo_id = excluded.original_memo_id,
@@ -657,6 +727,7 @@ export const registerBackupRoutes = (
           metadata_json = excluded.metadata_json,
           is_deleted = 0,
           updated_at = excluded.updated_at,
+          source_modified_at = excluded.source_modified_at,
           deleted_at = NULL`,
       ).bind(
         metadata.id,
@@ -675,6 +746,7 @@ export const registerBackupRoutes = (
         JSON.stringify({ source: "edgeever-zip-import" }),
         metadata.createdAt,
         now,
+        metadata.sourceModifiedAt ?? null,
       ).run();
     } catch (error) {
       await destination.store.delete(objectKey);

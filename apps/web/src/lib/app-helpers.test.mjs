@@ -57,6 +57,7 @@ import {
   EDITOR_OUTLINE_COLLAPSED_STORAGE_KEY,
   EDITOR_CONTENT_ALIGNMENT_STORAGE_KEY,
   EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY,
+  EDITOR_TOOLBAR_VISIBLE_STORAGE_KEY,
   EDITOR_PHONE_PREVIEW_STORAGE_KEY,
   EDITOR_PHONE_PREVIEW_FOLLOW_STORAGE_KEY,
   MEMO_LIST_WIDTH_STORAGE_KEY,
@@ -95,6 +96,7 @@ import {
   readMemoListWidthPreference,
   readEditorOutlineCollapsedPreference,
   readEditorToolbarExpandedPreference,
+  readEditorToolbarVisiblePreference,
   readEditorPhonePreviewPreference,
   readEditorPhonePreviewFollowPreference,
   readShortcutSettingsPreference,
@@ -110,6 +112,7 @@ import {
   writeMemoListWidthPreference,
   writeEditorOutlineCollapsedPreference,
   writeEditorToolbarExpandedPreference,
+  writeEditorToolbarVisiblePreference,
   writeEditorPhonePreviewPreference,
   writeEditorPhonePreviewFollowPreference,
   resolveSelectionMoveTargetNotebookId,
@@ -379,6 +382,29 @@ describe("editor toolbar expanded preference", () => {
 
     writeEditorToolbarExpandedPreference(false);
     expect(values.get(EDITOR_TOOLBAR_EXPANDED_STORAGE_KEY)).toBe("false");
+  });
+});
+
+describe("editor toolbar visible preference", () => {
+  test("defaults to visible and only hides on an explicit false value", () => {
+    const values = installLocalStorage();
+    expect(readEditorToolbarVisiblePreference()).toBe(true);
+
+    values.set(EDITOR_TOOLBAR_VISIBLE_STORAGE_KEY, "true");
+    expect(readEditorToolbarVisiblePreference()).toBe(true);
+
+    values.set(EDITOR_TOOLBAR_VISIBLE_STORAGE_KEY, "false");
+    expect(readEditorToolbarVisiblePreference()).toBe(false);
+  });
+
+  test("persists visible and hidden values", () => {
+    const values = installLocalStorage();
+
+    writeEditorToolbarVisiblePreference(false);
+    expect(values.get(EDITOR_TOOLBAR_VISIBLE_STORAGE_KEY)).toBe("false");
+
+    writeEditorToolbarVisiblePreference(true);
+    expect(values.get(EDITOR_TOOLBAR_VISIBLE_STORAGE_KEY)).toBe("true");
   });
 });
 
@@ -933,7 +959,11 @@ describe("workspace shortcut preferences", () => {
     expect(canToggleNotebookSidebar({ isDesktop: false, focusModeActive: false })).toBe(false);
     expect(canToggleNotebookSidebar({ isDesktop: false, focusModeActive: true })).toBe(false);
     // The workspace checks the same flag that hides the sidebar in its layout.
-    const workspaceSource = readFileSync(new URL("../components/WorkspaceApp.tsx", import.meta.url), "utf8");
+    const workspaceSource = [
+      readFileSync(new URL("../components/WorkspaceApp.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/workspace/WorkspaceEditorSurface.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../hooks/useWorkspaceShortcutsAndBack.ts", import.meta.url), "utf8"),
+    ].join("\n");
     expect(workspaceSource).toContain("canToggleNotebookSidebar({ isDesktop, focusModeActive: desktopFocusModeActive })");
   });
 
@@ -1036,9 +1066,17 @@ describe("workspace shortcut preferences", () => {
   });
 
   test("routes the focus shortcuts to the note editor in both windows", () => {
-    const workspaceSource = readFileSync(new URL("../components/WorkspaceApp.tsx", import.meta.url), "utf8");
+    const workspaceSource = [
+      readFileSync(new URL("../components/WorkspaceApp.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/workspace/WorkspaceEditorSurface.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../hooks/useWorkspaceShortcutsAndBack.ts", import.meta.url), "utf8"),
+    ].join("\n");
     const noteWindowSource = readFileSync(new URL("../components/NoteWindowApp.tsx", import.meta.url), "utf8");
-    const editorSource = readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8");
+    const editorSource = [
+      readFileSync(new URL("../components/EditorPane.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/editor/EditorPaneHeader.tsx", import.meta.url), "utf8"),
+      readFileSync(new URL("../components/editor/useEditorShortcutTokens.ts", import.meta.url), "utf8"),
+    ].join("\n");
     expect(workspaceSource).toContain("titleFocusToken={noteTitleFocusToken}");
     expect(workspaceSource).toContain("bodyFocusToken={noteBodyFocusToken}");
     expect(noteWindowSource).toContain("titleFocusToken={tokens.title}");

@@ -1,4 +1,5 @@
 export * from "./content";
+export * from "./code-block";
 export * from "./document-extensions";
 export * from "./image-alignment";
 export * from "./companion";
@@ -37,6 +38,7 @@ export * from "./startup-notebook";
 export * from "./notebook-appearance";
 export * from "./revision-diff";
 export * from "./resource-links";
+export * from "./resource-timestamps";
 export * from "./schemas";
 export * from "./sharing";
 export * from "./search-segmentation";
@@ -50,6 +52,7 @@ export * from "./diagram-canvas";
 export * from "./infographic";
 export * from "./infographic-syntax";
 export * from "./table";
+export * from "./table-formula-text";
 export {
   extractClipboardTable,
   parseHtmlTable,
@@ -80,6 +83,7 @@ export * from "./front-matter";
 
 export * from "./poster";
 export * from "./whiteboard";
+export * from "./embedded-canvas";
 
 export * from "./poster-fonts";
 export * from "./poster-platforms";
@@ -100,3 +104,4 @@ export * from "./client-id";
 export * from "./template-title";
 export * from "./tool-visual-output";
 export * from "./connectors";
+export * from "./legal-notice";

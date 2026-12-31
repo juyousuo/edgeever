@@ -1,4 +1,7 @@
 import {
+  EMBEDDED_CANVAS_NODE_TYPE,
+  EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  EMBEDDED_CANVAS_SCENE_FILENAME,
   SUPPORTED_IMAGE_MIME_TYPES,
   WHITEBOARD_PREVIEW_FILENAME,
   WHITEBOARD_SCENE_FILENAME,
@@ -15,6 +18,7 @@ import type { AppContext, AuditActor } from "./api-context";
 import { AppError } from "./app-error";
 import { createId, isoNow } from "./entity-utils";
 import { sha256Bytes } from "./hash-utils";
+import { assertInstanceUploadAllowed } from "./instance-policy";
 import { resolveObjectStorage } from "./object-storage";
 import { explainOriginal, keepOriginalFile } from "./original-texts";
 import { getWorkspaceId } from "./request-auth";
@@ -47,6 +51,7 @@ export type ResourceRow = {
   height: number | null;
   created_at: string;
   updated_at: string;
+  source_modified_at?: string | null;
   is_deleted?: number;
 };
 
@@ -86,6 +91,7 @@ export const mapResource = (row: ResourceRow): Resource => ({
   height: row.height,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+  sourceModifiedAt: row.source_modified_at ?? null,
   url: `/api/v1/resources/${row.id}/blob`,
 });
 
@@ -200,7 +206,7 @@ export const getResourceRow = async (
   database
     .prepare(
       `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind, r.mime_type,
-              r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at, r.is_deleted
+              r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at, r.source_modified_at, r.is_deleted
        FROM resources r
        INNER JOIN memos m ON m.id = r.memo_id
        WHERE r.id = ? AND m.workspace_id = ?${includeDeleted ? "" : " AND r.is_deleted = 0"}`,
@@ -216,7 +222,7 @@ export const listResourcesForMemo = async (
   const rows = await database
     .prepare(
       `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind, r.mime_type,
-              r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at
+              r.filename, r.byte_size, r.sha256, r.width, r.height, r.created_at, r.updated_at, r.source_modified_at
        FROM resources r
        INNER JOIN memos m ON m.id = r.memo_id
        WHERE r.memo_id = ? AND m.workspace_id = ? AND r.is_deleted = 0
@@ -230,6 +236,9 @@ export const listResourcesForMemo = async (
 
 const INTERNAL_WHITEBOARD_RESOURCE_FILTER = `AND NOT (
   instr(COALESCE(mc.content_markdown, ''), '<!-- edgeever-whiteboard-v1:') > 0
+  AND COALESCE(r.filename, '') IN (?, ?)
+) AND NOT (
+  instr(COALESCE(mc.content_json, ''), '"${EMBEDDED_CANVAS_NODE_TYPE}"') > 0
   AND COALESCE(r.filename, '') IN (?, ?)
 )`;
 
@@ -245,12 +254,17 @@ export const listWorkspaceResources = async (
   const accessBinds = notebookAccess?.restricted
     ? notebookAccessBinds(notebookAccess, "read")
     : [];
-  const internalResourceBinds = [WHITEBOARD_SCENE_FILENAME, WHITEBOARD_PREVIEW_FILENAME];
+  const internalResourceBinds = [
+    WHITEBOARD_SCENE_FILENAME,
+    WHITEBOARD_PREVIEW_FILENAME,
+    EMBEDDED_CANVAS_SCENE_FILENAME,
+    EMBEDDED_CANVAS_PREVIEW_FILENAME,
+  ];
   const [rows, stats] = await Promise.all([
     database.prepare(
       `SELECT r.id, r.memo_id, r.original_memo_id, r.bucket_name, r.object_key, r.storage_config_id, r.kind,
               r.mime_type, r.filename, r.byte_size, r.sha256, r.width, r.height,
-              r.created_at, r.updated_at, m.title AS memo_title, m.excerpt AS memo_excerpt,
+              r.created_at, r.updated_at, r.source_modified_at, m.title AS memo_title, m.excerpt AS memo_excerpt,
               m.is_deleted AS memo_is_deleted
        FROM resources r
        INNER JOIN memos m ON m.id = r.memo_id
@@ -291,6 +305,7 @@ type ResourceCreateInput = {
   mimeType: string;
   bytes: Uint8Array;
   actor: AuditActor;
+  sourceModifiedAt?: string | null;
   metadata?: Record<string, unknown>;
   /**
    * The note's workspace. Required on routes without a signed-in user, such
@@ -338,8 +353,8 @@ const storeResource = async (
       context.env.storage.db.prepare(
         `INSERT INTO resources (
           id, memo_id, bucket_name, object_key, storage_config_id, kind, mime_type, filename,
-          byte_size, sha256, width, height, metadata_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          byte_size, sha256, width, height, metadata_json, created_at, updated_at, source_modified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         resourceId,
         input.memoId,
@@ -356,6 +371,7 @@ const storeResource = async (
         JSON.stringify(metadata),
         now,
         now,
+        input.sourceModifiedAt ?? null,
       ),
       auditStatement(
         context.env.storage.db,
@@ -384,6 +400,7 @@ export const createImageResource = async (
   input: ResourceCreateInput & { source: "upload" | "mcp" },
 ): Promise<Resource> => {
   validateImageUpload(input.mimeType, input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_IMAGE_UPLOAD_BYTES);
   const processed = prepareImageForStorage(input);
   const extension = inferImageExtension(processed.filename, processed.mimeType);
   return storeResource(context, {
@@ -405,6 +422,7 @@ export const createAttachmentResource = async (
   input: ResourceCreateInput,
 ): Promise<Resource> => {
   validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(context.env, input.bytes.byteLength, MAX_ATTACHMENT_UPLOAD_BYTES);
   return storeResource(context, {
     ...input,
     kind: "attachment",
@@ -436,6 +454,12 @@ export const replaceResourceContent = async (
 
   if (current.kind === "image") validateImageUpload(input.mimeType, input.bytes.byteLength);
   else validateAttachmentUpload(input.bytes.byteLength);
+  await assertInstanceUploadAllowed(
+    context.env,
+    input.bytes.byteLength,
+    current.kind === "image" ? MAX_IMAGE_UPLOAD_BYTES : MAX_ATTACHMENT_UPLOAD_BYTES,
+    Math.max(0, input.bytes.byteLength - current.byte_size),
+  );
 
   const filename = (input.preserveFilename ? current.filename : normalizeFilename(input.filename)) || current.filename || input.resourceId;
   const mimeType = input.mimeType || "application/octet-stream";
@@ -564,7 +588,7 @@ export const setResourceContentHeaders = (
 
 /** Builds a 200 or 206 resource blob response with Content-Length, Range, and validator headers. */
 export const createResourceBlobResponse = (
-  resource: Pick<ResourceRow, "kind" | "mime_type" | "filename" | "byte_size">,
+  resource: Pick<ResourceRow, "kind" | "mime_type" | "filename" | "byte_size"> & { source_modified_at?: string | null },
   object: BlobObjectAdapter,
   byteRange: ByteRangeResult,
   options?: {
@@ -595,6 +619,9 @@ export const createResourceBlobResponse = (
     headers.set("Content-Length", String(resource.byte_size));
   }
   setResourceContentHeaders(headers, resource);
+  if (resource.source_modified_at) {
+    headers.set("X-EdgeEver-Source-Modified-At", resource.source_modified_at);
+  }
   if (options?.extraHeaders) {
     for (const [name, value] of Object.entries(options.extraHeaders)) {
       headers.set(name, value);

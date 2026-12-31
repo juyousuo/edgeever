@@ -1,10 +1,15 @@
 export const noteImportEs = {
   "destinationLoadFailed": "No se pudieron cargar los cuadernos de destino.",
-  "importNotes": "Importar notas",
+  "importNotes": "Importar desde archivos o apps",
   "sourceType": "Origen",
   "fileSources": "Archivos locales",
   "appSources": "Aplicaciones de notas",
   "markdownImport": "Importar Markdown",
+  "yuqueHint": "Selecciona una exportación de Yuque (.lakebook).",
+  "yuqueScope": "Se omiten {{skipped}} elementos. {{external}} enlaces o recursos siguen siendo externos.",
+  "yuqueSheets": "Importar valores ({{selected}}/{{total}} hojas)",
+  "yuqueLoss": "Se omiten las hojas sin marcar. La primera fila se conserva como datos. Se pierden formatos, combinaciones, unidades y reglas de selección. Las fórmulas no se importan ni recalculan. La caché puede estar obsoleta. Los resultados ausentes, erróneos o incompatibles quedan en blanco.",
+  "yuqueValues": "{{rows}} filas × {{columns}} columnas · Fórmulas {{formulas}} · Ausentes o erróneos {{missing}} · Incompatibles {{unsupported}}",
   "docxHint": "Elige uno o varios archivos .docx. Cada archivo se convertirá en una nota editable con títulos, texto, imágenes incrustadas y tablas básicas. Los diseños complejos pueden cambiar.",
   "pptxHint": "Elige uno o varios archivos .pptx. Cada presentación se convertirá en una nota editable organizada por diapositivas con títulos, listas, tablas, imágenes incrustadas y notas del orador.",
   "pdfHint": "Elige uno o varios archivos .pdf con texto. Cada archivo se convertirá en una nota editable organizada por páginas. Los PDF escaneados sin capa de texto no se convierten por OCR.",
@@ -53,6 +58,10 @@ export const noteImportEs = {
   "siyuanHint": "Exporta Markdown con assets. No se admiten copias .sy ni se reconstruyen referencias a bloques.",
   "flomoHint": "Cada nueva importación crea notas nuevas, incluso con el mismo ZIP. Se usa la zona horaria del sistema.",
   "issues": {
+    "yuqueUnsupported": "Se omitió un elemento incompatible.",
+    "yuqueNoBody": "Sin contenido publicado. Se omitió.",
+    "yuqueInvalidSheet": "Se omitió una hoja sin datos, incompatible o demasiado grande.",
+    "yuqueCards": "Se perderán algunos elementos incrustados o formatos.",
     "invalidDocx": "No se pudo leer el documento de Word. Comprueba si está dañado o cifrado y guárdalo como .docx.",
     "invalidDocxImage": "No se pudo leer una imagen incrustada. Revísala o conviértela a PNG, JPEG, GIF, WebP o AVIF.",
     "docxExternalImage": "Se omitirán las imágenes externas. Incrústalas en Word antes de importar para conservarlas.",
@@ -73,6 +82,7 @@ export const noteImportEs = {
     "duplicatePath": "El archivo contiene rutas duplicadas.",
     "symlink": "Los enlaces simbólicos y los archivos especiales no se pueden importar.",
     "invalidProperties": "No se pueden analizar las propiedades de la nota.",
+    "skippedInvalidProperties": "Se omitió este archivo porque no se pudo analizar su frontmatter YAML.",
     "conflictingTimes": "Dos propiedades especifican horas diferentes.",
     "invalidTime": "La hora original no es válida o no tiene zona horaria; se conserva como texto original.",
     "missingTimes": "Faltan las marcas de tiempo originales; se usará la hora de importación para los campos ausentes.",
@@ -95,6 +105,7 @@ export const noteImportEs = {
     "invalidArchive": "No se puede leer el archivo por completo."
   },
   "errors": {
+    "invalidLakebook": "Elige un archivo .lakebook completo y verifica su índice.",
     "chooseSingleMarkdownSource": "Elige un archivo Markdown o una carpeta.",
     "chooseMarkdownDestination": "Elige un cuaderno de destino.",
     "preflightErrors": "Corrige los errores de comprobación previa antes de importar.",

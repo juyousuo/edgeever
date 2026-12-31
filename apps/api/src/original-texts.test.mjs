@@ -16,6 +16,7 @@ import { deleteFilesLeftOver, deleteReleasedFiles } from "./file-deletions.ts";
 import { isOriginalSql, setMemoOriginal } from "./original-texts.ts";
 import { createAttachmentResource } from "./resource-service.ts";
 import { createSelfHostedStorageAdapter } from "./self-hosted-storage-adapter.ts";
+import { createUniversalConnectorRegistry } from "@edgeever/connectors";
 import { refreshFactOverviews } from "./table-fact-overview.ts";
 import { runOnlineTableMigration } from "./table-storage-migration.ts";
 
@@ -85,7 +86,18 @@ const create = async () => {
     const response = await fetchEdgeEverApp(new Request(`https://notes.example.com${path}`, {
       method, headers: { ...(token === "person" ? { Cookie: "edgeever_session=signed-in" } : { Authorization: `Bearer edgeever_token_${token}` }), Accept: "application/json, text/event-stream", ...(form || body === undefined ? {} : { "Content-Type": "application/json" }) },
       ...(body === undefined ? {} : { body: form ? body : JSON.stringify(body) }),
-    }), { storage, EDGE_EVER_AUTH_PASSWORD: "configured", EDGE_EVER_RUNTIME: "self-hosted-bun" }, { waitUntil: () => undefined, passThroughOnException: () => undefined });
+    }), { storage, EDGE_EVER_AUTH_PASSWORD: "configured", EDGE_EVER_RUNTIME: "self-hosted-bun", connectorRegistry: createUniversalConnectorRegistry({ manifests: [{
+      id: "mock-desktop-mail", category: "email", name: "Mock Desktop Mail", description: "Desktop-only mailbox provider manifest.",
+      runtimes: ["desktop"], capabilities: ["browse", "pull"],
+      credentialFields: [
+        { key: "host", type: "text", label: "Host", required: true },
+        { key: "port", type: "number", label: "Port", defaultValue: 993 },
+        { key: "tls", type: "boolean", label: "TLS", defaultValue: true },
+        { key: "username", type: "text", label: "Username", required: true },
+        { key: "password", type: "secret", label: "Password", requiredForCreate: true },
+      ],
+      bindingFields: [{ key: "mailbox", type: "text", label: "Mailbox", defaultValue: "INBOX" }],
+    }] }) }, { waitUntil: () => undefined, passThroughOnException: () => undefined });
     const text = await response.text();
     return { status: response.status, body: text ? JSON.parse(text) : null };
   };
@@ -242,6 +254,7 @@ describe("agents and originals", () => {
     update_table_record: () => [{ memoId: sheet, recordId: "rec_1", expectedRevision: api.revisionOf(sheet), cells: { said: "changed" } }],
     delete_table_record: () => [{ memoId: sheet, recordId: "rec_1", expectedRevision: api.revisionOf(sheet) }],
     update_table_schema: () => [{ memoId: sheet, expectedRevision: api.revisionOf(sheet), operations: [{ op: "add_field", field: { name: "More", type: "text" } }] }],
+    batch_table_records: () => [{ memoId: sheet, expectedRevision: api.revisionOf(sheet), operations: [{ op: "update_record", recordId: "rec_1", cells: { said: "changed" } }] }],
     move_notebook: () => [{ notebookId: "nb_fire", parentId: null }, { notebookId: "nb_fire", parentId: "nb_work" }],
     // Below a marked one, marked itself, above a marked one, and with nothing but an original in the trash.
     delete_notebook: () => ["nb_empty", "nb_binder", "nb_shelf", "nb_box"].flatMap((notebookId) => [{ notebookId }, { notebookId, dryRun: true }]),
@@ -251,7 +264,7 @@ describe("agents and originals", () => {
   };
   // They add something, or change only names, tags or settings.
   const HARMLESS = new Set([
-    "create_memo", "create_table_memo", "create_infographic_memo", "create_diagram_memo", "create_poster_memo", "import_memos", "use_note_template",
+    "create_memo", "create_table_memo", "open_table_row_memo", "create_infographic_memo", "create_diagram_memo", "create_poster_memo", "import_memos", "use_note_template",
     "upload_memo_image", "upload_memo_attachment", "create_resource_upload_url", "restore_memos", "mark_original_texts", "set_table_fact_index",
     "add_tags_to_memos", "remove_tags_from_memos", "rename_tag", "delete_tag", "create_notebook", "rename_notebook",
     "create_note_template", "update_note_template", "delete_note_template",
@@ -271,7 +284,7 @@ describe("agents and originals", () => {
   const ROUTES = {
     refused: [
       "PATCH /api/v1/memos/:id", "POST /api/v1/memos/:id/save", "DELETE /api/v1/memos/:id", "DELETE /api/v1/memos/trash/empty", "POST /api/v1/memos/batch/delete", "POST /api/v1/memos/batch/move",
-      "POST /api/v1/memos/merge", "POST /api/v1/memos/:id/revisions/:revisionId/restore", "PATCH /api/v1/memos/:id/table/records", "PUT /api/v1/memos/:id/original",
+      "POST /api/v1/memos/merge", "POST /api/v1/memos/:id/revisions/:revisionId/restore", "PATCH /api/v1/memos/:id/table/records", "POST /api/v1/memos/:id/table/operations", "PUT /api/v1/memos/:id/table/page-notebook", "PUT /api/v1/memos/:id/original",
       "PATCH /api/v1/notebooks/:id", "DELETE /api/v1/notebooks/:id", "POST /api/v1/notebooks/:id/trash", "POST /api/v1/notebooks/:id/restore", "POST /api/v1/memos/:id/restore",
       "PATCH /api/v1/resources/:id", "DELETE /api/v1/resources/:id", "PUT /api/v1/resources/:id/blob", "PUT /api/v1/resources/:id/blob/writeback", "POST /mcp",
     ],
@@ -280,6 +293,8 @@ describe("agents and originals", () => {
       "POST /api/v1/notebooks", "POST /api/v1/memos/:id/resources", "POST /api/v1/memos/:id/resource-uploads", "PUT /api/v1/resource-uploads/:id/parts/:partNumber",
       "POST /api/v1/resource-uploads/:id/complete", "DELETE /api/v1/resource-uploads/:id", "POST /api/v1/templates", "PATCH /api/v1/templates/:id", "DELETE /api/v1/templates/:id", "POST /api/v1/templates/:id/use",
       "PUT /api/public/resource-uploads", "PATCH /api/v1/tags/:tag", "DELETE /api/v1/tags/:tag", "POST /api/v1/memos/:id/table/query", "POST /api/v1/memos/:id/table/changes",
+      "POST /api/v1/memos/:id/table/history", "POST /api/v1/shared-with-me/memos/:id/table/query",
+      "POST /api/public/shares/:token/table/query", "POST /api/public/notebook-shares/:token/memos/:memoId/table/query",
     ],
     // These want a person's sign-in or are open to visitors. What they do without a person who decides about the note has tests of its own below.
     others: [
@@ -289,6 +304,7 @@ describe("agents and originals", () => {
       "POST /api/v1/memos/:memoId/connectors/:connectorId/link", "POST /api/v1/memos/:memoId/connectors/:connectorId/pull-apply", "PUT /api/v1/memos/:id/form",
       "PATCH /api/v1/memos/:id/share", "POST /api/v1/memos/:id/internal-shares", "POST /api/v1/notebooks/:id/internal-shares", "PATCH /api/v1/notebooks/:id/share", "PATCH /api/v1/notebooks/:id/share/memos/:memoId",
       "POST /api/v1/restores/json/notebooks", "POST /api/v1/restores/json/memos", "POST /api/v1/restores/json/tables/:restoreId", "POST /api/v1/restores/json/ai-prompts",
+      "POST /api/v1/table-functions",
     ],
   };
   // Accounts, sign-in, settings and answers of a model. None of them holds a note.
@@ -578,7 +594,7 @@ describe("work that runs by itself", () => {
   });
 
   test("a sync with another service holds back, and a person takes the change over", async () => {
-    const { connector } = (await person("POST", "/api/v1/connectors", { providerId: "email-imap", name: "Mail", config: { host: "imap.example.com", port: 993, tls: true, username: "a@example.com" }, secrets: { password: "secret" } })).body;
+    const { connector } = (await person("POST", "/api/v1/connectors", { providerId: "mock-desktop-mail", name: "Mail", config: { host: "imap.example.com", port: 993, tls: true, username: "a@example.com" }, secrets: { password: "secret" } })).body;
     const { binding } = (await person("POST", `/api/v1/connectors/${connector.id}/bindings`, { name: "Folder", notebookId: "nb_work", config: { mailbox: "Letters" } })).body;
     const letter = (id, version) => ({ externalId: id, title: `Letter ${id}`, markdown: `wording ${version} of ${id}`, revision: String(version) });
     const sync = async (version, triggerType) => (await person("POST", `/api/v1/connectors/${connector.id}/bindings/${binding.id}/ingest`, { triggerType, documents: ["a", "b"].map((id) => letter(id, version)) })).body;

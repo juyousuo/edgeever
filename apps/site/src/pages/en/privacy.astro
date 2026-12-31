@@ -31,7 +31,7 @@ import Layout from "@/layouts/Layout.astro";
           <section>
             <h2 class="text-xl font-bold text-slate-900">Use and transmission</h2>
             <p class="mt-3">The mobile app and Web Clipper connect directly to the EdgeEver instance selected by the user. The project maintainers operate no relay or centralized service that receives or stores users' notes, credentials, or clipped content.</p>
-            <p class="mt-3">The products contain no advertising, analytics, tracking, or telemetry. Data is not sold or shared with advertising platforms, data brokers, or other third parties.</p>
+            <p class="mt-3">The products contain no advertising or user tracking, and data is never sold or shared with advertising platforms, data brokers, or third parties. Self-hosted servers themselves make zero outbound telemetry requests; to measure active installs and version adoption, clients send at most one zero-PII anonymous daily count containing only a random anonymous ID, client type, OS and coarse OS version, CPU architecture, app version, coarse locale, and coarse deployment/runtime classification—never IP addresses, domains, accounts, emails, note content, or personal data.</p>
           </section>
 
           <section>
@@ -62,8 +62,19 @@ import Layout from "@/layouts/Layout.astro";
           </section>
 
           <section>
+            <h2 class="text-xl font-bold text-slate-900">EdgeEver Managed Hosting</h2>
+            <p class="mt-3">If you sign up for or subscribe to <strong>EdgeEver</strong> managed hosting operated by <strong>Zhengzhou Binggui Network Technology Co., Ltd.</strong>, we collect only the minimum data required to deliver the service:</p>
+            <ul class="mt-3 list-disc space-y-2 pl-6">
+              <li><strong>Account details</strong>: Your email address and essential account preferences, used strictly for workspace provisioning, authentication, and transactional service emails.</li>
+              <li><strong>Billing &amp; payments</strong>: International checkout, invoicing, and tax handling are processed by <strong>Paddle.com</strong> as Merchant of Record. We receive subscription status metadata only and never store payment card numbers.</li>
+              <li><strong>Hosted workspace data</strong>: Your notes and attachments are stored in isolated per-tenant databases and encrypted object storage (default region: <code>us-west</code>). <strong>We never use your notes or attachments to train AI models</strong> and never sell user data.</li>
+              <li><strong>Export &amp; deletion rights</strong>: You can export a lossless native ZIP archive or delete your account at any time. Off-site cold backups are permanently purged within 30 days of deletion.</li>
+            </ul>
+          </section>
+
+          <section>
             <h2 class="text-xl font-bold text-slate-900">Contact</h2>
-            <p class="mt-3">For questions about this policy or EdgeEver's data practices, contact the project maintainers through <a class="text-teal-700 underline" href="https://github.com/tianma-if/edgeever/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>.</p>
+            <p class="mt-3">For questions about this policy or EdgeEver's data practices, email <a class="text-teal-700 underline" href="mailto:support@edgeever.org">support@edgeever.org</a> or contact the project maintainers through <a class="text-teal-700 underline" href="https://github.com/tianma-if/edgeever/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a>.</p>
           </section>
         </div>
       </article>

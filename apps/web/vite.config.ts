@@ -8,7 +8,6 @@ import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath, URL } from "node:url";
 import { defineConfig, type Plugin } from "vite";
-import { VitePWA } from "vite-plugin-pwa";
 import { localDevelopmentAuth } from "./local-dev-auth";
 import { publicShareMarkdownDev } from "./share-markdown-dev";
 import { resolveAppVersion, resolveReleaseTimestamp } from "./build-metadata";
@@ -95,6 +94,7 @@ const OPTIONAL_CHUNK_WARNING_LIMIT_KB = 1_700;
 const TARGET_VENDOR_CHUNK_BYTES = 450 * 1024;
 const releaseTimestamp = resolveReleaseTimestamp(process.env.EDGE_EVER_RELEASED_AT) || readLatestReleaseCommitTimestamp();
 const deploymentMetadata = resolveDeploymentBuildMetadata(process.env);
+
 const isDesktopBuild = process.env.EDGE_EVER_DESKTOP_BUILD === "1";
 // All supported browsers and Electron runtimes support WOFF2. Drop KaTeX's
 // legacy WOFF and TTF fallbacks so Vite only emits the ~250 KiB WOFF2 set.
@@ -139,10 +139,10 @@ self.addEventListener("activate", (event) => {
 
 export default defineConfig({
   root: "apps/web",
-  // Poster creation loads Fabric through a lazy module. Prepare it at startup
-  // so the first poster does not trigger dependency optimization mid-session.
+  // Poster creation and table search load dependencies lazily. Prepare them
+  // at startup to avoid a page reload on first use.
   optimizeDeps: {
-    include: ["fabric"],
+    include: ["fabric", "pinyin-pro"],
   },
   // Packaged Electron apps load index.html via file://, so root-absolute
   // asset URLs resolve to the filesystem root and leave a blank window.
@@ -167,119 +167,6 @@ export default defineConfig({
     publicShareMarkdownDev(),
     developmentServiceWorkerReset,
     react(),
-    VitePWA({
-      registerType: "autoUpdate",
-      includeAssets: [],
-      includeManifestIcons: false,
-      manifest: {
-        name: "EdgeEver",
-        short_name: "EdgeEver",
-        description: "EdgeEver：基于 Cloudflare 与 Docker 自托管的现代化开源笔记与 AI 个人知识库。",
-        start_url: "/",
-        scope: "/",
-        display: "standalone",
-        background_color: "#0f172a",
-        theme_color: "#0f172a",
-        lang: "zh-CN",
-        categories: ["productivity", "utilities"],
-        icons: [
-          {
-            src: "/pwa-192x192.png",
-            sizes: "192x192",
-            type: "image/png",
-          },
-          {
-            src: "/pwa-512x512.png",
-            sizes: "512x512",
-            type: "image/png",
-          },
-          {
-            src: "/maskable-icon-512x512.png",
-            sizes: "512x512",
-            type: "image/png",
-            purpose: "maskable",
-          },
-        ],
-      },
-      workbox: {
-        // Install-time precache excludes the app shell. The plugin still
-        // injects the web manifest so the app stays installable; other
-        // caches fill on first use.
-        globPatterns: [],
-        globIgnores: ["**/*"],
-        cleanupOutdatedCaches: true,
-        navigateFallback: null,
-        navigationPreload: true,
-        runtimeCaching: [
-          {
-            urlPattern: ({ request, url }) =>
-              request.mode === "navigate" &&
-              // Share HTML includes the note. Leave it out of the shared navigation cache.
-              !/^\/(?:share|s)\//.test(url.pathname) &&
-              !["/mobile-edit.html", "/note-print.html", "/tiptap-ime-test.html"].includes(url.pathname),
-            handler: "NetworkFirst",
-            options: {
-              cacheName: "edgeever-app-shell",
-              networkTimeoutSeconds: 5,
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-            },
-          },
-          {
-            urlPattern: ({ url }) => /^\/api\/v1\/resources\/[^/]+\/blob$/.test(url.pathname),
-            handler: "CacheFirst",
-            options: {
-              cacheName: "edgeever-resource-blobs",
-              cacheableResponse: {
-                statuses: [0, 200],
-              },
-              expiration: {
-                maxEntries: 500,
-                maxAgeSeconds: 60 * 60 * 24 * 90,
-              },
-            },
-          },
-          {
-            urlPattern: ({ url }) => /\/assets\/i18n-(?:en-US|ja|pl|ru|zh-TW|es|de|fr)-/.test(url.pathname),
-            handler: "CacheFirst",
-            options: {
-              cacheName: "edgeever-optional-locales",
-              expiration: {
-                maxEntries: 8,
-                maxAgeSeconds: 60 * 60 * 24 * 30,
-              },
-            },
-          },
-          {
-            urlPattern: ({ url }) => /\/assets\/(?:.*beautiful-mermaid|vendor-mermaid|.*mermaid\.core|.*Diagram-|vendor-x6|vendor-excalidraw|vendor-codemirror)/.test(url.pathname),
-            handler: "CacheFirst",
-            options: {
-              cacheName: "edgeever-optional-diagrams",
-              expiration: {
-                maxEntries: 120,
-                maxAgeSeconds: 60 * 60 * 24 * 30,
-              },
-            },
-          },
-          {
-            urlPattern: ({ url }) => /\/assets\/(?:vendor~pdf-|pdf\.worker\.min-)|\/pdfjs-wasm\/(?:jbig2\.wasm|jbig2_nowasm_fallback\.js)$/.test(url.pathname),
-            handler: "CacheFirst",
-            options: {
-              cacheName: "edgeever-optional-pdf",
-              expiration: {
-                maxEntries: 8,
-                maxAgeSeconds: 30 * 24 * 60 * 60,
-              },
-            },
-          },
-          {
-            urlPattern: ({ url }) => url.pathname.startsWith("/api/") || url.pathname.startsWith("/mcp/"),
-            handler: "NetworkOnly",
-          },
-        ],
-      },
-    }),
   ],
   resolve: {
     alias: {
@@ -300,6 +187,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       "/mcp": {
+        target: "http://127.0.0.1:8787",
+        changeOrigin: true,
+      },
+      "/.well-known": {
         target: "http://127.0.0.1:8787",
         changeOrigin: true,
       },
@@ -364,42 +255,42 @@ export default defineConfig({
             },
             {
               name: "i18n-en-US",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?en-US\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?en-US\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-zh-TW",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?zh-TW\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?zh-TW\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-ja",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?ja\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?ja\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-pl",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?pl\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?pl\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-ru",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?ru\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?ru\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-es",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?es\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?es\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-de",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?de\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?de\.ts$/,
               priority: 41,
             },
             {
               name: "i18n-fr",
-              test: /[\\/]i18n[\\/](?:(?:resources|note-import)[\\/])?fr\.ts$/,
+              test: /[\\/]i18n[\\/](?:(?:resources|note-import|structured-table)[\\/])?fr\.ts$/,
               priority: 41,
             },
             {
@@ -505,7 +396,7 @@ export default defineConfig({
             },
             {
               name: "vendor-storage",
-              test: /node_modules[\\/](dexie|workbox-window)[\\/]/,
+              test: /node_modules[\\/]dexie[\\/]/,
               priority: 20,
             },
             {
@@ -536,6 +427,8 @@ export default defineConfig({
               test: /node_modules[\\/](@radix-ui|cmdk|vaul)[\\/]/,
               priority: 15,
               entriesAware: true,
+              // Avoid a request per tiny shared Radix helper while keeping optional overlays deferred.
+              entriesAwareMergeThreshold: 4 * 1024,
             },
             {
               name: "vendor-ui-utils",

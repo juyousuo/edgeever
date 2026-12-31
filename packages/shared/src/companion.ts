@@ -3,8 +3,12 @@ import { isAiTextAttachment, type AiAttachmentMediaType } from "./ai-assistant";
 import { aiGatewayExtractedFailureMessage } from "./ai-generation";
 import { localeEnglishNames, matchSupportedLocale } from "./i18n/locales";
 export {
+  extractFileToolOutput,
+  extractMcpAudioToolOutput,
   extractVisualToolOutput,
   VISUAL_OUTPUT_TOOL_NAMES,
+  type FileToolOutput,
+  type McpAudioToolOutput,
   type VisualToolImageMimeType,
   type VisualToolOutput,
 } from "./tool-visual-output";
@@ -208,6 +212,7 @@ export type CompanionPreparedTurn = {
   tools: CompanionToolDefinition[];
   maxSteps: number;
   maxOutputTokens: number;
+  requestHeaders?: Record<string, string>;
 };
 export type CompanionToolExecuteResult = {
   result: unknown;
@@ -303,6 +308,7 @@ export type CompanionPreparedDiscovery = {
   instructions: string;
   prompt: string;
   maxOutputTokens: number;
+  requestHeaders?: Record<string, string>;
 };
 export type CompanionDiscoveryItem = {
   id: string; kind: "insight" | "merge" | "append" | "move" | "tag"; title: string; body: string;
