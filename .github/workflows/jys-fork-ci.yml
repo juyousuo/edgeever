@@ -1,0 +1,62 @@
+name: JYS fork CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, suncaa-team-prod]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jys-fork-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    if: github.repository == 'juyousuo/edgeever'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - name: Install pinned dependencies
+        run: bun install --frozen-lockfile
+      - name: Fetch upstream main for migration and color checks
+        run: |
+          git remote add upstream https://github.com/tianma-if/edgeever.git || true
+          git fetch upstream main
+      - name: Resolve changed-file base
+        id: base
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}"
+            echo "ref=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            before="${{ github.event.before }}"
+            if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+              before="HEAD~1"
+            fi
+            echo "ref=$before" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run jys-checks and directory-selected tests
+        env:
+          JYS_BASE_REF: ${{ steps.base.outputs.ref }}
+        run: |
+          bun scripts/jys-checks.mjs
+          bun test scripts/jys-checks.test.mjs scripts/jys-select-tests.test.mjs
+          bun scripts/jys-select-tests.mjs | while IFS= read -r command; do
+            case "$command" in
+              "bun scripts/jys-checks.mjs"|"bun test scripts/jys-checks.test.mjs")
+                continue
+                ;;
+            esac
+            echo "Running: $command"
+            eval "$command"
+          done
