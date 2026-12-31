@@ -1,0 +1,10 @@
+#!/bin/sh
+# Optional local gate. CI is the main gate.
+set -e
+cd "$(dirname "$0")/.."
+if command -v bun >/dev/null 2>&1; then
+  bun scripts/jys-checks.mjs
+else
+  echo "bun is required to run scripts/jys-checks.mjs. How to fix: install Bun, then retry the commit." >&2
+  exit 1
+fi

@@ -1,0 +1,16 @@
+{
+  "migrationNumbers": {
+    "0116": "After the v2.84.0 sync this fork still has both 0116_table_row_pages.sql and 0116_mcp_oauth.sql. Renaming applied D1 migrations is a separate high-risk change.",
+    "0118": "After the v2.84.0 sync this fork still has both 0118_resource_download_tokens.sql and 0118_work_item_approvals.sql. Renaming applied D1 migrations is a separate high-risk change.",
+    "0119": "Sync kept both 0119_table_property_history.sql and 0119_work_item_native_lane.sql. The fork file is already applied; renumbering is deferred.",
+    "0120": "Sync kept both 0120_table_functions.sql and 0120_work_item_native_device_pairs.sql. The fork file is already applied; renumbering is deferred.",
+    "0121": "Sync kept both 0121_table_history_deletion_cycles.sql and 0121_memo_fingerprints.sql. The fork file is already applied; renumbering is deferred.",
+    "0122": "Sync kept both 0122_table_history_restorations.sql and 0122_table_facts.sql. The fork file is already applied; renumbering is deferred.",
+    "0123": "Sync kept both 0123_ai_provider_custom_headers.sql and 0123_table_fact_overviews.sql. The fork file is already applied; renumbering is deferred.",
+    "0124": "Sync kept both 0124_table_page_notebook.sql and 0124_original_texts.sql. The fork file is already applied; renumbering is deferred."
+  },
+  "forkAddedColorFiles": {
+    "apps/web/src/assets/import-logos/pdf.svg": "Fork-added logo asset still uses a hardcoded fill. The color check gates new files and does not restyle this shipped asset here.",
+    "apps/web/src/assets/import-logos/pptx.svg": "Fork-added logo asset still uses a hardcoded fill. The color check gates new files and does not restyle this shipped asset here."
+  }
+}
