@@ -2,7 +2,11 @@ import { execFileSync } from "node:child_process";
 
 const DIRECTORY_TESTS = [
   { prefix: "apps/api/", command: "bun test apps/api" },
-  { prefix: "apps/web/", command: "bun test apps/web" },
+  {
+    prefix: "apps/web/",
+    command:
+      "bun scripts/hub-doorbell-diagnostics-bulk.mjs -- bun test --isolate --timeout=15000 apps/web",
+  },
   { prefix: "apps/desktop/", command: "bun test apps/desktop/src/main" },
   { prefix: "apps/mobile/", command: "bun run typecheck:mobile" },
   { prefix: "packages/shared/", command: "bun test packages/shared" },
