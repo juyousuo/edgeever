@@ -1247,6 +1247,23 @@ describe("web repository tags and batch note actions", () => {
     }
   });
 
+  test("trusts an initialized mirror after its last tagged note is deleted", async () => {
+    const restoreNetwork = installNetwork({ online: true });
+    let calls = 0;
+    const restoreApi = stubApi({ listTags: async () => { calls += 1; return { tags: [{ name: "only", memoCount: 1, updatedAt: null }] }; } });
+    const memo = await createLocalMemo(SCOPE, { notebookId: "nb-1", tags: ["only"] });
+    await localDb.syncMeta.put({ scope: SCOPE, key: "identity", value: "sync-1", updatedAt: "" });
+    try {
+      const repository = createWebRepository(SCOPE);
+      await repository.deleteMemos({ memoIds: [memo.id] });
+      expect(await repository.listTags()).toEqual({ tags: [] });
+      expect(calls).toBe(0);
+    } finally {
+      restoreApi();
+      restoreNetwork();
+    }
+  });
+
   test("applies tag renames and deletions locally and queues them", async () => {
     const restoreNetwork = installNetwork({ online: true });
     const memo = await createLocalMemo(SCOPE, { notebookId: "nb-1", tags: ["old", "keep"] });
@@ -1406,6 +1423,24 @@ describe("web repository note reads and writes", () => {
     }
   });
 
+  test("a stale temporary editor preserves its concurrency base once the remote revision advances", async () => {
+    const network = installNetwork({ online: true });
+    try {
+      const repository = createWebRepository(SCOPE);
+      const temporary = remoteMemoFixture("local_previous", { revision: 0, contentHash: "local-base" });
+      const canonical = remoteMemoFixture("canonical", { revision: 4, contentHash: "newer-base" });
+      await putLocalMemo(SCOPE, canonical);
+      await localDb.idMappings.put({ scope: SCOPE, temporaryId: temporary.id, remoteId: canonical.id, createdAt: temporary.createdAt });
+      await repository.updateMemo(temporary, { title: "Late edit", contentJson: temporary.contentJson, tags: [],
+        expectedRevision: 0, expectedContentHash: temporary.contentHash, editSessionId: "late" });
+      const item = await localDb.syncQueue.get(`memo.update:${canonical.id}`);
+      expect(item?.payload).toMatchObject({ memoId: canonical.id, expectedRevision: 0, expectedContentHash: "local-base" });
+      expect(await getLocalMemo(SCOPE, temporary.id)).toBeNull();
+    } finally {
+      network();
+    }
+  });
+
   test("reads a remapped temporary note id through its server id", async () => {
     const restoreNetwork = installNetwork({ online: true });
     await localDb.idMappings.put({ scope: SCOPE, temporaryId: "local_temp", remoteId: "memo-server", createdAt: "2026-01-01" });
@@ -1527,6 +1562,33 @@ describe("web repository note reads and writes", () => {
     try {
       await expect(createWebRepository(SCOPE).restoreMemo("memo-missing")).rejects.toThrow("Memo is not available in the local mirror");
     } finally {
+      restoreNetwork();
+    }
+  });
+
+  test("does not resurrect a pending local deletion when a remote getMemo snapshot arrives", async () => {
+    const restoreNetwork = installNetwork({ online: true });
+    const memo = { ...remoteMemoFixture("memo-del-race", { title: null, contentMarkdown: "" }), scope: SCOPE };
+    await localDb.memos.put(memo);
+    const repository = createWebRepository(SCOPE);
+    await repository.deleteMemo(memo.id);
+
+    let refreshedEvents = 0;
+    const onRefreshed = () => { refreshedEvents += 1; };
+    window.addEventListener("edgeever:memo-detail-refreshed", onRefreshed);
+    const restoreApi = stubApi({
+      getMemo: async (id) => ({
+        memo: remoteMemoFixture(id, { title: null, contentMarkdown: "", isDeleted: false, updatedAt: memo.updatedAt }),
+      }),
+    });
+    try {
+      await repository.getMemo(memo.id, false);
+      await tick(20);
+      expect((await localDb.memos.get([SCOPE, memo.id]))?.isDeleted).toBe(true);
+      expect(refreshedEvents).toBe(0);
+    } finally {
+      window.removeEventListener("edgeever:memo-detail-refreshed", onRefreshed);
+      restoreApi();
       restoreNetwork();
     }
   });

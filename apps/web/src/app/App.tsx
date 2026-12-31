@@ -1,49 +1,83 @@
+import { WorkspaceApp, EditorPane, NotebookPane } from "@/lib/workspace-panes";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
-import { PwaUpdateNotice } from "@/components/PwaUpdateNotice";
-import { PwaInstallProvider } from "@/components/PwaInstallContext";
-import { PwaIosPrompt } from "@/components/PwaIosPrompt";
+import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
+  acceptDesktopOAuthSession,
   api,
   cacheDesktopSession,
   clearCachedDesktopSession,
   getConfiguredDesktopApiBaseUrl,
+  getInitialDesktopWorkspaceSession,
   getWorkspaceSession,
   saveDesktopApiBaseUrl,
 } from "@/lib/api";
+import {
+  buildSessionEntitlementSignature,
+  clearPendingCloudBillingReturn,
+  CLOUD_ENTITLEMENT_CHANGED_EVENT,
+  resetCloudEntitlementTracker,
+  startCloudBillingReturnListener,
+  syncCloudEntitlementSessionSignature,
+} from "@/lib/cloud-entitlement-sync";
 import { classifyLoginError, getLoginProblemMessageKey } from "@/lib/login-error";
 import { EVERNOTE_MIGRATION_PATH } from "@/lib/routes";
 import { syncPublishedNoteBodyFont } from "@/lib/published-note-body-font";
 import { getNoteWindowMemoId } from "@/lib/desktop-note-windows";
 import { getWorkItemApprovalBrowserTarget, isWorkItemApprovalBrowserEntry } from "@/lib/work-item-approval-entry";
+import { resetRememberedCodeBlockLanguage } from "@/lib/code-block-language-memory";
 import { ApiRequestError, getMfaChallenge } from "@edgeever/client";
 import type { AuthSession, MfaChallenge } from "@edgeever/shared";
 import { twoFactorErrorKey } from "@/components/two-factor/TwoFactorSteps";
+import { withEnvironmentTitlePrefix } from "@/lib/environment-title";
 
 const EvernoteImportGuidePane = lazy(() =>
   import("@/components/EvernoteImportGuidePane").then((module) => ({ default: module.EvernoteImportGuidePane }))
 );
 const TotpRebindScreen = lazy(() => import("@/components/TotpRebindScreen").then((module) => ({ default: module.TotpRebindScreen })));
 const LoginScreen = lazy(() => import("@/components/LoginScreen").then((module) => ({ default: module.LoginScreen })));
-const WorkspaceApp = lazy(() => import("@/components/WorkspaceApp").then((module) => ({ default: module.WorkspaceApp })));
+const WORKSPACE_HINT = "edgeever.workspace-visited";
+const sessionOptions = { queryKey: ["auth", "session"], queryFn: getWorkspaceSession, retry: false };
+
+export function warmWebWorkspace(client: QueryClient) {
+  // The mounted query shares this in-flight request with language initialization.
+  void client.prefetchQuery(sessionOptions);
+  try {
+    if (!localStorage.getItem(WORKSPACE_HINT)) return;
+  } catch {
+    return;
+  }
+  // The hint carries no identity. Only open the database connection here.
+  // Reading records and mounting the workspace still require a valid session.
+  void WorkspaceApp.preload().catch(() => undefined);
+  void NotebookPane.preload().catch(() => undefined);
+  if (location.pathname === "/" || location.pathname.startsWith("/notes/")) void EditorPane.preload().catch(() => undefined);
+  void import("@/lib/local-db").then(({ localDb }) => localDb.open()).catch(() => undefined);
+}
+
 const PublicNotebookSharePage = lazy(() => import("@/components/PublicNotebookSharePage").then(module => ({ default: module.PublicNotebookSharePage })));
 const PublicSharePage = lazy(() => import("@/components/PublicSharePage").then((module) => ({ default: module.PublicSharePage })));
 const PublicTableFormPage = lazy(() => import("@/components/PublicTableFormPage").then((module) => ({ default: module.PublicTableFormPage })));
 const NoteWindowApp = lazy(() => import("@/components/NoteWindowApp").then((module) => ({ default: module.NoteWindowApp })));
 const NotebookSiteManagementPage = lazy(() => import("@/components/NotebookSiteManagementPage").then((module) => ({ default: module.NotebookSiteManagementPage })));
+export const AuthLoadingScreen = ({ title = "EdgeEver", detail }: { title?: string; detail?: string }) => {
+  const { t } = useTranslation();
+  const statusDetail = detail ?? `${t("common.loading")}…`;
 
-const AuthLoadingScreen = ({ title = "EdgeEver", detail }: { title?: string; detail?: string }) => (
-  <div className="flex h-[100dvh] items-center justify-center bg-slate-50 px-6 text-center text-slate-700">
-    <div role="status" aria-live="polite">
-      <div className="text-sm font-semibold">{title}</div>
-      {detail && <div className="mt-2 text-xs text-slate-500">{detail}</div>}
+  return (
+    <div className="flex h-[100dvh] items-center justify-center bg-workspace-canvas px-6 text-center text-foreground">
+      <div role="status" aria-live="polite" className="flex flex-col items-center">
+        <Loader2 aria-hidden="true" className="mb-3 h-5 w-5 animate-spin text-muted-foreground motion-reduce:animate-none" />
+        <div className="text-sm font-semibold tracking-tight">{title}</div>
+        {statusDetail && <div className="mt-1.5 text-xs text-muted-foreground">{statusDetail}</div>}
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 const EvernoteMigrationRoute = () => {
   const navigate = useNavigate();
@@ -64,7 +98,11 @@ const EvernoteMigrationRoute = () => {
   );
 };
 
-const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: boolean }) => {
+const AuthenticatedWorkspace = ({
+  siteManagement = false,
+}: {
+  siteManagement?: boolean;
+}) => {
   const queryClient = useQueryClient();
   const { t, i18n } = useTranslation();
   const location = useLocation();
@@ -75,10 +113,10 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
   const configuredDesktopApiBaseUrl = getConfiguredDesktopApiBaseUrl();
 
   const sessionQuery = useQuery({
-    queryKey: ["auth", "session"],
-    queryFn: getWorkspaceSession,
+    ...sessionOptions,
+    initialData: getInitialDesktopWorkspaceSession,
+    initialDataUpdatedAt: 0,
     enabled: !desktopBridge?.isAvailable || Boolean(configuredDesktopApiBaseUrl),
-    retry: false,
   });
 
   const workItemApprovalTarget = sessionQuery.isError ? null
@@ -88,6 +126,16 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
     if (workItemApprovalTarget) window.location.replace(workItemApprovalTarget);
   }, [workItemApprovalTarget]);
 
+  useEffect(() => {
+    if (desktopBridge?.isAvailable || siteManagement || !sessionQuery.data) return;
+    try {
+      if (sessionQuery.data.authenticated) localStorage.setItem(WORKSPACE_HINT, "1");
+      else localStorage.removeItem(WORKSPACE_HINT);
+    } catch {
+      // Storage can be disabled without affecting sign-in.
+    }
+  }, [desktopBridge?.isAvailable, siteManagement, sessionQuery.data]);
+
   const desktopAccountId = sessionQuery.data?.authenticated ? sessionQuery.data.user?.id ?? null : null;
   const isDemoSession = sessionQuery.data?.demoMode ?? false;
 
@@ -95,6 +143,49 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
     if (!desktopAccountId || isDemoSession || workItemApprovalEntry) return;
     void syncPublishedNoteBodyFont();
   }, [desktopAccountId, isDemoSession, workItemApprovalEntry]);
+
+  const sessionUserId = sessionQuery.data?.user?.id ?? null;
+  const sessionCloudName = sessionQuery.data?.authenticated ? sessionQuery.data.cloud?.name?.trim() || null : null;
+  const sessionEntitlementSignature = buildSessionEntitlementSignature(sessionQuery.data);
+  const isCloudSession = Boolean(sessionQuery.data?.authenticated && sessionQuery.data.cloud);
+  useEffect(() => {
+    // Code block language memory lasts for one editing session only.
+    resetRememberedCodeBlockLanguage();
+  }, [sessionUserId]);
+
+  useEffect(() => {
+    const changed = syncCloudEntitlementSessionSignature(sessionEntitlementSignature);
+    if (changed) {
+      void queryClient.invalidateQueries({ queryKey: ["cloud", "account-status"] });
+    }
+  }, [queryClient, sessionEntitlementSignature]);
+
+  useEffect(() => {
+    const handleEntitlementChanged = () => {
+      void queryClient.invalidateQueries({ queryKey: ["auth", "session"] });
+      void queryClient.invalidateQueries({ queryKey: ["cloud", "account-status"] });
+    };
+
+    window.addEventListener(CLOUD_ENTITLEMENT_CHANGED_EVENT, handleEntitlementChanged);
+    return () => window.removeEventListener(CLOUD_ENTITLEMENT_CHANGED_EVENT, handleEntitlementChanged);
+  }, [queryClient]);
+
+  useEffect(() => {
+    if (!isCloudSession) return;
+    return startCloudBillingReturnListener({
+      onRefresh: () => {
+        void queryClient.invalidateQueries({ queryKey: ["auth", "session"] });
+      },
+    });
+  }, [isCloudSession, queryClient]);
+
+  useEffect(() => {
+    if (siteManagement) return;
+    document.title = withEnvironmentTitlePrefix(sessionCloudName || "EdgeEver", {
+      development: import.meta.env.DEV,
+      profile: __EDGEEVER_DEVELOPMENT_PROFILE__,
+    });
+  }, [sessionCloudName, siteManagement]);
 
   useEffect(() => {
     if (!desktopBridge?.isAvailable || sessionQuery.isLoading) return;
@@ -117,10 +208,13 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
 
   const [mfaLogin, setMfaLogin] = useState<{ challenge: MfaChallenge; username: string } | null>(null);
   const [mfaExpired, setMfaExpired] = useState(false);
+  const [cloudOAuthProvider, setCloudOAuthProvider] = useState<"google" | "apple" | "github" | null>(null);
+  const [cloudOAuthError, setCloudOAuthError] = useState<{ message: string; diagnosticCode: string } | null>(null);
 
   const loginMutation = useMutation({
     mutationFn: async (payload: { instanceUrl?: string; username: string; password: string }) => {
       setMfaExpired(false);
+      setCloudOAuthError(null);
       if (desktopBridge?.isAvailable && payload.instanceUrl !== undefined) {
         await saveDesktopApiBaseUrl(payload.instanceUrl);
       }
@@ -141,6 +235,54 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
       if (challenge) setMfaLogin({ challenge, username: payload.username });
     },
   });
+
+  const handleCloudOAuthStart = async (provider: "google" | "apple" | "github") => {
+    if (!desktopBridge?.startCloudOAuth || cloudOAuthProvider) return;
+    setCloudOAuthError(null);
+    setMfaExpired(false);
+    loginMutation.reset();
+    setCloudOAuthProvider(provider);
+    try {
+      const result = await desktopBridge.startCloudOAuth({
+        provider,
+        locale: i18n.resolvedLanguage,
+      });
+      if (!result.ok) {
+        if (result.code !== "oauth_cancelled") {
+          setCloudOAuthError({
+            message: t("login.oauthFailed"),
+            diagnosticCode: result.code || "oauth_failed",
+          });
+        }
+        return;
+      }
+      const session = await acceptDesktopOAuthSession({
+        instanceUrl: result.instanceUrl,
+        sessionToken: result.sessionToken,
+      });
+      queryClient.clear();
+      queryClient.setQueryData(["auth", "session"], session);
+    } catch (error) {
+      const message = error instanceof Error && error.message === "Instance change cancelled"
+        ? null
+        : t("login.oauthFailed");
+      if (message) {
+        const code = error instanceof ApiRequestError ? error.code : "oauth_failed";
+        setCloudOAuthError({ message, diagnosticCode: code || "oauth_failed" });
+      }
+    } finally {
+      setCloudOAuthProvider((current) => (current === provider ? null : current));
+    }
+  };
+
+  const handleCloudOAuthCancel = () => {
+    void desktopBridge?.cancelCloudOAuth?.().catch(() => undefined);
+    setCloudOAuthProvider(null);
+  };
+
+  const handleCloudOAuthReopen = () => {
+    void desktopBridge?.reopenCloudOAuth?.().catch(() => undefined);
+  };
 
   const mfaMutation = useMutation({
     mutationFn: async (payload: { code: string } | { recoveryCode: string }) => {
@@ -202,6 +344,8 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
           mirror.createLocalDataScope(paths.getPersistentDataScopeOrigin(window.location.origin), userId),
         ).catch(() => undefined);
       }
+      resetCloudEntitlementTracker();
+      clearPendingCloudBillingReturn();
       queryClient.clear();
       queryClient.setQueryData<AuthSession>(["auth", "session"], {
         authRequired: true,
@@ -275,10 +419,14 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
     return (
       <Suspense fallback={<AuthLoadingScreen />}>
         <LoginScreen
-          error={loginError}
+          error={cloudOAuthError ?? loginError}
           instanceUrl={desktopBridge?.isAvailable ? configuredDesktopApiBaseUrl : undefined}
           isSubmitting={loginMutation.isPending}
           onSubmit={(payload) => loginMutation.mutate(payload)}
+          onCloudOAuth={desktopBridge?.isAvailable && desktopBridge.startCloudOAuth ? handleCloudOAuthStart : undefined}
+          cloudOAuthProvider={cloudOAuthProvider}
+          onCloudOAuthReopen={desktopBridge?.reopenCloudOAuth ? handleCloudOAuthReopen : undefined}
+          onCloudOAuthCancel={desktopBridge?.cancelCloudOAuth ? handleCloudOAuthCancel : undefined}
           mfa={mfaLogin ? {
             username: mfaLogin.username,
             isSubmitting: mfaMutation.isPending,
@@ -325,6 +473,9 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
           key={JSON.stringify([getConfiguredDesktopApiBaseUrl(), session.user?.id])}
           authRequired={session.authRequired}
           demoMode={session.demoMode}
+          allowExternalObjectStorage={session.allowExternalObjectStorage ?? true}
+          cloud={session.cloud ?? null}
+          cloudReadOnly={session.readOnly === true}
           isLoggingOut={logoutMutation.isPending}
           user={session.user}
           onLogout={() => logoutMutation.mutate()}
@@ -336,8 +487,6 @@ const AuthenticatedWorkspace = ({ siteManagement = false }: { siteManagement?: b
 
 export const App = () => {
   const [noteWindowMemoId] = useState(() => getNoteWindowMemoId());
-  const location = useLocation();
-  const workItemApprovalEntry = isWorkItemApprovalBrowserEntry(location, Boolean(window.edgeeverDesktop?.isAvailable));
   useEffect(() => {
     const bridge = window.edgeeverDesktop;
     const baseUrl = getConfiguredDesktopApiBaseUrl();
@@ -357,26 +506,28 @@ export const App = () => {
 
   return (
     <TooltipProvider delayDuration={0} skipDelayDuration={0}>
-      <PwaInstallProvider>
-        <Routes>
-          <Route path="/share/notebook/:token/:memoId?" element={<Suspense fallback={<AuthLoadingScreen />}><PublicNotebookSharePage /></Suspense>} />
-          <Route path="/s/:slug/:memoId?" element={<Suspense fallback={<AuthLoadingScreen />}><PublicNotebookSharePage /></Suspense>} />
-          <Route path="/share/:token" element={<Suspense fallback={<AuthLoadingScreen />}><PublicSharePage /></Suspense>} />
-          <Route path="/form/:token" element={<Suspense fallback={<AuthLoadingScreen />}><PublicTableFormPage /></Suspense>} />
-          <Route path={EVERNOTE_MIGRATION_PATH} element={<EvernoteMigrationRoute />} />
-          <Route path="/" element={<AuthenticatedWorkspace />} />
-          <Route path="/settings" element={<AuthenticatedWorkspace />} />
-          <Route path="/notebooks/:notebookId/site" element={<AuthenticatedWorkspace siteManagement />} />
-          <Route path="/plugins" element={<AuthenticatedWorkspace />} />
-          <Route path="/plugins/:pluginId" element={<AuthenticatedWorkspace />} />
-          <Route path="/templates" element={<AuthenticatedWorkspace />} />
-          <Route path="/ai-prompts" element={<AuthenticatedWorkspace />} />
-          <Route path="/execution-center" element={<AuthenticatedWorkspace />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        <PwaUpdateNotice />
-        {!workItemApprovalEntry && <PwaIosPrompt />}
-      </PwaInstallProvider>
+      <Routes>
+        <Route path="/share/notebook/:token/:memoId?" element={<Suspense fallback={<AuthLoadingScreen />}><PublicNotebookSharePage /></Suspense>} />
+        <Route path="/s/:slug/:memoId?" element={<Suspense fallback={<AuthLoadingScreen />}><PublicNotebookSharePage /></Suspense>} />
+          <Route path="/share/note/:token/raw" element={<Suspense fallback={<AuthLoadingScreen />}><PublicSharePage rawContent /></Suspense>} />
+          <Route path="/share/note/:token" element={<Suspense fallback={<AuthLoadingScreen />}><PublicSharePage /></Suspense>} />
+          <Route path="/share/:token/raw" element={<Suspense fallback={<AuthLoadingScreen />}><PublicSharePage rawContent /></Suspense>} />
+        <Route path="/share/:token" element={<Suspense fallback={<AuthLoadingScreen />}><PublicSharePage /></Suspense>} />
+        <Route path="/form/:token" element={<Suspense fallback={<AuthLoadingScreen />}><PublicTableFormPage /></Suspense>} />
+        <Route path={EVERNOTE_MIGRATION_PATH} element={<EvernoteMigrationRoute />} />
+        <Route path="/" element={<AuthenticatedWorkspace />} />
+        <Route path="/notes/:memoId" element={<AuthenticatedWorkspace />} />
+        <Route path="/settings" element={<AuthenticatedWorkspace />} />
+        <Route path="/notebooks/:notebookId/site" element={<AuthenticatedWorkspace siteManagement />} />
+        <Route path="/plugins" element={<AuthenticatedWorkspace />} />
+        <Route path="/plugins/:pluginId" element={<AuthenticatedWorkspace />} />
+        <Route path="/templates" element={<AuthenticatedWorkspace />} />
+        <Route path="/ai-prompts" element={<AuthenticatedWorkspace />} />
+        <Route path="/execution-center" element={<AuthenticatedWorkspace />} />
+        <Route path="/assets" element={<AuthenticatedWorkspace />} />
+        <Route path="/tags" element={<AuthenticatedWorkspace />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
     </TooltipProvider>
   );
 };

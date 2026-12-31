@@ -13,7 +13,7 @@ import {
 } from "./mcp-json-rpc";
 import { MCP_TOOLS } from "./mcp-tools";
 import { protectedResourceMetadataUrl } from "./oauth-routes";
-import { posterToolImage } from "./poster-tool-output";
+import { mcpToolAudio, posterToolImage } from "./poster-tool-output";
 
 const MODERN_MCP_PROTOCOL_VERSION = "2026-07-28" as const;
 const LEGACY_MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
@@ -257,12 +257,15 @@ export const handleMcpMessage = async (
     try {
       const result = await dependencies.callTool(context, auth, name, asRecord(params.arguments));
       const visual = posterToolImage(name, result);
+      const audio = visual ? null : mcpToolAudio(name, result);
+      const structuredContent = visual?.metadata ?? audio?.metadata ?? result;
       const toolResult = {
         content: [
-          { type: "text", text: JSON.stringify(visual?.metadata ?? result, null, 2) },
+          { type: "text", text: JSON.stringify(structuredContent, null, 2) },
           ...(visual ? [{ type: "image", ...visual.image }] : []),
+          ...(audio ? [{ type: "audio", ...audio.audio }] : []),
         ],
-        structuredContent: visual?.metadata ?? result,
+        structuredContent,
         isError: false,
       };
       return {
@@ -342,8 +345,7 @@ export const registerMcpRoutes = (
     if (!result) return new Response(null, { status: 202 });
     if (result.status === 401) {
       // RFC 6750: tell clients whether to ask for a token or replace a rejected one.
-      // RFC 9728: point OAuth-only MCP clients (e.g. Claude connectors) at the
-      // protected resource metadata. API-key clients ignore the extra parameter.
+      // RFC 9728: point OAuth-only MCP clients at the fork protected resource metadata.
       context.header(
         "WWW-Authenticate",
         `Bearer realm="EdgeEver MCP", ${hasBearerCredential(context) ? 'error="invalid_token", ' : ""}resource_metadata="${protectedResourceMetadataUrl(context.req.url)}"`,

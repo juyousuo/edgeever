@@ -254,7 +254,7 @@ export const formatFactTime = (at: string, day: boolean, offsetMinutes: number) 
 };
 
 const cellText = (value: TableCellValue | undefined): string => {
-  if (Array.isArray(value)) return value.map((item) => item.filename).join(", ");
+  if (Array.isArray(value)) return value.map((item) => typeof item === "string" ? item : item.filename).join(", ");
   return value === null || value === undefined ? "" : String(value).trim();
 };
 

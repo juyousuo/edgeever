@@ -2,14 +2,18 @@ import { tableStatement, readStoredRecord } from "./table-query-sql";
 import {
   coerceTableCell,
   parseTableDocumentJson,
+  validateTableCalculationWrite,
   tableFallbackMarkdown,
   TABLE_RECORD_LIMIT,
+  TABLE_VERSION_WINDOW_CHANGES,
+  TABLE_VERSION_WINDOW_DAYS,
   type TableDocument,
   type TableRecord,
 } from "../../../packages/shared/src/table";
 import { docToText, markdownToDoc } from "@edgeever/shared";
 import { AppError } from "./app-error";
 import { indexStatements, type SharedFieldIndex } from "./shared-table-index";
+import { TablePropertyHistoryStore } from "./table-property-history";
 import { SharedTableQuery } from "./shared-table-query";
 import type {
   DatabaseAdapter,
@@ -23,6 +27,7 @@ export type SharedHead = {
   schema_revision: number;
   row_count: number;
   max_position: number;
+  delta_floor_revision?: number;
   header_json: string;
   indexes_json: string;
 };
@@ -36,6 +41,7 @@ type SharedCommit = Pick<
   "revision" | "schema_revision" | "row_count" | "header_json"
 >;
 type MutationInput = {
+  history?: TableDocument["history"];
   expectedRevision: number;
   puts?: TableRecord[];
   deletes?: string[];
@@ -66,7 +72,7 @@ const withSharedCellEncoding = (document: TableDocument): TableDocument => ({
 });
 export function tableHeader(document: TableDocument): TableDocument {
   const h = parseTableDocumentJson(
-    JSON.stringify({ ...document, records: [] }),
+    JSON.stringify({ ...document, records: [], history: undefined }),
     true,
   );
   if (!h) throw bad();
@@ -108,9 +114,13 @@ export function recordProjection(header: TableDocument, record: TableRecord) {
             f.id,
             f.type === "attachment"
               ? Array.isArray(v)
-                ? v.map((a) => a.filename.toLocaleLowerCase())
+                ? v.map((a) => (typeof a === "string" ? a : a.filename).toLocaleLowerCase())
                 : []
-              : String(v ?? "").toLocaleLowerCase(),
+              : f.type === "multiSelect"
+                ? Array.isArray(v)
+                  ? v.map((item) => String(item).toLocaleLowerCase())
+                  : []
+                : String(v ?? "").toLocaleLowerCase(),
           ];
         }),
       ),
@@ -120,17 +130,19 @@ export function recordProjection(header: TableDocument, record: TableRecord) {
 }
 const recordSearchText = (header: TableDocument, record: TableRecord) =>
   docToText(
-    markdownToDoc(tableFallbackMarkdown({ ...header, records: [record] })),
+    markdownToDoc(tableFallbackMarkdown({ ...header, computed: undefined, fields: header.fields.filter(field => !Object.hasOwn(header.computed ?? {}, field.id)), records: [record] })),
   );
 
-type PreparedSnapshot = { header: TableDocument; records: TableRecord[] };
+type PreparedSnapshot = { header: TableDocument; records: TableRecord[]; history?: TableDocument["history"] };
 const prepareSnapshot = (document: TableDocument): PreparedSnapshot => {
   const header = tableHeader(document);
+  delete header.historySince;
+  delete header.historyRef;
   if (!Array.isArray(document.records)) throw bad();
   const records = document.records.map((r) => normalizeSharedRecord(header, r));
   if (new Set(records.map((r) => r.id)).size !== records.length)
     throw bad();
-  return { header, records };
+  return { header, records, ...(document.history ? { history: document.history } : {}) };
 };
 
 /** Stores current records and the changes needed to reconstruct earlier revisions. */
@@ -203,17 +215,77 @@ export class SharedTableStore {
     position: number,
     revision: number,
     deleted = 0,
+    createdAt?: string,
   ) {
+    if (createdAt !== undefined) {
+      return this
+        .sql`INSERT INTO ee_table_versions(workspace_id,table_id,record_id,revision,position,deleted,cells_json,created_at)
+   VALUES(${workspace},${id},${record.id},${revision},${position},${deleted},${JSON.stringify(record.cells)},${createdAt})`;
+    }
     return this
       .sql`INSERT INTO ee_table_versions(workspace_id,table_id,record_id,revision,position,deleted,cells_json)
    VALUES(${workspace},${id},${record.id},${revision},${position},${deleted},${JSON.stringify(record.cells)})`;
+  }
+  private async planVersionWindowPrune(
+    h: SharedHead,
+    nextRevision: number,
+    pendingVersionRows: number,
+    now: string,
+    forceCountCheck = false,
+  ): Promise<PreparedStatementAdapter[]> {
+    const floor = h.delta_floor_revision ?? 0;
+    const maxKeepRevision = nextRevision - 1;
+    if (maxKeepRevision <= floor) return [];
+
+    const oldest = await this
+      .sql`SELECT revision, created_at FROM ee_table_versions
+   WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id} AND revision>${floor} AND revision<=${maxKeepRevision}
+   ORDER BY revision ASC, record_id ASC LIMIT 1`
+      .first<{ revision: number; created_at: string | null }>();
+    if (!oldest) return [];
+
+    let pruneBefore = floor;
+    const ageCutoffIso = new Date(Date.parse(now) - TABLE_VERSION_WINDOW_DAYS * 86_400_000).toISOString();
+    if (oldest.created_at && oldest.created_at < ageCutoffIso) {
+      const aged = await this
+        .sql`SELECT MAX(revision) AS rev FROM ee_table_versions
+   WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id} AND revision<=${maxKeepRevision} AND created_at IS NOT NULL AND created_at<${ageCutoffIso}`
+        .first<{ rev: number | null }>();
+      if (aged?.rev != null) pruneBefore = Math.max(pruneBefore, aged.rev);
+    }
+
+    if (forceCountCheck || pendingVersionRows >= 25 || nextRevision % 50 === 0) {
+      const keepPrior = Math.max(0, TABLE_VERSION_WINDOW_CHANGES - pendingVersionRows);
+      const countCutoff = await this
+        .sql`SELECT revision FROM ee_table_versions
+   WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id} AND revision<=${maxKeepRevision}
+   ORDER BY revision DESC, record_id DESC LIMIT 1 OFFSET ${keepPrior}`
+        .first<{ revision: number }>();
+      if (countCutoff?.revision != null) {
+        pruneBefore = Math.max(pruneBefore, countCutoff.revision);
+      }
+    }
+
+    pruneBefore = Math.min(pruneBefore, maxKeepRevision);
+    if (pruneBefore <= floor) return [];
+    return [
+      this.sql`DELETE FROM ee_table_versions WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id} AND revision<=${pruneBefore}`,
+      this.sql`UPDATE ee_table_heads SET delta_floor_revision=${pruneBefore} WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id}`,
+    ];
+  }
+  async pruneVersionWindow(workspace: string, id: string, now = new Date().toISOString()) {
+    const h = await this.head(workspace, id);
+    if (!Object.hasOwn(h, "delta_floor_revision")) return;
+    const statements = await this.planVersionWindowPrune(h, h.revision, 0, now, true);
+    if (statements.length) await this.batch(h, statements);
   }
   private initialPlan(
     workspace: string,
     id: string,
     prepared: PreparedSnapshot,
   ) {
-    const { header, records } = prepared,
+    const { records } = prepared,
+      header = { ...prepared.header, ...(prepared.history ? { historyRef: 1 } : {}) },
       plan = indexStatements(this.db, workspace, id, header, []),
       json = JSON.stringify(header);
     const head: SharedHead = {
@@ -233,6 +305,7 @@ export class SharedTableStore {
       this.initialCommit(head),
       ...plan.statements,
       ...this.initialRows(workspace, id, header, records, 0),
+      ...(prepared.history ? new TablePropertyHistoryStore(this.db).plan(workspace, id, 1, prepared.history) : []),
     ];
     return { head, statements };
   }
@@ -264,7 +337,7 @@ export class SharedTableStore {
     limit: number,
     migrationRunId: string,
   ) {
-    const header = tableHeader(document);
+    const header = { ...tableHeader(document), ...(document.history ? { historyRef: 1 } : {}) };
     const end = Math.min(after + limit, document.records.length);
     const records = document.records
       .slice(after, end)
@@ -286,6 +359,7 @@ export class SharedTableStore {
        AND record_id=${record.id} AND cells_json=${cells})`);
     }
     if (end === document.records.length) {
+      if (document.history) statements.push(...new TablePropertyHistoryStore(this.db).plan(workspace, id, 1, document.history));
       const indexes = indexStatements(this.db, workspace, id, header, []);
       statements.push(
         this
@@ -313,7 +387,7 @@ export class SharedTableStore {
     const end = Math.min(offset + limit, deletes.length + puts.length);
     const complete = end === deletes.length + puts.length;
     const statements: PreparedStatementAdapter[] = [];
-    const header = target && tableHeader(target);
+    const header = target && { ...tableHeader(target), ...(target.history ? { historyRef: 1 } : {}) };
     let newIndexes = 0;
     for (let i = offset; i < end; i++) {
       if (i < deletes.length) {
@@ -323,14 +397,16 @@ export class SharedTableStore {
       } else {
         const { row, position } = puts[i - deletes.length];
         const record = normalizeSharedRecord(header!, row);
+        const createdAt = Object.hasOwn(h, "delta_floor_revision") ? new Date().toISOString() : undefined;
         statements.push(this.rowStatement(workspace, id, record, position, 1, header!),
-          this.versionStatement(workspace, id, record, position, 1),
+          this.versionStatement(workspace, id, record, position, 1, 0, createdAt),
           sql`INSERT INTO ee_table_assertion SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM ee_table_records WHERE workspace_id=${workspace} AND table_id=${id} AND position=${position} AND record_id=${row.id} AND cells_json=${JSON.stringify(record.cells)})`);
       }
     }
     if (complete) {
       const indexes: SharedFieldIndex[] = JSON.parse(h.indexes_json);
       if (header) {
+        if (target?.history) statements.push(...new TablePropertyHistoryStore(this.db).plan(workspace, id, 1, target.history));
         const plan = indexStatements(this.db, workspace, id, header, indexes);
         newIndexes = plan.next.filter(index => !indexes.some(existing => existing.name === index.name)).length;
         const json = JSON.stringify(header);
@@ -382,14 +458,24 @@ export class SharedTableStore {
   ): Promise<MutationReceipt> {
     const h = await this.head(workspace, id);
     if (h.revision !== input.expectedRevision) throw tableConflict();
-    const old = JSON.parse(h.header_json) as TableDocument,
-      header = input.header ? tableHeader(input.header) : old;
+    const old = JSON.parse(h.header_json) as TableDocument;
+    const clientHeader = input.header ? tableHeader(input.header) : null;
+    if (clientHeader) delete clientHeader.historySince;
+    const oldHistorySince = old.historySince !== undefined ? { historySince: old.historySince } : {};
+    const header = clientHeader
+      ? { ...clientHeader, ...oldHistorySince, ...(input.header?.history || input.history ? { historyRef: h.revision + 1 } : {}) }
+      : input.history ? { ...old, historyRef: h.revision + 1 } : old;
+    if (input.header) {
+      try { validateTableCalculationWrite(header, old); }
+      catch (error) { throw new AppError("invalid_table_calculation", error instanceof Error ? error.message : String(error), 400); }
+    }
     const oldTypes = new Map(old.fields.map((field) => [field.id, field.type]));
     const shapeChanged =
       old.fields.length !== header.fields.length ||
       header.fields.some((field) => oldTypes.get(field.id) !== field.type);
     const fieldsChanged =
       JSON.stringify(old.fields) !== JSON.stringify(header.fields);
+    const searchShapeChanged = fieldsChanged || JSON.stringify(Object.keys(old.computed ?? {}).sort()) !== JSON.stringify(Object.keys(header.computed ?? {}).sort());
     const schema = h.schema_revision + Number(fieldsChanged);
     const puts = (input.puts ?? []).map((r) =>
         normalizeSharedRecord(header, r),
@@ -408,15 +494,20 @@ export class SharedTableStore {
     let count = h.row_count,
       max = h.max_position;
     const revision = h.revision + 1,
+      hasWindowSchema = Object.hasOwn(h, "delta_floor_revision"),
+      now = new Date().toISOString(),
+      createdAt = hasWindowSchema ? now : undefined,
       statements: PreparedStatementAdapter[] = [];
+    let versionWrites = 0;
     for (const record of puts) {
       const previous = byId.get(record.id),
         position = previous?.position ?? ++max;
       if (!previous) count++;
       statements.push(
         this.rowStatement(workspace, id, record, position, revision, header),
-        this.versionStatement(workspace, id, record, position, revision),
+        this.versionStatement(workspace, id, record, position, revision, 0, createdAt),
       );
+      versionWrites++;
     }
     for (const recordId of deletes) {
       const row = byId.get(recordId);
@@ -432,8 +523,10 @@ export class SharedTableStore {
           row.position,
           revision,
           1,
+          createdAt,
         ),
       );
+      versionWrites++;
     }
     if (count > Math.max(TABLE_RECORD_LIMIT, h.row_count))
       throw new AppError(
@@ -441,7 +534,7 @@ export class SharedTableStore {
         "Table record limit reached",
         409,
       );
-    if (fieldsChanged && previousRecords) {
+    if (searchShapeChanged && previousRecords) {
       const changed = new Set(ids);
       for (const record of previousRecords) {
         if (changed.has(record.id)) continue;
@@ -452,7 +545,7 @@ export class SharedTableStore {
             WHERE workspace_id = ${workspace} AND table_id = ${id} AND record_id = ${record.id}`);
         }
       }
-    } else if (fieldsChanged) {
+    } else if (searchShapeChanged) {
       const changed = new Set(ids);
       let after = 0;
       for (;;) {
@@ -492,6 +585,8 @@ export class SharedTableStore {
                   updated,
                   row.position,
                   revision,
+                  0,
+                  createdAt,
                 ),
               );
               continue;
@@ -513,9 +608,14 @@ export class SharedTableStore {
       header,
       JSON.parse(h.indexes_json),
     );
+    const pruneStatements = hasWindowSchema
+      ? await this.planVersionWindowPrune(h, revision, versionWrites, now)
+      : [];
     await this.batch(h, [
       ...statements,
+      ...(input.history || input.header?.history ? new TablePropertyHistoryStore(this.db).plan(workspace, id, revision, input.history ?? input.header!.history!) : []),
       ...plan.statements,
+      ...pruneStatements,
       ...this.commitStatements(h, header, count, max, plan.next, schema),
       ...related,
     ]);
@@ -544,11 +644,12 @@ export class SharedTableStore {
     current: TableDocument | null,
     next: TableDocument,
     related: PreparedStatementAdapter[],
+    restoring = false,
   ) {
-    if (!current) {
+    if (!current || (restoring && (next.history || current.history))) {
       const head = await this.head(workspace, id);
       if (head.revision !== expectedRevision) throw tableConflict();
-      await this.replaceSnapshot(head, next, related);
+      await this.replaceSnapshot(head, next, related, true);
       return;
     }
     const oldById = new Map(
@@ -583,10 +684,15 @@ export class SharedTableStore {
         )
       );
     });
+    const knownEvents = new Set(current.history?.events.map(event => event.id));
+    const knownDeleted = new Set(current.history?.deleted);
     await this.apply(
       workspace,
       id,
-      { expectedRevision, puts, deletes, header: tableHeader(next) },
+      { expectedRevision, puts, deletes, header: next, ...(next.history ? { history: {
+        events: next.history.events.filter(event => !knownEvents.has(event.id)),
+        deleted: next.history.deleted.filter(eventId => !knownDeleted.has(eventId)),
+      } } : {}) },
       related,
       current.records,
     );
@@ -607,6 +713,13 @@ export class SharedTableStore {
       revision > h.revision
     )
       throw tableConflict();
+    if (input.since < (h.delta_floor_revision ?? 0)) {
+      throw new AppError(
+        "table_sync_window_expired",
+        "Table incremental history exceeded retention window; reload from paged snapshot.",
+        409,
+      );
+    }
     const end =
       revision === h.revision
         ? h
@@ -747,17 +860,13 @@ export class SharedTableStore {
   ): Promise<TableDocument> {
     const h = await this.head(workspace, id);
     if (revision === undefined) {
-      return this.collectSnapshot((after) =>
-        this.currentSnapshotPage(h, after),
-      );
+      return new TablePropertyHistoryStore(this.db).hydrate(workspace, id, await this.collectSnapshot(after => this.currentSnapshotPage(h, after)));
     }
     // An explicit revision is immutable, including an explicit current head.
     const commit = await this.sql`SELECT * FROM ee_table_commits
       WHERE workspace_id=${workspace} AND table_id=${id} AND revision=${revision}`.first<SharedHead>();
     if (!commit) throw tableConflict();
-    return this.collectSnapshot((after) =>
-      this.historicalSnapshotPage(commit, after),
-    );
+    return new TablePropertyHistoryStore(this.db).hydrate(workspace, id, await this.collectSnapshot(after => this.historicalSnapshotPage(commit, after)));
   }
   // Callers have already scoped and authorized the memo, including trash and history reads.
   async memoSnapshot(
@@ -770,16 +879,12 @@ export class SharedTableStore {
       const current = await this.sql`SELECT * FROM ee_table_heads
         WHERE workspace_id = ${workspace} AND table_id = ${id} AND revision = ${revision}`.first<SharedHead>();
       if (current)
-        return this.collectSnapshot((after) =>
-          this.currentSnapshotPage(current, after, true),
-        );
+        return new TablePropertyHistoryStore(this.db).hydrate(workspace, id, await this.collectSnapshot(after => this.currentSnapshotPage(current, after, true)));
     }
     const commit = await this.sql`SELECT * FROM ee_table_commits
       WHERE workspace_id = ${workspace} AND table_id = ${id} AND revision = ${revision}`.first<SharedHead>();
     if (!commit) throw tableConflict();
-    return this.collectSnapshot((after) =>
-      this.historicalSnapshotPage(commit, after, 100),
-    );
+    return new TablePropertyHistoryStore(this.db).hydrate(workspace, id, await this.collectSnapshot(after => this.historicalSnapshotPage(commit, after, 100)));
   }
 
   async restore(
@@ -792,7 +897,7 @@ export class SharedTableStore {
     if (h.revision !== expectedRevision) throw tableConflict();
     return this.replaceSnapshot(
       h,
-      await this.snapshot(workspace, id, revision),
+      await this.snapshot(workspace, id, revision), [], true,
     );
   }
   async planMemoSnapshotRestore(
@@ -805,6 +910,7 @@ export class SharedTableStore {
       .sql`SELECT * FROM ee_table_heads WHERE workspace_id = ${workspace} AND table_id = ${id} AND migration_run_id = ${runId}`.first<SharedHead>();
     const statements: PreparedStatementAdapter[] = [];
     const revisions: number[] = [];
+    const headers: TableDocument[] = [];
     let head = previous;
     let current = previous
       ? (
@@ -820,11 +926,12 @@ export class SharedTableStore {
     for (const snapshot of snapshots) {
       const prepared = prepareSnapshot(snapshot);
       const plan = head
-        ? this.replacementPlan(head, prepared, current)
+        ? this.replacementPlan(head, prepared, current, true)
         : this.initialPlan(workspace, id, prepared);
       statements.push(...plan.statements);
       head = plan.head;
       revisions.push(head.revision);
+      headers.push(JSON.parse(head.header_json) as TableDocument);
       current = prepared.records.map((record, index) => ({
         record_id: record.id,
         position: index + 1,
@@ -835,21 +942,29 @@ export class SharedTableStore {
       this
         .sql`UPDATE ee_table_heads SET migration_run_id = ${runId} WHERE workspace_id = ${workspace} AND table_id = ${id}`,
     );
-    return { statements, revisions };
+    return { statements, revisions, headers };
   }
 
   private replacementPlan(
     h: SharedHead,
     prepared: PreparedSnapshot,
     current: StoredSharedRecord[],
+    restoring: boolean,
   ) {
-    const { header, records } = prepared,
-      revision = h.revision + 1;
+    const { records } = prepared,
+      revision = h.revision + 1,
+      header = { ...prepared.header, ...(prepared.history ? { historyRef: revision, historySince: restoring ? h.revision : (JSON.parse(h.header_json) as TableDocument).historySince } : {}) };
     // Full replacement is reserved for explicit history/backup restore, never ordinary edits.
     const statements: PreparedStatementAdapter[] = [
       this
         .sql`DELETE FROM ee_table_records WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id}`,
     ];
+    if (prepared.history) statements.push(...new TablePropertyHistoryStore(this.db).plan(h.workspace_id, h.table_id, revision, prepared.history));
+    if (restoring && prepared.history?.events.length) statements.push(this.sql`INSERT INTO ee_table_property_history_restorations(workspace_id,table_id,event_id,revision)
+      SELECT workspace_id,table_id,event_id,${revision} FROM ee_table_property_history
+      WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id} AND created_revision<${revision}
+        AND event_id IN (SELECT value FROM json_each(${JSON.stringify(prepared.history.events.map(event => event.id))}))`);
+    const createdAt = Object.hasOwn(h, "delta_floor_revision") ? new Date().toISOString() : undefined;
     const ids = new Set(records.map((r) => r.id));
     for (const row of current)
       if (!ids.has(row.record_id))
@@ -861,6 +976,7 @@ export class SharedTableStore {
             row.position,
             revision,
             1,
+            createdAt,
           ),
         );
     records.forEach((r, i) =>
@@ -873,7 +989,7 @@ export class SharedTableStore {
           revision,
           header,
         ),
-        this.versionStatement(h.workspace_id, h.table_id, r, i + 1, revision),
+        this.versionStatement(h.workspace_id, h.table_id, r, i + 1, revision, 0, createdAt),
       ),
     );
     const plan = indexStatements(
@@ -910,6 +1026,7 @@ export class SharedTableStore {
     h: SharedHead,
     document: TableDocument,
     related: PreparedStatementAdapter[] = [],
+    restoring = false,
   ) {
     const prepared = prepareSnapshot(document),
       current = (
@@ -917,7 +1034,7 @@ export class SharedTableStore {
           .sql`SELECT hex(record_id) AS record_id,position,cells_json FROM ee_table_records
    WHERE workspace_id=${h.workspace_id} AND table_id=${h.table_id}`.all<StoredSharedRecord>()
       ).results.map(readStoredRecord);
-    const plan = this.replacementPlan(h, prepared, current);
+    const plan = this.replacementPlan(h, prepared, current, restoring);
     await this.batch(h, [...plan.statements, ...related]);
     return plan.head;
   }

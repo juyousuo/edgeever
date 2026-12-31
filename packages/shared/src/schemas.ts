@@ -1,5 +1,6 @@
 import { isValidMemoShareSlug, PUBLISHED_NOTE_BODY_FONTS } from "./sharing";
 import { z } from "zod";
+import type { TableSelectColor } from "./table-select-color";
 import {
   MAX_NOTE_PROSE_CSS_BYTES,
   NOTE_PROSE_CODE_COLLAPSE_STYLES,
@@ -21,6 +22,7 @@ import {
 } from "./ai-assistant";
 import { AI_MODEL_OUTPUT_BUDGET_LIMITS, type AiModelOutputBudgetField } from "./ai-output-budgets";
 import { AI_MODEL_CAPABILITY_MAX_TOKENS, AI_MODEL_CAPABILITY_SOURCES } from "./ai-model-capabilities";
+import { normalizeAiRequestHeaders, validateAiRequestHeaders } from "./ai-request-headers";
 
 export const NotebookCreateSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -71,7 +73,7 @@ export const MemoUpdateSchema = z.object({
 
 export const TemplateCreateSchema = z.object({
   name: z.string().trim().min(1).max(160),
-  description: z.string().trim().max(500).optional(),
+  description: z.string().trim().max(500).nullable().optional(),
   memoId: z.string().trim().min(1).optional(),
   title: z.string().trim().max(160).nullable().optional(),
   contentMarkdown: z.string().optional(),
@@ -307,6 +309,20 @@ export const ApiTokenCreateSchema = z.object({
   notebookAccessLevel: TokenNotebookAccessLevelSchema.optional(),
 });
 
+export const McpOAuthAuthorizeSchema = z.object({
+  clientId: z.string().trim().min(1).max(2048),
+  redirectUri: z.string().trim().min(1).max(2048),
+  state: z.string().max(16384).optional().default(""),
+  codeChallenge: z.string().trim().min(43).max(128),
+  codeChallengeMethod: z.literal("S256"),
+  resource: z.string().trim().max(2048).nullable().optional(),
+  scope: z.string().trim().max(1024).nullable().optional(),
+  decision: z.enum(["approve", "deny"]),
+  scopes: z.array(z.string().trim().min(1).max(80)).min(1).max(32).optional(),
+  notebookAccess: TokenNotebookAccessListSchema.nullable().optional(),
+  notebookAccessLevel: TokenNotebookAccessLevelSchema.optional(),
+});
+
 export const ApiTokenUpdateSchema = z
   .object({
     name: z.string().trim().min(1).max(80).optional(),
@@ -415,6 +431,17 @@ export const AiTranscriptionDefaultModelUpdateSchema = z.object({
   modelConfigId: z.string().trim().min(1).nullable(),
 });
 
+export const AiCustomHeadersSchema = z.record(z.string(), z.string()).superRefine((value, context) => {
+  const result = validateAiRequestHeaders(value);
+  if (!result.ok) {
+    context.addIssue({
+      code: "custom",
+      path: result.header ? [result.header] : [],
+      message: `Invalid AI request header: ${result.issue}`,
+    });
+  }
+}).transform((value) => normalizeAiRequestHeaders(value) ?? {});
+
 const AiProviderConfigFieldsSchema = z.object({
   provider: AiProviderSchema,
   displayName: z.string().trim().min(1).max(80),
@@ -425,10 +452,12 @@ const AiProviderConfigFieldsSchema = z.object({
 export const AiProviderConfigCreateSchema = AiProviderConfigFieldsSchema.extend({
   apiKey: z.string().min(1).max(4096),
   initialModelId: z.string().trim().min(1).max(200).optional(),
+  customHeaders: AiCustomHeadersSchema.optional(),
 });
 
 export const AiProviderConfigUpdateSchema = AiProviderConfigFieldsSchema.extend({
   apiKey: z.string().min(1).max(4096).optional(),
+  customHeaders: AiCustomHeadersSchema.nullable().optional(),
 });
 
 export const AiProviderConnectionTestSchema = z.object({
@@ -436,6 +465,7 @@ export const AiProviderConnectionTestSchema = z.object({
   provider: AiProviderSchema.optional(),
   baseUrl: AiBaseUrlSchema.optional(),
   apiKey: z.string().min(1).max(4096).optional(),
+  customHeaders: AiCustomHeadersSchema.optional(),
 });
 
 const aiModelOutputBudget = (field: AiModelOutputBudgetField) => z.number()
@@ -690,9 +720,10 @@ export type TableFormSettings = {
 export type PublicTableFormField = {
   id: string;
   name: string;
-  type: "text" | "number" | "checkbox" | "date" | "select" | "url" | "attachment";
+  type: "text" | "number" | "checkbox" | "date" | "datetime" | "select" | "multiSelect" | "url" | "attachment";
   required: boolean;
   options?: string[];
+  optionColors?: Record<string, TableSelectColor>;
 };
 
 export type PublicTableForm = {
@@ -730,6 +761,7 @@ export type UserCreateInput = z.infer<typeof UserCreateSchema>;
 export type UserUpdateInput = z.infer<typeof UserUpdateSchema>;
 export type ApiTokenCreateInput = z.infer<typeof ApiTokenCreateSchema>;
 export type ApiTokenUpdateInput = z.infer<typeof ApiTokenUpdateSchema>;
+export type McpOAuthAuthorizeInput = z.input<typeof McpOAuthAuthorizeSchema>;
 export type TagRenameInput = z.infer<typeof TagRenameSchema>;
 export type ResourceUpdateInput = z.infer<typeof ResourceUpdateSchema>;
 export type ObjectStorageSettingsUpdateInput = z.infer<typeof ObjectStorageSettingsUpdateSchema>;

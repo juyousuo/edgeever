@@ -17,11 +17,13 @@ import {
   clipCompanionProcess,
   clipToCharLimit,
   companionFailureDiagnostics,
+  extractFileToolOutput,
   extractVisualToolOutput,
   fitCompanionTurnBody,
   sealCompanionProcess,
 } from "@edgeever/shared/companion";
 import { createClientUuid } from "@edgeever/shared/client-id";
+import { parseAiRequestHeaders } from "@edgeever/shared/ai-generation";
 import { throwIfAborted } from "./abort-signal";
 import { createClientAiModel } from "./ai-model";
 
@@ -93,6 +95,7 @@ export const parsePreparedCompanion = (value: unknown): CompanionPreparedTurn | 
     if (!tool || typeof tool.name !== "string" || typeof tool.description !== "string" || !inputSchema) return [];
     return [{ name: tool.name, description: tool.description, inputSchema }];
   });
+  const requestHeaders = parseAiRequestHeaders(record.requestHeaders);
   return {
     turn: turn as unknown as CompanionTurn,
     provider: record.provider,
@@ -104,6 +107,7 @@ export const parsePreparedCompanion = (value: unknown): CompanionPreparedTurn | 
     tools,
     maxSteps: record.maxSteps,
     maxOutputTokens: record.maxOutputTokens,
+    ...(requestHeaders ? { requestHeaders } : {}),
   };
 };
 
@@ -233,27 +237,54 @@ export const streamDirectCompanion = async (
         ...(VISUAL_OUTPUT_TOOL_NAMES.has(definition.name) ? {
           toModelOutput: ({ output }: { output: unknown }) => {
             const visual = extractVisualToolOutput(definition.name, output);
-            if (!visual) {
-              return { type: "text" as const, value: JSON.stringify(output ?? null) };
-            }
-            if (prepared.provider === "openai-compatible") {
+            if (visual) {
+              if (prepared.provider === "openai-compatible") {
+                return {
+                  type: "text" as const,
+                  value: JSON.stringify({ ...visual.metadata, imageAttachedInNextMessage: true }),
+                };
+              }
               return {
-                type: "text" as const,
-                value: JSON.stringify({ ...visual.metadata, imageAttachedInNextMessage: true }),
+                type: "content" as const,
+                value: [
+                  { type: "text" as const, text: JSON.stringify(visual.metadata) },
+                  {
+                    type: "file" as const,
+                    mediaType: visual.image.mimeType,
+                    data: { type: "data" as const, data: visual.image.data },
+                    ...(visual.filename ? { filename: visual.filename } : {}),
+                  },
+                ],
               };
             }
-            return {
-              type: "content" as const,
-              value: [
-                { type: "text" as const, text: JSON.stringify(visual.metadata) },
-                {
-                  type: "file" as const,
-                  mediaType: visual.image.mimeType,
-                  data: { type: "data" as const, data: visual.image.data },
-                  ...(visual.filename ? { filename: visual.filename } : {}),
-                },
-              ],
-            };
+            const fileOutput = extractFileToolOutput(definition.name, output);
+            if (fileOutput) {
+              if (prepared.provider === "anthropic" || prepared.provider === "google") {
+                return {
+                  type: "content" as const,
+                  value: [
+                    { type: "text" as const, text: JSON.stringify(fileOutput.metadata) },
+                    {
+                      type: "file" as const,
+                      mediaType: fileOutput.file.mediaType,
+                      data: { type: "data" as const, data: fileOutput.file.data },
+                      ...(fileOutput.file.filename ? { filename: fileOutput.file.filename } : {}),
+                    },
+                  ],
+                };
+              }
+              return {
+                type: "text" as const,
+                value: JSON.stringify({
+                  available: false,
+                  mode: "unavailable",
+                  reason: "unsupported_media_type",
+                  resource: fileOutput.metadata.resource,
+                  message: "This model provider does not support inline binary file tool outputs.",
+                }),
+              };
+            }
+            return { type: "text" as const, value: JSON.stringify(output ?? null) };
           },
         } : {}),
       }),
@@ -265,6 +296,7 @@ export const streamDirectCompanion = async (
         baseUrl: prepared.baseUrl,
         apiKey: prepared.apiKey,
         modelId: prepared.modelId,
+        requestHeaders: prepared.requestHeaders,
         fetch: options.fetch,
       }),
       instructions: prepared.instructions,

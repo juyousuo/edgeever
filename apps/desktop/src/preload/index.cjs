@@ -26,6 +26,7 @@ let rendererReadySent = false;
 
 contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   isAvailable: true,
+  platform: process.platform,
   canClearLocalData: ipcRenderer.sendSync("desktop:local-data-reset-available-sync"),
   recoveredAfterAbnormalExit: ipcRenderer.sendSync("desktop:recovered-after-abnormal-exit-sync"),
   backup: (action, input) => ipcRenderer.invoke("desktop:backup", action, input).then((result) => {
@@ -46,6 +47,10 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   setLoginItem: (patch) => ipcRenderer.invoke("desktop:set-login-item", patch),
   menuBar: () => ipcRenderer.invoke("desktop:menu-bar"),
   setMenuBar: (patch) => ipcRenderer.invoke("desktop:set-menu-bar", patch),
+  windowMaterialCapabilities: () => ipcRenderer.invoke("desktop:window-material-capabilities"),
+  setWindowMaterial: (options) => ipcRenderer.invoke("desktop:set-window-material", options),
+  listAgentSessionSources: () => ipcRenderer.invoke("desktop:agent-sessions-sources"),
+  scanAgentSessions: (input) => ipcRenderer.invoke("desktop:agent-sessions-scan", input),
   captureGlobalShortcut: (capturing) => ipcRenderer.invoke("desktop:capture-global-shortcut", capturing),
   setAccountScope: (accountId) => ipcRenderer.invoke("desktop:set-account-scope", accountId),
   apiBaseUrl: ipcRenderer.sendSync("desktop:api-base-url-sync"),
@@ -67,6 +72,9 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   },
   setSessionToken: (value) => ipcRenderer.invoke("desktop:set-session-token", value),
   clearSessionToken: () => ipcRenderer.invoke("desktop:clear-session-token"),
+  startCloudOAuth: (input) => ipcRenderer.invoke("desktop:cloud-oauth-start", input),
+  reopenCloudOAuth: () => ipcRenderer.invoke("desktop:cloud-oauth-reopen"),
+  cancelCloudOAuth: () => ipcRenderer.invoke("desktop:cloud-oauth-cancel"),
   testPicGoConnection: (input) => ipcRenderer.invoke("desktop:picgo-test", input),
   uploadPicGoImage: (input) => ipcRenderer.invoke("desktop:picgo-upload", input),
   testImgBedConnection: (input) => ipcRenderer.invoke("desktop:imgbed-test", input),
@@ -75,6 +83,7 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   publicNetworkFetch: (requestId, input) => ipcRenderer.invoke("desktop:public-network-fetch", requestId, input),
   cancelPublicNetworkFetch: async (requestId) => { ipcRenderer.send("desktop:cancel-public-network-fetch", requestId); },
   resolveVideoShortUrl: (url) => ipcRenderer.invoke("desktop:resolve-video-short-url", url),
+  fetchLinkPreview: (url) => ipcRenderer.invoke("desktop:fetch-link-preview", url),
   openAiProviderStream: (requestId, input) => ipcRenderer.invoke("desktop:ai-direct-open", requestId, input),
   cancelAiProviderStream: (requestId) => { ipcRenderer.send("desktop:ai-direct-cancel", requestId); },
   onAiProviderStreamChunk: (callback) => {
@@ -92,6 +101,8 @@ contextBridge.exposeInMainWorld("edgeeverDesktop", Object.freeze({
   cancelAcpAuthentication: (id) => ipcRenderer.invoke("desktop:acp-cancel-auth", id),
   reopenAcpLoginPage: (id) => ipcRenderer.invoke("desktop:acp-reopen-login", id),
   prepareAcp: (input) => ipcRenderer.invoke("desktop:acp-prepare", input),
+  getAcpConfigOptions: (input) => ipcRenderer.invoke("desktop:acp-get-config", input),
+  setAcpConfigOption: (input) => ipcRenderer.invoke("desktop:acp-set-config", input),
   promptAcp: (input) => ipcRenderer.invoke("desktop:acp-prompt", input),
   cancelAcp: (requestId) => ipcRenderer.invoke("desktop:acp-cancel", requestId),
   onAcpEvent: (callback) => {
