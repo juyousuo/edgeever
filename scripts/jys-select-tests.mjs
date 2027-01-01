@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
 
+// Match the diagnostics job for these CPU-heavy suites only. The same list
+// drives both commands so every API test still runs exactly once.
+const slowApiFiles = ["apps/api/src/memo-similarity.test.mjs", "apps/api/src/original-words.test.mjs"];
 const DIRECTORY_TESTS = [
-  { prefix: "apps/api/", command: "bun test apps/api" },
+  {
+    prefix: "apps/api/",
+    commands: [
+      `bun test --isolate --timeout=15000 ${slowApiFiles.join(" ")}`,
+      `bun test ${slowApiFiles.map((file) => `--path-ignore-patterns=${file}`).join(" ")} apps/api`,
+    ],
+  },
   {
     prefix: "apps/web/",
     command:
@@ -25,9 +34,12 @@ export function selectTests(changedFiles) {
   for (const file of changedFiles) {
     if (file.endsWith(".md") || file.startsWith("docs/")) continue;
     const rule = DIRECTORY_TESTS.find((item) => file === item.prefix || file.startsWith(item.prefix));
-    if (!rule?.command || seen.has(rule.command)) continue;
-    seen.add(rule.command);
-    commands.push(rule.command);
+    if (!rule) continue;
+    for (const command of rule.commands ?? [rule.command]) {
+      if (!command || seen.has(command)) continue;
+      seen.add(command);
+      commands.push(command);
+    }
   }
 
   return commands;
