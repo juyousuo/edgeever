@@ -158,11 +158,13 @@ const IssuanceDialog = ({ onClose, onRefresh }: { onClose: () => void; onRefresh
 
 export const WorkItemCredentialPanel = ({
   tokens,
+  readOnly,
   canIssue,
   onRefresh,
   onRevoke,
 }: {
   tokens: ApiToken[];
+  readOnly: boolean;
   canIssue: boolean;
   onRefresh: () => void;
   onRevoke: (token: ApiToken) => void;
@@ -171,7 +173,7 @@ export const WorkItemCredentialPanel = ({
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   // The action remains server-authorized even if the local role changes in another tab.
-  const allowIssuance = canIssue && typeof window !== "undefined" && window.isSecureContext;
+  const allowIssuance = !readOnly && canIssue && typeof window !== "undefined" && window.isSecureContext;
 
   return (
     <section className="grid gap-3 rounded-lg border border-slate-200 p-3 sm:p-3.5" aria-labelledby="workitem-credentials-title">
@@ -190,7 +192,7 @@ export const WorkItemCredentialPanel = ({
           )}
         </Dialog>
       </div>
-      {canIssue && !allowIssuance && <p className="text-xs text-slate-500">{t("workItemCredentials.secureContext")}</p>}
+      {!readOnly && canIssue && !allowIssuance && <p className="text-xs text-slate-500">{t("workItemCredentials.secureContext")}</p>}
       {tokens.length > 0 && (
         <ul className="grid gap-2">
           {tokens.map((token) => {
@@ -203,7 +205,7 @@ export const WorkItemCredentialPanel = ({
                   <p className="break-all font-mono text-slate-500">{token.id}</p>
                   {token.expiresAt && <p className="text-slate-500">{t("workItemCredentials.expiry", { time: formatDateTime(token.expiresAt) })}</p>}
                 </div>
-                <Button type="button" size="sm" variant="outline" disabled={token.isRevoked} onClick={() => onRevoke(token)}>
+                <Button type="button" size="sm" variant="outline" disabled={readOnly || token.isRevoked} onClick={() => onRevoke(token)}>
                   {t(token.isRevoked ? "workItemCredentials.revoked" : "workItemCredentials.revoke")}
                 </Button>
               </li>
