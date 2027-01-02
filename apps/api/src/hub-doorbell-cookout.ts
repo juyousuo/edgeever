@@ -2,7 +2,7 @@ import type { Bindings } from "./api-context";
 import type { DatabaseAdapter } from "./storage-contract";
 
 const LOG = "[hub-doorbell]";
-const COOKOUT_TIMEOUT_MS = 2000;
+const COOKOUT_TIMEOUT_MS = 3000;
 const TITLE_MAX = 120;
 const IDENTITY_RE = /^[a-z0-9-]+(?:\/[a-z0-9-]+)?$/;
 const CHANNEL_RE = /^[a-z0-9-]+$/;
@@ -125,17 +125,19 @@ async function postCookoutMessage(
       const status = response.status;
       await response.body?.cancel();
       if (status < 200 || status >= 300) {
-        console.warn(LOG, "cookout fallback failed", { status });
+        console.warn(LOG, "cookout fallback skipped", { reason: "http_error", status });
         return;
       }
       console.info(LOG, "cookout fallback posted", { status });
     })();
+    void work.catch(() => undefined);
     await Promise.race([work, new Promise<void>(resolve => {
       timer = setTimeout(() => { timedOut = true; abort.abort(); resolve(); }, COOKOUT_TIMEOUT_MS);
     })]);
-    if (timedOut) console.warn(LOG, "cookout fallback timed out");
+    if (timedOut) console.warn(LOG, "cookout fallback skipped", { reason: "timeout" });
   } catch (error) {
-    console.warn(LOG, "cookout fallback failed", timedOut ? "timeout" : errorName(error));
+    // MacBook-hosted cookout is often offline. One log line, no retry, no throw.
+    if (!timedOut) console.warn(LOG, "cookout fallback skipped", { reason: "unreachable", error: errorName(error) });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
@@ -181,6 +183,6 @@ export async function notifyCookoutOnDoorbellFailure(
     const text = cookoutFallbackText(env, input.recordRef, input.title, input.assignee);
     await postCookoutMessage(fetchPublic, endpoint.href, token, channel, text);
   } catch (error) {
-    console.warn(LOG, "cookout fallback error", errorName(error));
+    console.warn(LOG, "cookout fallback skipped", { reason: "error", error: errorName(error) });
   }
 }

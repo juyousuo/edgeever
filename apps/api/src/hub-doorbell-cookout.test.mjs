@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { attachHubDoorbell, signalHubTableCommit } from "./hub-doorbell";
 import { cookoutFallbackText } from "./hub-doorbell-cookout";
@@ -167,10 +167,30 @@ describe("personal hub cookout fallback", () => {
     });
     const start = performance.now();
     await f.run(f.commit("JYS-Hermes", "JUY-208"));
-    expect(performance.now() - start).toBeLessThan(3500);
+    expect(performance.now() - start).toBeLessThan(4500);
     expect(doorbellCalls(f.calls).length).toBe(1);
     expect(cookoutCalls(f.calls).length).toBe(1);
-  }, 5000);
+  }, 6000);
+
+  test("offline cookout is skipped quietly with one log line and no retry", async () => {
+    const warns = [];
+    const warn = spyOn(console, "warn").mockImplementation((...args) => { warns.push(args); });
+    try {
+      const f = setup(async (url) => {
+        if (String(url).includes("/doorbell")) return new Response(null, { status: 500 });
+        throw new Error("cookout offline");
+      });
+      await f.run(f.commit("JYS-Hermes", "JUY-210"));
+      expect(doorbellCalls(f.calls).length).toBe(1);
+      expect(cookoutCalls(f.calls).length).toBe(1);
+      const cookoutLogs = warns.filter((args) => String(args[1] ?? "").includes("cookout fallback"));
+      expect(cookoutLogs.length).toBe(1);
+      expect(JSON.stringify(cookoutLogs[0])).toContain("unreachable");
+      expect(JSON.stringify(cookoutLogs[0])).not.toContain("cookout-fixture-token");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
   test("unmapped assignee posts without a mention and names the original assignee", () => {
     const text = cookoutFallbackText({ COOKOUT_IDENTITY_MAP: "{}" }, "JUY-209", "一般任務", "Unknown-Agent");
