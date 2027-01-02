@@ -1,5 +1,6 @@
 import type { TableDocument, TableRecord } from "@edgeever/shared";
 import type { Bindings } from "./api-context";
+import { notifyCookoutOnDoorbellFailure } from "./hub-doorbell-cookout";
 import type { DatabaseAdapter } from "./storage-contract";
 
 export type HubTableCommit = {
@@ -78,11 +79,19 @@ const uniqueNamed = (fields: TableDocument["fields"], name: string): string | un
   return matches.length === 1 ? matches[0].id : undefined;
 };
 
+type CookoutFallback = { env: Bindings; recordRef: string; title: string; assignee: string };
+
 const schedule = (
   fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, waitUntil: WaitUntil,
   endpoint: string, secret: Uint8Array<ArrayBuffer>, body: string,
+  fallback?: CookoutFallback,
 ): void => {
-  const job = sendDoorbell(fetchPublic, endpoint, secret, body);
+  const job = (async () => {
+    const ok = await sendDoorbell(fetchPublic, endpoint, secret, body);
+    if (!ok && fallback) {
+      await notifyCookoutOnDoorbellFailure(fallback.env, fetchPublic, fallback);
+    }
+  })();
   void job.then(() => undefined, error => {
     console.warn(LOG, "waitUntil rejection", errorName(error));
   });
@@ -155,7 +164,9 @@ const routePersonalAgents = (
       record_ref: ref,
       target_agent: route.agent,
     });
-    schedule(fetchPublic, waitUntil, endpoint.href, new TextEncoder().encode(secretText), body);
+    schedule(fetchPublic, waitUntil, endpoint.href, new TextEncoder().encode(secretText), body, {
+      env, recordRef: ref, title, assignee,
+    });
     console.info(LOG, "personal send scheduled", { revision: commit.revision, routeId: route.id });
   }
 };
@@ -300,7 +311,15 @@ export const attachHubDoorbell = (env: Bindings, origin: string, waitUntil: Wait
           event_id: crypto.randomUUID(), timestamp: Math.floor(Date.now() / 1000),
           target_agent: "Grok-Bot", table_revision: commit.revision,
         });
-        const job = sendDoorbell(fetchPublic, endpoint.href, secret, body);
+        const grokFallbacks = grokCookoutFallbacks(env, commit, target, status);
+        const job = (async () => {
+          const ok = await sendDoorbell(fetchPublic, endpoint.href, secret, body);
+          if (!ok) {
+            for (const fallback of grokFallbacks) {
+              await notifyCookoutOnDoorbellFailure(env, fetchPublic, fallback);
+            }
+          }
+        })();
         void job.then(() => undefined, error => {
           console.warn(LOG, "waitUntil rejection", errorName(error));
         });
@@ -323,6 +342,25 @@ function uniqueSelect(fields: TableDocument["fields"], name: string): string | u
   return matches.length === 1 ? matches[0].id : undefined;
 }
 
+const grokCookoutFallbacks = (
+  env: Bindings, commit: HubTableCommit, target: string, status: string,
+): CookoutFallback[] => {
+  const refField = uniqueNamed(commit.fields, "單號／關聯卡號");
+  const titleField = uniqueNamed(commit.fields, "任務標題");
+  if (!refField || !titleField) return [];
+  const fallbacks: CookoutFallback[] = [];
+  const seen = new Set<string>();
+  for (const row of commit.puts) {
+    if (row.cells[target] !== "Grok-Bot" || row.cells[status] !== "待接單") continue;
+    const ref = typeof row.cells[refField] === "string" ? (row.cells[refField] as string).trim() : "";
+    const title = typeof row.cells[titleField] === "string" ? (row.cells[titleField] as string) : "";
+    if (!PERSONAL_REF_RE.test(ref) || seen.has(ref)) continue;
+    seen.add(ref);
+    fallbacks.push({ env, recordRef: ref, title, assignee: "Grok-Bot" });
+  }
+  return fallbacks;
+};
+
 export const changedTableRows = (before: TableDocument | null, after: TableDocument): TableRecord[] => {
   const old = new Map(before?.records.map(row => [row.id, row.cells]));
   return after.records.filter(row => {
@@ -335,10 +373,11 @@ export const changedTableRows = (before: TableDocument | null, after: TableDocum
 
 async function sendDoorbell(
   fetchPublic: NonNullable<Bindings["publicNetworkFetch"]>, endpoint: string, secret: Uint8Array<ArrayBuffer>, body: string,
-): Promise<void> {
+): Promise<boolean> {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let ok = false;
   try {
     const work = (async () => {
       const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
@@ -359,13 +398,19 @@ async function sendDoorbell(
       }
       console.info(LOG, "fetch result", { status: response.status });
       await response.body?.cancel();
+      ok = response.status >= 200 && response.status < 300;
     })();
     await Promise.race([work, new Promise<void>(resolve => {
       timer = setTimeout(() => { timedOut = true; abort.abort(); resolve(); }, 2000);
     })]);
-    if (timedOut) console.warn(LOG, "send timed out");
+    if (timedOut) {
+      console.warn(LOG, "send timed out");
+      return false;
+    }
+    return ok;
   } catch (error) {
     console.warn(LOG, "send failed", errorName(error));
+    return false;
   }
   finally { if (timer !== undefined) clearTimeout(timer); }
 }
