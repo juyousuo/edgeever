@@ -38,6 +38,18 @@ export type Bindings = {
   /** Optional per-agent personal-hub routes (JSON). Unset keeps the Grok-only pilot. */
   EDGE_EVER_HUB_DOORBELL_REGISTRY?: string;
   EDGE_EVER_HUB_DOORBELL_RING_TESTS?: string;
+  /** Cookout board origin for the personal-hub doorbell fallback. Unset skips the fallback. */
+  COOKOUT_URL?: string;
+  /** Cookout agent key. Worker secret; unset skips the fallback. */
+  COOKOUT_TOKEN?: string;
+  /** Cookout channel for doorbell fallback posts. Defaults to hub. */
+  COOKOUT_CHANNEL?: string;
+  /** Set to "false" to disable cookout fallback after a failed personal doorbell ring. */
+  COOKOUT_DOORBELL_FALLBACK_ENABLED?: string;
+  /** Optional JSON object mapping hub assignee names to cookout identity names. */
+  COOKOUT_IDENTITY_MAP?: string;
+  /** Optional hub label used in the cookout fallback sentence. */
+  COOKOUT_HUB_LABEL?: string;
   EDGE_EVER_CONTAINER_IMAGE?: string;
   EDGE_EVER_DEPLOYMENT_TRIGGER?: string;
   EDGE_EVER_DEPLOYMENT_METHOD?: string;
